@@ -35,6 +35,10 @@ We found no standard for asking for caching in a comment (December 2026). Every 
 | Go sqlcache, slonik | `@cache-ttl` in a comment |
 | Teiid | `/*+ cache(ttl:n) */` |
 
+MaxScale (24.02) has no cache comment. Its comments, such as `-- maxscale route to master`, only steer routing. Caching is
+controlled by rules in a file and per session by variables: `SET @maxscale.cache.populate=true, @maxscale.cache.soft_ttl=30`.
+FunCache does not follow these variables.
+
 FunCache uses `/* sqlcache: ttl=30s */`: a neutral name, explicit units, and an ordinary comment rather than `/*+ */`, which
 MySQL parses as an optimizer hint. The ProxySQL form is accepted as well, to ease moving.
 
