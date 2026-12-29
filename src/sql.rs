@@ -38,7 +38,7 @@ impl Tok {
     }
 }
 
-/// Instruction given in a `/* sqlcache: ... */` comment.
+/// Instruction given in a `/* sqlcache: ... */` or `/*+ sqlcache: ... */` comment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Directive {
     /// 0 means "do not cache".
@@ -53,6 +53,8 @@ pub struct Scan {
     pub directive: Option<Directive>,
     /// Byte ranges of the statement without ordinary comments. Hints and `/*! */` stay in.
     pub canon: Vec<(u32, u32)>,
+    /// Byte ranges of cache hints written as `/*+ */`. The server would warn about them.
+    pub cut: Vec<(u32, u32)>,
     /// Unterminated string or comment.
     pub broken: bool,
 }
@@ -80,7 +82,7 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
 
 fn parse_directive(body: &str) -> Option<Directive> {
     let body = body.trim();
-    if let Some(rest) = body.strip_prefix("sqlcache:") {
+    if let Some(rest) = body.strip_prefix('+').unwrap_or(body).trim_start().strip_prefix("sqlcache:") {
         let mut d = Directive::default();
         for part in rest.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
             match part.split_once('=').unwrap_or((part, "")) {
@@ -104,9 +106,34 @@ fn parse_directive(body: &str) -> Option<Directive> {
         .map(|v| Directive { ttl_ms: Some(v), ..Default::default() })
 }
 
+impl Scan {
+    /// The command to send to the server when it differs from `cmd`, which is a command byte
+    /// followed by the scanned statement: the same without cache hints in `/*+ */`.
+    pub fn without_hints(&self, cmd: &[u8]) -> Option<Vec<u8>> {
+        if self.cut.is_empty() || self.broken {
+            return None;
+        }
+        let mut out = Vec::with_capacity(cmd.len());
+        let mut at = 0;
+        for &(a, b) in &self.cut {
+            out.extend_from_slice(&cmd[at..a as usize + 1]);
+            out.push(b' ');
+            at = b as usize + 1;
+        }
+        out.extend_from_slice(&cmd[at..]);
+        Some(out)
+    }
+}
+
 /// Split a statement into tokens. `nobs` is the NO_BACKSLASH_ESCAPES state of the session.
 pub fn scan(sql: &[u8], nobs: bool) -> Scan {
-    let mut out = Scan { toks: Vec::with_capacity(32), directive: None, canon: Vec::with_capacity(2), broken: false };
+    let mut out = Scan {
+        toks: Vec::with_capacity(32),
+        directive: None,
+        canon: Vec::with_capacity(2),
+        cut: vec![],
+        broken: false,
+    };
     let n = sql.len();
     let mut i = 0;
     let mut keep = 0; // start of the current comment-free range
@@ -164,6 +191,9 @@ pub fn scan(sql: &[u8], nobs: bool) -> Scan {
                         let dir = std::str::from_utf8(body).ok().and_then(parse_directive);
                         if dir.is_some() {
                             out.directive = dir;
+                            if after == b'+' {
+                                out.cut.push((s as u32, i as u32));
+                            }
                         }
                         // Optimizer hints influence the statement, so they stay in the key.
                         if dir.is_some() || after != b'+' {
@@ -949,6 +979,28 @@ mod tests {
         assert!(!scan(q, false).broken);
         let q2 = b"select '\\', sleep(1)";
         assert_eq!(shape(q2, &scan(q2, true)).block, Some(Block::SessionFunction));
+    }
+
+    #[test]
+    fn cache_hints_are_removed() {
+        for (q, ttl, want) in [
+            ("select /*+ sqlcache: ttl=5s */ 1", Some(5000), Some("select   1")),
+            ("select/*+sqlcache:off*/1", Some(0), Some("select 1")),
+            (
+                "select /*+ ;cache_ttl=250 */ /*+ MAX_EXECUTION_TIME(9) */ 1",
+                Some(250),
+                Some("select   /*+ MAX_EXECUTION_TIME(9) */ 1"),
+            ),
+            ("select /*+ MAX_EXECUTION_TIME(9) */ 1", None, None),
+            ("select /* sqlcache: ttl=5s */ 1", Some(5000), None),
+            ("select '/*+ sqlcache: ttl=5s */'", None, None),
+            ("select /*+ sqlcache: ttl=5s */ 'x", Some(5000), None),
+        ] {
+            let s = scan(q.as_bytes(), false);
+            assert_eq!(s.directive.and_then(|d| d.ttl_ms), ttl, "{q}");
+            let got = s.without_hints(format!("\x03{q}").as_bytes()).map(|v| String::from_utf8(v).unwrap());
+            assert_eq!(got, want.map(|w| format!("\x03{w}")), "{q}");
+        }
     }
 
     #[test]

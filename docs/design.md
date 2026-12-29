@@ -40,7 +40,10 @@ controlled by rules in a file and per session by variables: `SET @maxscale.cache
 FunCache does not follow these variables.
 
 FunCache uses `/* sqlcache: ttl=30s */`: a neutral name, explicit units, and an ordinary comment rather than `/*+ */`, which
-MySQL parses as an optimizer hint. The ProxySQL form is accepted as well, to ease moving.
+MySQL parses as an optimizer hint. `/*+ sqlcache: ttl=30s */` is accepted too, because clients that strip comments keep that
+form, and so is the ProxySQL form, to ease moving. After `SELECT`, MySQL 8.4 answers both with warning 1064 "Optimizer hint
+syntax error", and results with warnings are not cached. The proxy therefore cuts these two out of the text it sends, also
+when it prepares or refreshes a statement. An ordinary comment is sent unchanged.
 
 ## Life of a query
 

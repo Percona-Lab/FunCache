@@ -55,8 +55,10 @@ Nothing is cached until a rule or a comment says so.
   with warnings, and queries that the proxy cannot analyse.
 
 There is no standard for such comments; `sqlcache:` is deliberately not tied to this product, and other tools are
-welcome to use it. ProxySQL's `/*+ ;cache_ttl=5000 */` (milliseconds) works too. Note that some `mysql` command line clients remove
-comments unless started with `--comments`.
+welcome to use it. Some clients and drivers remove ordinary comments, for example `mysql --skip-comments`. With those, write
+`SELECT /*+ sqlcache: ttl=30s */ ...`, which they keep. ProxySQL's `/*+ ;cache_ttl=5000 */` (milliseconds) works too. FunCache
+removes cache hints in `/*+ */` before the query goes to the server, which would otherwise warn about an unknown optimizer hint.
+Put real optimizer hints in a comment of their own; they are passed on.
 
 To find candidates:
 

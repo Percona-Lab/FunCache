@@ -541,20 +541,23 @@ impl Session {
         bail!("replication stream ended")
     }
 
-    async fn query(&mut self, f: Bytes, p: Bytes) -> Result<()> {
+    async fn query(&mut self, mut f: Bytes, mut p: Bytes) -> Result<()> {
         let q = p.slice(1..);
         let sc = sql::scan(&q, self.status & status::NO_BACKSLASH_ESCAPES != 0);
         let d = self.app.reg.digest(&q, &sc);
+        if let Some(s) = sc.without_hints(&p) {
+            f = frame(0, &s);
+            p = s.into();
+        }
         if d.shape.kind == Kind::Select && d.shape.block != Some(Block::MultiStatement) {
             let mut h = self.keyer.clone();
             h.update(b"Q");
             canon(&mut h, &q, &sc);
             let key = first16(h);
-            return self.select(&f, key, &d, sc.directive, Cmd::Query(q)).await;
+            return self.select(&f, key, &d, sc.directive, Cmd::Query(p.slice(1..))).await;
         }
         self.count(&d, Err(No::Block(d.shape.block.unwrap_or(Block::NotSelect))));
         let fx = sql::effects(&q, &sc);
-        let mut f = f;
         if let [Effect::Kill(n)] = fx[..] {
             // Clients know the proxy's connection id, the server its own.
             let real = u32::try_from(n)
@@ -573,16 +576,20 @@ impl Session {
     }
 
     async fn prepare(&mut self, f: &Bytes, p: Bytes) -> Result<()> {
-        let x = self.pass(f, Expect::Prepare).await?;
+        let sql = p.slice(1..);
+        let sc = sql::scan(&sql, self.status & status::NO_BACKSLASH_ESCAPES != 0);
+        let sent = sc.without_hints(&p).map(Bytes::from);
+        let x = match &sent {
+            Some(s) => self.pass(&frame(0, s), Expect::Prepare).await?,
+            None => self.pass(f, Expect::Prepare).await?,
+        };
         if let Some((id, params)) = x.stmt.filter(|_| x.error.is_none()) {
-            let sql = p.slice(1..);
-            let sc = sql::scan(&sql, self.status & status::NO_BACKSLASH_ESCAPES != 0);
             let digest = self.app.reg.digest(&sql, &sc);
             let mut h = blake3::Hasher::new();
             canon(&mut h, &sql, &sc);
             let effects = if digest.shape.kind == Kind::Select { vec![] } else { sql::effects(&sql, &sc) };
             let st = Stmt {
-                sql,
+                sql: sent.map_or(sql, |s| s.slice(1..)),
                 digest,
                 directive: sc.directive,
                 canon: *h.finalize().as_bytes(),

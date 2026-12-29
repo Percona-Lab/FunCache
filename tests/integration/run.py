@@ -357,6 +357,29 @@ def comment_ttl(P):
 
 
 @test("local")
+def cache_hint_form(P):
+    """Hints in /*+ */ work and the server never sees them: it would answer with a warning."""
+    v = table("c_hint")
+    c, c2 = P.connect(), P.connector()
+    k = c2.cursor(prepared=True)
+    see = "select %s info from information_schema.processlist where id=connection_id()"
+    for i, h in enumerate(("/*+ sqlcache: ttl=1s */", "/*+ ;cache_ttl=1000 */")):
+        s = f"select {h} u from {v} where id={i + 1}"
+        a = one(c, s)
+        eq(len(q(c, "show warnings")), 0, h); eq(one(c, s), a, h)
+        end, seen = time.time() + 3, set()
+        while time.time() < end:
+            seen.add(one(c, s)); time.sleep(0.02)
+        assert 3 <= len(seen) <= 6, (h, len(seen))  # refreshed ahead of time, and still cached
+        got = one(c, see % (h + " /*+ MAX_EXECUTION_TIME(9000) */"))
+        assert "cache" not in got and "/*+ MAX_EXECUTION_TIME(9000) */" in got, got
+        k.execute(see % h + " and 1=?", (1,)); got = k.fetchall()[0][0]
+        assert "cache" not in got and "processlist" in got, got
+        s = f"select {h} u from {v} where id=?"
+        k.execute(s, (4 + i,)); a = k.fetchall(); k.execute(s, (4 + i,)); eq(k.fetchall(), a, h)
+
+
+@test("local")
 def never_cached(P):
     v = table("c_never")
     c = P.connect()
