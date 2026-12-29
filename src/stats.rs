@@ -1,4 +1,6 @@
-//! Per-pattern statistics. They show which queries are worth caching and how the cache does on them.
+//! Statistics: what the cache does for each query pattern and in total, and which other queries are worth caching.
+//!
+//! Counting is always on and costs a few additions per query. What costs more can be switched off, see `[stats]`.
 
 use crate::policy::No;
 use crate::sql::{self, Scan, Shape};
@@ -6,11 +8,305 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use quick_cache::sync::Cache;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell as StdCell;
+use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Add to a counter.
+pub fn add(c: &AtomicU64, n: u64) {
+    c.fetch_add(n, Relaxed);
+}
+pub fn inc(c: &AtomicU64) {
+    add(c, 1);
+}
+
+/// A counter, or several, and its plain value.
+pub trait Count {
+    type V: Copy;
+    fn get(&self) -> Self::V;
+    fn plus(a: Self::V, b: Self::V) -> Self::V;
+    fn minus(a: Self::V, b: Self::V) -> Self::V;
+}
+impl Count for AtomicU64 {
+    type V = u64;
+    fn get(&self) -> u64 {
+        self.load(Relaxed)
+    }
+    // Wrapping: counters are read while they change, so that a sum can be a little behind an earlier one.
+    fn plus(a: u64, b: u64) -> u64 {
+        a.wrapping_add(b)
+    }
+    fn minus(a: u64, b: u64) -> u64 {
+        a.wrapping_sub(b)
+    }
+}
+impl<const N: usize> Count for [AtomicU64; N] {
+    type V = [u64; N];
+    fn get(&self) -> [u64; N] {
+        std::array::from_fn(|i| self[i].load(Relaxed))
+    }
+    fn plus(a: [u64; N], b: [u64; N]) -> [u64; N] {
+        std::array::from_fn(|i| a[i].wrapping_add(b[i]))
+    }
+    fn minus(a: [u64; N], b: [u64; N]) -> [u64; N] {
+        std::array::from_fn(|i| a[i].wrapping_sub(b[i]))
+    }
+}
+
+/// A set of counters, and a second struct with their values at one moment.
+macro_rules! counters {
+    ($(#[$d:meta])* $live:ident, $plain:ident { $($(#[$m:meta])* $f:ident : $t:ty),* $(,)? }) => {
+        $(#[$d])*
+        #[derive(Default)]
+        pub struct $live { $($(#[$m])* pub $f: $t,)* }
+        #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct $plain { $(pub $f: <$t as Count>::V,)* }
+        impl $live {
+            pub fn get(&self) -> $plain {
+                $plain { $($f: self.$f.get(),)* }
+            }
+        }
+        impl $plain {
+            pub fn plus(&self, o: &Self) -> Self {
+                $plain { $($f: <$t as Count>::plus(self.$f, o.$f),)* }
+            }
+            pub fn minus(&self, o: &Self) -> Self {
+                $plain { $($f: <$t as Count>::minus(self.$f, o.$f),)* }
+            }
+        }
+    };
+}
+
+counters!(
+    /// Per query pattern.
+    Counters,
+    Counts {
+        calls: AtomicU64,
+        hit_local: AtomicU64,
+        hit_shared: AtomicU64,
+        /// Answered by waiting for another client's identical query.
+        coalesced: AtomicU64,
+        /// Cacheable, but the server had to be asked.
+        miss: AtomicU64,
+        /// Queries run on the server, by clients and refreshes.
+        backend_calls: AtomicU64,
+        backend_us: AtomicU64,
+        bytes: AtomicU64,
+        /// What the answers from the cache would have taken on the server.
+        saved_us: AtomicU64,
+        /// Refreshes that ran the query, and their part of `backend_us`.
+        refresh: AtomicU64,
+        refresh_us: AtomicU64,
+        /// Refreshes that returned the same as before.
+        refresh_same: AtomicU64,
+        /// Refreshed results that are gone from the cache: used at least once, with their number of uses, ...
+        refresh_used: AtomicU64,
+        refresh_used_us: AtomicU64,
+        refresh_hits: AtomicU64,
+        /// ... or never used.
+        refresh_unused: AtomicU64,
+        refresh_unused_us: AtomicU64,
+        /// Popular results that expired without a refresh.
+        refresh_missed: AtomicU64,
+        refresh_missed_us: AtomicU64,
+        /// See `Registry::sample`: calls followed; how many a cache with each of the `TTLS_MS` would have
+        /// answered; for how many of these the right result is known; how many would have been outdated.
+        sampled: AtomicU64,
+        would_hit: [AtomicU64; 4],
+        checked: [AtomicU64; 4],
+        outdated: [AtomicU64; 4],
+    }
+);
+
+counters!(
+    /// For the whole process.
+    Totals,
+    TotalCounts {
+        connections: AtomicU64,
+        auth_failed: AtomicU64,
+        queries: AtomicU64,
+        hit_local: AtomicU64,
+        hit_shared: AtomicU64,
+        coalesced: AtomicU64,
+        miss: AtomicU64,
+        bypass: AtomicU64,
+        /// Bytes sent, by `Source`.
+        bytes: [AtomicU64; SOURCES],
+        /// Why queries went to the server without a look into the cache, and their time there. See `No::index`.
+        not_cached: [AtomicU64; No::COUNT],
+        not_cached_us: [AtomicU64; No::COUNT],
+        backend_calls: AtomicU64,
+        backend_us: AtomicU64,
+        backend_errors: AtomicU64,
+        saved_us: AtomicU64,
+        too_large: AtomicU64,
+        /// Results that left the local cache to make room, and at the end of their TTL.
+        evicted: AtomicU64,
+        expired: AtomicU64,
+        /// The result had been evicted although still valid: found in the shared tier, or not found any more.
+        early_shared: AtomicU64,
+        early_miss: AtomicU64,
+        refresh: AtomicU64,
+        refresh_us: AtomicU64,
+        refresh_same: AtomicU64,
+        refresh_used: AtomicU64,
+        refresh_used_us: AtomicU64,
+        refresh_hits: AtomicU64,
+        refresh_unused: AtomicU64,
+        refresh_unused_us: AtomicU64,
+        refresh_missed: AtomicU64,
+        refresh_missed_us: AtomicU64,
+        refresh_failed: AtomicU64,
+        /// No connection was free to run a refresh.
+        refresh_no_connection: AtomicU64,
+        /// Another proxy had already refreshed the result.
+        refresh_shared: AtomicU64,
+        /// Lookups in the shared tier: found, not found, being produced by another proxy, failed.
+        shared_found: AtomicU64,
+        shared_missing: AtomicU64,
+        shared_busy: AtomicU64,
+        shared_errors: AtomicU64,
+        shared_stored: AtomicU64,
+        shared_stored_bytes: AtomicU64,
+        /// Not stored there: no space, TTL below `fdb.min_ttl`.
+        shared_full: AtomicU64,
+        shared_short_ttl: AtomicU64,
+        pool_reused: AtomicU64,
+    }
+);
+
+/// Where an answer came from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Source {
+    Local,
+    Shared,
+    /// Another client's identical query.
+    Waited,
+    /// Cacheable, but not in the cache.
+    Miss,
+    /// Not cacheable.
+    Direct,
+}
+pub const SOURCES: usize = 5;
+pub const SOURCE_NAMES: [&str; SOURCES] = ["local", "shared", "waited", "database", "not_cached"];
+
+/// Upper limits in microseconds; one more bucket holds everything above.
+pub const BUCKETS_US: [u64; 19] = [
+    20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_000_000,
+    2_000_000, 5_000_000, 10_000_000, 30_000_000,
+];
+const B: usize = BUCKETS_US.len() + 1;
+
+counters!(Hist, HistCounts { n: [AtomicU64; B], us: AtomicU64 });
+
+impl Hist {
+    pub fn record(&self, us: u64) {
+        inc(&self.n[BUCKETS_US.partition_point(|b| *b < us)]);
+        add(&self.us, us);
+    }
+}
+impl HistCounts {
+    pub fn count(&self) -> u64 {
+        self.n.iter().sum()
+    }
+    /// Milliseconds, estimated within the bucket like Prometheus does.
+    pub fn quantile(&self, q: f64) -> Option<f64> {
+        let total = self.count();
+        let (want, mut seen) = (q * total as f64, 0.0);
+        for (i, &n) in self.n.iter().enumerate().filter(|x| *x.1 > 0) {
+            if seen + n as f64 >= want {
+                let lo = if i == 0 { 0 } else { BUCKETS_US[i - 1] } as f64;
+                let hi = BUCKETS_US.get(i).map_or(lo, |b| *b as f64);
+                return Some((lo + (hi - lo) * (want - seen) / n as f64) / 1000.0);
+            }
+            seen += n as f64;
+        }
+        None
+    }
+    pub fn avg(&self) -> Option<f64> {
+        (self.count() > 0).then(|| self.us as f64 / self.count() as f64 / 1000.0)
+    }
+}
+
+counters!(
+    Times,
+    TimesCounts {
+        /// From the arrival of a query to the end of its answer.
+        local: Hist,
+        shared: Hist,
+        waited: Hist,
+        miss: Hist,
+        direct: Hist,
+        /// Of one lookup in the shared tier. Without a result it includes taking the right to run the query.
+        found: Hist,
+        missing: Hist,
+    }
+);
+impl Count for Hist {
+    type V = HistCounts;
+    fn get(&self) -> HistCounts {
+        Hist::get(self)
+    }
+    fn plus(a: HistCounts, b: HistCounts) -> HistCounts {
+        a.plus(&b)
+    }
+    fn minus(a: HistCounts, b: HistCounts) -> HistCounts {
+        a.minus(&b)
+    }
+}
+impl Times {
+    pub fn of(&self, s: Source) -> &Hist {
+        match s {
+            Source::Local => &self.local,
+            Source::Shared => &self.shared,
+            Source::Waited => &self.waited,
+            Source::Miss => &self.miss,
+            Source::Direct => &self.direct,
+        }
+    }
+}
+impl TimesCounts {
+    pub fn all(&self) -> [&HistCounts; SOURCES] {
+        [&self.local, &self.shared, &self.waited, &self.miss, &self.direct]
+    }
+}
+
+/// One set of counters per thread (roughly), so that threads do not slow each other down.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct Stripe {
+    totals: Totals,
+    pub times: Times,
+}
+impl Deref for Stripe {
+    type Target = Totals;
+    fn deref(&self) -> &Totals {
+        &self.totals
+    }
+}
+
+const STRIPES: usize = 16;
+#[derive(Default)]
+pub struct Stripes([Stripe; STRIPES]);
+
+impl Stripes {
+    pub fn mine(&self) -> &Stripe {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local!(static ME: StdCell<usize> = StdCell::new(NEXT.fetch_add(1, Relaxed) % STRIPES));
+        &self.0[ME.get()]
+    }
+    pub fn totals(&self) -> TotalCounts {
+        self.0.iter().fold(Default::default(), |a: TotalCounts, s| a.plus(&s.totals.get()))
+    }
+    pub fn times(&self) -> TimesCounts {
+        self.0.iter().fold(Default::default(), |a: TimesCounts, s| a.plus(&s.times.get()))
+    }
 }
 
 pub struct Digest {
@@ -23,29 +319,12 @@ pub struct Digest {
     pub last_seen: AtomicU64,
     /// How many results in a row could not be stored: too large, or with warnings.
     pub not_cacheable: AtomicU32,
+    /// The TTL of the last cacheable call; 0 = never cacheable so far.
+    pub ttl_ms: AtomicU64,
 }
 
-#[derive(Default)]
-pub struct Counters {
-    pub calls: AtomicU64,
-    pub hit_local: AtomicU64,
-    pub hit_shared: AtomicU64,
-    /// Answered by waiting for another client's identical query.
-    pub coalesced: AtomicU64,
-    /// Cacheable, but the server had to be asked.
-    pub miss: AtomicU64,
-    pub prefetch: AtomicU64,
-    pub backend_calls: AtomicU64,
-    pub backend_us: AtomicU64,
-    pub rows_bytes: AtomicU64,
-    /// Repeat sampling, see `Registry::sample`.
-    pub sampled: AtomicU64,
-    pub repeat: [AtomicU64; 4],
-    pub compared: AtomicU64,
-    pub same: AtomicU64,
-}
-
-pub const REPEAT_WINDOWS_MS: [u64; 4] = [1_000, 10_000, 60_000, 600_000];
+/// The TTLs that are tried on samples of the queries.
+pub const TTLS_MS: [u64; 4] = [1_000, 10_000, 60_000, 600_000];
 
 impl Digest {
     pub fn new(sql: &[u8], sc: &Scan) -> Self {
@@ -59,42 +338,21 @@ impl Digest {
             last_no: Mutex::new(None),
             last_seen: AtomicU64::new(now_ms()),
             not_cacheable: AtomicU32::new(0),
+            ttl_ms: AtomicU64::new(0),
         }
     }
     pub fn rarely_cacheable(&self) -> bool {
         self.not_cacheable.load(Relaxed) >= 3
     }
 
-    pub fn backend(&self, us: u64, bytes: u64) {
-        self.c.backend_calls.fetch_add(1, Relaxed);
-        self.c.backend_us.fetch_add(us, Relaxed);
-        self.c.rows_bytes.fetch_add(bytes, Relaxed);
-    }
-
     pub fn row(&self) -> Row {
-        let g = |a: &AtomicU64| a.load(Relaxed);
-        let c = &self.c;
         Row {
             id: self.id_text.clone(),
             text: self.text.clone(),
             tables: self.shape.tables.clone(),
-            calls: g(&c.calls),
-            hit_local: g(&c.hit_local),
-            hit_shared: g(&c.hit_shared),
-            coalesced: g(&c.coalesced),
-            miss: g(&c.miss),
-            prefetch: g(&c.prefetch),
-            backend_calls: g(&c.backend_calls),
-            backend_us: g(&c.backend_us),
-            bytes: g(&c.rows_bytes),
-            sampled: g(&c.sampled),
-            repeat: [g(&c.repeat[0]), g(&c.repeat[1]), g(&c.repeat[2]), g(&c.repeat[3])],
-            compared: g(&c.compared),
-            same: g(&c.same),
-            not_cached: self.last_no.lock().map(|n| match n {
-                No::Block(b) => name(&b),
-                n => name(&n),
-            }),
+            c: self.c.get(),
+            ttl_ms: self.ttl_ms.load(Relaxed),
+            not_cached: self.last_no.lock().map(|n| n.name()),
         }
     }
 }
@@ -103,98 +361,82 @@ pub fn name<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 
-/// Counters of one pattern in transportable form.
+/// One pattern in transportable form.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Row {
     pub id: String,
     pub text: String,
     pub tables: Vec<String>,
-    pub calls: u64,
-    pub hit_local: u64,
-    pub hit_shared: u64,
-    pub coalesced: u64,
-    pub miss: u64,
-    pub prefetch: u64,
-    pub backend_calls: u64,
-    pub backend_us: u64,
-    pub bytes: u64,
-    pub sampled: u64,
-    pub repeat: [u64; 4],
-    pub compared: u64,
-    pub same: u64,
+    #[serde(flatten)]
+    pub c: Counts,
+    #[serde(default)]
+    pub ttl_ms: u64,
     /// Why the last uncached call was not cached.
     pub not_cached: Option<String>,
 }
 
 impl Row {
     pub fn merge(&mut self, o: &Row) {
-        macro_rules! add { ($($f:ident),*) => { $(self.$f += o.$f;)* } }
-        add!(
-            calls,
-            hit_local,
-            hit_shared,
-            coalesced,
-            miss,
-            prefetch,
-            backend_calls,
-            backend_us,
-            bytes,
-            sampled,
-            compared,
-            same
-        );
-        for i in 0..4 {
-            self.repeat[i] += o.repeat[i];
-        }
+        self.c = self.c.plus(&o.c);
+        self.ttl_ms = self.ttl_ms.max(o.ttl_ms);
         self.not_cached = self.not_cached.take().or(o.not_cached.clone());
     }
 }
 
-/// Totals for the whole process.
-#[derive(Default, Serialize)]
-pub struct Totals {
-    pub connections: AtomicU64,
-    pub connections_open: AtomicU64,
-    pub auth_failed: AtomicU64,
-    pub queries: AtomicU64,
-    pub hit_local: AtomicU64,
-    pub hit_shared: AtomicU64,
-    pub coalesced: AtomicU64,
-    pub miss: AtomicU64,
-    pub bypass: AtomicU64,
-    pub too_large: AtomicU64,
-    pub prefetch_ok: AtomicU64,
-    pub prefetch_failed: AtomicU64,
-    /// No connection was free to run a refresh.
-    pub prefetch_no_connection: AtomicU64,
-    /// Another proxy had already refreshed the result.
-    pub prefetch_shared: AtomicU64,
-    pub pool_reused: AtomicU64,
-    pub backend_connects: AtomicU64,
-    pub shared_errors: AtomicU64,
-    pub shared_full: AtomicU64,
-    pub bytes_from_cache: AtomicU64,
-}
-
-pub struct Registry {
-    pub digests: DashMap<u64, Arc<Digest>>,
-    pub totals: Totals,
-    /// Recently seen statements: (time, result hash).
-    seen: Cache<u128, (u64, u64)>,
-}
-
-const MAX_DIGESTS: usize = 20_000;
-/// All of the first calls of a pattern are followed to see how often they repeat, then one statement in 8.
-const SAMPLE: u128 = 8;
-const SAMPLE_ALL: u64 = 5_000;
-
-impl Default for Registry {
-    fn default() -> Self {
-        Registry { digests: DashMap::new(), totals: Totals::default(), seen: Cache::new(50_000) }
+impl Counts {
+    pub fn hits(&self) -> u64 {
+        self.hit_local + self.hit_shared + self.coalesced
+    }
+    /// Time on the server that the cache avoided, less what refreshes added.
+    pub fn net_us(&self) -> i64 {
+        self.saved_us as i64 - self.refresh_us as i64
     }
 }
 
+/// What a cache with each of the TTLs would hold for one statement: since when, and a hash of the result.
+type Tries = [(u64, u32); 4];
+
+pub struct Registry {
+    pub digests: DashMap<u64, Arc<Digest>>,
+    pub stripes: Arc<Stripes>,
+    /// Client connections now. One counter, because the limit is checked against it.
+    pub open: AtomicU64,
+    tries: Cache<u128, Tries>,
+    /// Follow one statement in this many; 0 = none.
+    sample: u64,
+}
+
+const MAX_DIGESTS: usize = 20_000;
+/// All of the first calls of a pattern are followed.
+const SAMPLE_ALL: u64 = 5_000;
+
 impl Registry {
+    pub fn new(sample: u64) -> Self {
+        Registry {
+            digests: DashMap::new(),
+            stripes: Default::default(),
+            open: AtomicU64::new(0),
+            tries: Cache::new(if sample == 0 { 1 } else { 50_000 }),
+            sample,
+        }
+    }
+
+    /// The counters of this thread.
+    pub fn t(&self) -> &Stripe {
+        self.stripes.mine()
+    }
+
+    /// The server ran a query.
+    pub fn backend(&self, d: &Digest, us: u64, bytes: u64, error: bool) {
+        let t = self.t();
+        inc(&d.c.backend_calls);
+        add(&d.c.backend_us, us);
+        add(&d.c.bytes, bytes);
+        inc(&t.backend_calls);
+        add(&t.backend_us, us);
+        add(&t.backend_errors, error as u64);
+    }
+
     pub fn digest(&self, sql: &[u8], sc: &Scan) -> Arc<Digest> {
         let id = sc.digest(sql);
         if let Some(d) = self.digests.get(&id) {
@@ -210,25 +452,81 @@ impl Registry {
         self.digests.entry(id).or_insert_with(|| Arc::new(Digest::new(sql, sc))).clone()
     }
 
-    pub fn sampled(d: &Digest, key: u128) -> bool {
-        key.is_multiple_of(SAMPLE) || d.c.sampled.load(Relaxed) < SAMPLE_ALL
+    pub fn sampled(&self, d: &Digest, key: u128) -> bool {
+        self.sample > 0 && (key.is_multiple_of(self.sample as u128) || d.c.sampled.load(Relaxed) < SAMPLE_ALL)
     }
 
-    /// Record that a statement was seen, with a hash of its result if the server ran it.
+    /// Play a cache with each of the TTLs, to see how many calls it would answer and how many of these answers
+    /// would be outdated. `result`: a hash of the result if the server ran the query.
     pub fn sample(&self, d: &Digest, key: u128, result: Option<u64>) {
-        let now = now_ms();
-        d.c.sampled.fetch_add(1, Relaxed);
-        let old = self.seen.get(&key);
-        if let Some((at, h)) = old {
-            let age = now.saturating_sub(at);
-            if let Some(i) = REPEAT_WINDOWS_MS.iter().position(|w| age <= *w) {
-                d.c.repeat[i].fetch_add(1, Relaxed);
-            }
-            if let Some(r) = result.filter(|_| h != 0) {
-                d.c.compared.fetch_add(1, Relaxed);
-                d.c.same.fetch_add((r == h) as u64, Relaxed);
+        self.sample_at(d, key, result, now_ms())
+    }
+    fn sample_at(&self, d: &Digest, key: u128, result: Option<u64>, now: u64) {
+        inc(&d.c.sampled);
+        // 0 = unknown.
+        let hash = result.map_or(0, |r| (r as u32).max(1));
+        let mut t = self.tries.get(&key).unwrap_or_default();
+        let mut changed = false;
+        for (i, (at, h)) in t.iter_mut().enumerate() {
+            if now < *at + TTLS_MS[i] {
+                inc(&d.c.would_hit[i]);
+                if hash != 0 && *h != 0 {
+                    inc(&d.c.checked[i]);
+                    add(&d.c.outdated[i], (hash != *h) as u64);
+                }
+            } else {
+                (*at, *h) = (now, hash);
+                changed = true;
             }
         }
-        self.seen.insert(key, (now, result.or(old.map(|o| o.1)).unwrap_or(0)));
+        if changed {
+            self.tries.insert(key, t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantiles() {
+        let h = Hist::default();
+        assert_eq!(h.get().quantile(0.5), None);
+        (0..90).for_each(|_| h.record(100));
+        (0..10).for_each(|_| h.record(3_000));
+        h.record(3_600_000_000);
+        let c = h.get();
+        assert_eq!(c.count(), 101);
+        assert!((0.05..=0.1).contains(&c.quantile(0.5).unwrap()));
+        assert!((2.0..=5.0).contains(&c.quantile(0.95).unwrap()));
+        assert_eq!(c.quantile(1.0), Some(30_000.0));
+    }
+
+    #[test]
+    fn counters_from_several_threads() {
+        let s = Arc::new(Stripes::default());
+        inc(&s.0[1].bytes[2]);
+        inc(&s.0[3].bytes[2]);
+        let a = s.totals();
+        assert_eq!(a.bytes, [0, 0, 2, 0, 0]);
+        inc(&s.mine().queries);
+        assert_eq!(s.totals().minus(&a).queries, 1);
+    }
+
+    #[test]
+    fn tries_of_ttls() {
+        let q = b"select a from t where id=1";
+        let sc = sql::scan(q, true);
+        let r = Registry::new(8);
+        let d = r.digest(q, &sc);
+        // Every 2 s for 40 s; the result changes once, after 20 s.
+        for i in 0..20u64 {
+            r.sample_at(&d, 1, Some(if i < 10 { 7 } else { 8 }), 1_000_000 + i * 2_000);
+        }
+        let c = d.c.get();
+        assert_eq!((c.sampled, c.would_hit), (20, [0, 16, 19, 19]));
+        assert_eq!((c.checked, c.outdated), ([0, 16, 19, 19], [0, 0, 10, 10]));
+        assert!(!Registry::new(0).sampled(&d, 8));
     }
 }

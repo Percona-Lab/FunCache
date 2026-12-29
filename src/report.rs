@@ -1,0 +1,1016 @@
+//! Is the cache worth it, and what could be better? Answers from the statistics, in plain words.
+
+use crate::app::App;
+use crate::policy::No;
+use crate::stats::{
+    Counts, HistCounts, Registry, Row, SOURCE_NAMES, SOURCES, TTLS_MS, TimesCounts, TotalCounts, now_ms,
+};
+use anyhow::{Result, bail};
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write;
+use std::sync::atomic::Ordering::Relaxed;
+
+/// What was counted in a piece of time.
+#[derive(Clone, Default)]
+struct Slice {
+    from: u64,
+    to: u64,
+    totals: TotalCounts,
+    times: TimesCounts,
+    queries: HashMap<u64, Counts>,
+}
+
+/// Patterns kept per slice: those with the most database time, with and without the cache.
+const KEEP: usize = 100;
+const MINUTES: usize = 60;
+const LONG_MS: u64 = 600_000;
+const DAY_MS: u64 = 86_400_000;
+
+impl Slice {
+    fn add(&mut self, o: &Slice) {
+        if self.to == 0 {
+            self.from = o.from;
+        }
+        self.to = o.to;
+        self.totals = self.totals.plus(&o.totals);
+        self.times = self.times.plus(&o.times);
+        for (id, c) in &o.queries {
+            let q = self.queries.entry(*id).or_default();
+            *q = q.plus(c);
+        }
+    }
+    fn trim(&mut self) {
+        if self.queries.len() > KEEP {
+            let mut v: Vec<_> = self.queries.drain().collect();
+            v.sort_by_key(|(_, c)| std::cmp::Reverse(c.backend_us + c.saved_us));
+            v.truncate(KEEP);
+            self.queries = v.into_iter().collect();
+        }
+    }
+}
+
+/// The last hour in minutes and the last day in pieces of ten minutes.
+#[derive(Default)]
+pub struct History(Mutex<Inner>);
+#[derive(Default)]
+struct Inner {
+    /// All counters at the end of the last slice.
+    last: Slice,
+    minutes: VecDeque<Slice>,
+    long: VecDeque<Slice>,
+}
+
+fn live(reg: &Registry) -> Slice {
+    Slice {
+        from: 0,
+        to: now_ms(),
+        totals: reg.stripes.totals(),
+        times: reg.stripes.times(),
+        queries: reg.digests.iter().map(|d| (d.id, d.c.get())).collect(),
+    }
+}
+
+impl Inner {
+    fn since_last(&self, now: &Slice) -> Slice {
+        let mut queries = HashMap::new();
+        for (id, c) in &now.queries {
+            let d = match self.last.queries.get(id) {
+                // Forgotten and seen again: counts from zero.
+                Some(l) if l.calls <= c.calls => c.minus(l),
+                _ => *c,
+            };
+            if d.calls + d.refresh + d.refresh_used + d.refresh_unused > 0 {
+                queries.insert(*id, d);
+            }
+        }
+        let mut s = Slice {
+            from: self.last.to,
+            to: now.to,
+            totals: now.totals.minus(&self.last.totals),
+            times: now.times.minus(&self.last.times),
+            queries,
+        };
+        s.trim();
+        s
+    }
+}
+
+impl History {
+    pub fn tick(&self, reg: &Registry) {
+        self.push(live(reg));
+    }
+    fn push(&self, now: Slice) {
+        let mut h = self.0.lock();
+        let s = h.since_last(&now);
+        let end = now.to;
+        h.last = now;
+        h.minutes.push_back(s);
+        if h.minutes.len() > MINUTES {
+            let old = h.minutes.pop_front().unwrap();
+            match h.long.back_mut().filter(|l| old.to - l.from <= LONG_MS) {
+                Some(l) => {
+                    l.add(&old);
+                    l.trim();
+                }
+                None => h.long.push_back(old),
+            }
+            h.long.retain(|l| l.to + DAY_MS > end);
+        }
+    }
+    fn since(&self, now: Slice, from: u64) -> Slice {
+        let h = self.0.lock();
+        let mut sum = Slice::default();
+        // Slices that lie at least half in the period.
+        h.long.iter().chain(&h.minutes).filter(|s| (s.from + s.to) / 2 >= from).for_each(|s| sum.add(s));
+        sum.add(&h.since_last(&now));
+        sum
+    }
+}
+
+pub fn pct(x: u64, of: u64) -> f64 {
+    if of == 0 { 0.0 } else { (x as f64 * 1000.0 / of as f64).round() / 10.0 }
+}
+
+#[derive(Serialize)]
+pub struct Answers {
+    source: &'static str,
+    queries: u64,
+    pct: f64,
+    bytes: u64,
+    median_ms: Option<f64>,
+    p95_ms: Option<f64>,
+    p99_ms: Option<f64>,
+    avg_ms: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct Line {
+    id: String,
+    text: String,
+    calls: u64,
+    hit_pct: f64,
+    ttl_ms: u64,
+    avg_ms: f64,
+    database_ms: f64,
+    /// Avoided, less refreshes.
+    saved_ms: f64,
+    refreshes: u64,
+    refreshes_unused: u64,
+    refreshes_unused_ms: f64,
+    refreshes_unchanged_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    better: Option<Better>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+}
+
+/// A TTL found by playing a cache with several TTLs.
+#[derive(Serialize)]
+struct Better {
+    ttl_ms: u64,
+    hit_pct: f64,
+    /// Answers that would have been different from the database's; None = too few comparisons.
+    outdated_pct: Option<f64>,
+    saves_ms: f64,
+}
+
+#[derive(Serialize)]
+struct Reason {
+    reason: String,
+    queries: u64,
+    pct: f64,
+    database_ms: f64,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    node: String,
+    from: u64,
+    to: u64,
+    queries: u64,
+    from_cache_pct: f64,
+    database_ms: f64,
+    without_cache_ms: f64,
+    saved_pct: f64,
+    answers: Vec<Answers>,
+    local: Local,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared: Option<Shared>,
+    refresh: Refresh,
+    works: Vec<Line>,
+    weak: Vec<Line>,
+    wasted_refreshes: Vec<Line>,
+    candidates: Vec<Line>,
+    not_cached: Vec<Reason>,
+    advice: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Local {
+    entries: usize,
+    bytes: u64,
+    max_bytes: u64,
+    evicted: u64,
+    expired: u64,
+    /// Asked again after the eviction, while the result would still have been valid.
+    evicted_too_early: u64,
+    of_these_found_in_shared: u64,
+}
+
+#[derive(Serialize)]
+struct Shared {
+    available: bool,
+    bytes: u64,
+    max_bytes: u64,
+    lookups: u64,
+    found: u64,
+    found_pct: f64,
+    lookup_median_ms: Option<f64>,
+    lookup_p99_ms: Option<f64>,
+    not_found_median_ms: Option<f64>,
+    stored: u64,
+    stored_bytes: u64,
+    not_stored_full: u64,
+    short_ttl: u64,
+    errors: u64,
+}
+
+#[derive(Serialize)]
+struct Refresh {
+    enabled: bool,
+    done: u64,
+    database_ms: f64,
+    /// Results of refreshes that are gone from the cache: how many were used at least once.
+    used: u64,
+    unused: u64,
+    used_pct: Option<f64>,
+    /// Answers given from them.
+    answers: u64,
+    /// Time clients would have waited for the used ones.
+    waiting_avoided_ms: f64,
+    unused_database_ms: f64,
+    unchanged_pct: f64,
+    by_other_proxies: u64,
+    /// Popular results that expired all the same, and what stood in the way.
+    missed: u64,
+    missed_ms: f64,
+    no_connection: u64,
+    failed: u64,
+}
+
+fn ms(us: u64) -> f64 {
+    (us as f64 / 10.0).round() / 100.0
+}
+
+/// TTLs with more outdated answers than this are proposed only if all have more.
+const OUTDATED_PCT: f64 = 5.0;
+
+/// The shortest TTL that gives most of what a long one would give.
+fn better(c: &Counts) -> Option<Better> {
+    let total = c.backend_us.saturating_sub(c.refresh_us) + c.saved_us;
+    if c.sampled < 20 {
+        return None;
+    }
+    let mut all: Vec<Better> = (0..4)
+        .map(|i| Better {
+            ttl_ms: TTLS_MS[i],
+            hit_pct: pct(c.would_hit[i], c.sampled),
+            outdated_pct: (c.checked[i] >= 10).then(|| pct(c.outdated[i], c.checked[i])),
+            saves_ms: ms((total as f64 * c.would_hit[i] as f64 / c.sampled as f64) as u64),
+        })
+        .filter(|b| b.hit_pct > 0.0)
+        .collect();
+    let good = |b: &Better| b.outdated_pct.is_none_or(|o| o <= OUTDATED_PCT);
+    if all.iter().any(good) {
+        all.retain(good);
+    } else {
+        // Changes all the time. The shortest TTL; the reader decides whether old results are acceptable.
+        all.truncate(1);
+    }
+    let max = all.iter().map(|b| b.hit_pct).fold(0.0, f64::max);
+    all.into_iter().find(|b| b.hit_pct >= 0.8 * max)
+}
+
+fn line(r: &Row) -> Line {
+    let c = &r.c;
+    Line {
+        id: r.id.clone(),
+        text: r.text.clone(),
+        calls: c.calls,
+        hit_pct: pct(c.hits(), c.calls),
+        ttl_ms: r.ttl_ms,
+        avg_ms: ms(c.backend_us.checked_div(c.backend_calls).unwrap_or(0)),
+        database_ms: ms(c.backend_us),
+        saved_ms: c.net_us() as f64 / 1000.0,
+        refreshes: c.refresh,
+        refreshes_unused: c.refresh_unused,
+        refreshes_unused_ms: ms(c.refresh_unused_us),
+        refreshes_unchanged_pct: pct(c.refresh_same, c.refresh),
+        better: None,
+        command: None,
+    }
+}
+
+pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
+    let now = live(&a.reg);
+    let to = now.to;
+    let s = match (since_ms, &a.history) {
+        // Longer ago than the start: everything.
+        (Some(n), _) if to.saturating_sub(n) <= a.started => Slice { from: a.started, ..now },
+        (Some(_), None) => bail!("only available with stats.history = true"),
+        (Some(n), Some(h)) => {
+            let mut s = h.since(now, to - n);
+            s.from = s.from.max(a.started);
+            s
+        }
+        (None, _) => Slice { from: a.started, ..now },
+    };
+    let rows: Vec<Row> = s
+        .queries
+        .iter()
+        .filter_map(|(id, c)| Some(Row { c: *c, ..a.reg.digests.get(id)?.row() }))
+        .filter(|r| r.c.calls > 0 || r.c.refresh > 0)
+        .collect();
+    let shared = a.shared.as_ref().map(|x| (!x.down.load(Relaxed), x.bytes.load(Relaxed), a.cfg.fdb.max_size.0));
+    let local = (a.local.map.len(), a.local.map.weight(), a.local.map.capacity());
+    let mut r = make(&s, rows, local, shared, a.cfg.prefetch.enabled);
+    r.node = a.node.clone();
+    Ok(r)
+}
+
+fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<(bool, u64, u64)>, on: bool) -> Report {
+    let t = &s.totals;
+    let counts = [t.hit_local, t.hit_shared, t.coalesced, t.miss, t.bypass];
+    let from_cache = t.hit_local + t.hit_shared + t.coalesced;
+    let time = |h: &HistCounts, q| h.quantile(q);
+    let times = s.times.all();
+    let answers = (0..SOURCES)
+        .map(|i| Answers {
+            source: SOURCE_NAMES[i],
+            queries: counts[i],
+            pct: pct(counts[i], t.queries),
+            bytes: t.bytes[i],
+            median_ms: time(times[i], 0.5),
+            p95_ms: time(times[i], 0.95),
+            p99_ms: time(times[i], 0.99),
+            avg_ms: times[i].avg(),
+        })
+        .collect();
+    let without = t.backend_us.saturating_sub(t.refresh_us) + t.saved_us;
+    let mut advice = vec![];
+
+    // Queries for which the cache is on.
+    let cached = |r: &Row| r.c.hits() + r.c.miss > 0;
+    rows.sort_by_key(|r| std::cmp::Reverse(r.c.net_us()));
+    let mut weak: Vec<&Row> = vec![];
+    let mut works = vec![];
+    for r in rows.iter().filter(|r| cached(r)) {
+        let useful = r.c.net_us() > 0 && r.c.hits() * 10 >= r.c.hits() + r.c.miss;
+        if useful {
+            works.push(line(r));
+        } else if r.c.hits() + r.c.miss >= 20 {
+            weak.push(r);
+        }
+    }
+    weak.sort_by_key(|r| std::cmp::Reverse(r.c.miss + r.c.refresh));
+    let weak: Vec<Line> = weak
+        .into_iter()
+        .take(10)
+        .map(|r| {
+            let b =
+                better(&r.c).filter(|b| b.ttl_ms > r.ttl_ms && b.hit_pct >= 2.0 * pct(r.c.hits(), r.c.calls) + 10.0);
+            Line { command: b.as_ref().map(|b| set(&r.id, b.ttl_ms, "")), better: b, ..line(r) }
+        })
+        .collect();
+    works.truncate(10);
+
+    // Lines below a thousandth of the time the cache can do something about are not worth reading.
+    let within_reach: u64 = rows
+        .iter()
+        .filter(|r| cached(r) || r.not_cached.as_deref() == Some("no_rule"))
+        .map(|r| r.c.backend_us + r.c.saved_us)
+        .sum();
+    let mut candidates: Vec<Line> = rows
+        .iter()
+        .filter(|r| !cached(r) && r.not_cached.as_deref() == Some("no_rule"))
+        .filter_map(|r| {
+            let b = better(&r.c).filter(|b| b.saves_ms * 1_000_000.0 >= within_reach as f64)?;
+            Some(Line { command: Some(set(&r.id, b.ttl_ms, "")), better: Some(b), ..line(r) })
+        })
+        .collect();
+    let gain = |l: &Line| l.better.as_ref().map_or(0.0, |b| b.saves_ms);
+    candidates.sort_by(|x, y| gain(y).total_cmp(&gain(x)));
+    candidates.truncate(10);
+
+    // More time spent on results nobody used than on those that were used.
+    let mut wasted: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.c.refresh_unused_us > r.c.refresh_used_us && r.c.refresh_unused_us * 1000 >= within_reach)
+        .collect();
+    wasted.sort_by_key(|r| std::cmp::Reverse(r.c.refresh_unused_us));
+    let wasted: Vec<Line> = wasted
+        .into_iter()
+        .take(5)
+        .map(|r| Line { command: Some(set(&r.id, r.ttl_ms, " --prefetch false")), ..line(r) })
+        .collect();
+
+    let mut not_cached: Vec<Reason> = No::ALL
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| t.not_cached[*i] > 0)
+        .map(|(i, n)| Reason {
+            reason: n.name(),
+            queries: t.not_cached[i],
+            pct: pct(t.not_cached[i], t.queries),
+            database_ms: ms(t.not_cached_us[i]),
+        })
+        .collect();
+    not_cached.sort_by(|x, y| y.database_ms.total_cmp(&x.database_ms));
+
+    let early = t.early_shared + t.early_miss;
+    if early * 100 >= from_cache + t.miss && early > 0 {
+        advice.push(format!(
+            "The local cache is too small: {} of cacheable queries asked for a result that had been removed to make \
+             room. Raise cache.local_size.",
+            p(pct(early, from_cache + t.miss))
+        ));
+    }
+    let lookups = t.shared_found + t.shared_missing + t.shared_busy;
+    if shared.is_some() {
+        if t.shared_full > 0 {
+            advice.push(format!(
+                "The shared cache was full: {} results were not stored. Raise fdb.max_size or shorten TTLs.",
+                n(t.shared_full)
+            ));
+        }
+        if lookups >= 1000 && t.shared_found * 100 < lookups {
+            advice.push(
+                "The shared cache rarely has what this proxy asks for. It helps when several proxies get the same \
+                 queries, or when the local cache is much smaller than what is asked for."
+                    .into(),
+            );
+        }
+    }
+    let ended = t.refresh_used + t.refresh_unused;
+    if t.refresh_unused_us > t.refresh_used_us && t.refresh_unused_us * 100 >= t.backend_us {
+        advice.push(
+            "Refreshes cost more than they bring: most of their time went into results nobody used. Raise \
+             prefetch.min_hits, or turn them off for the queries listed below."
+                .into(),
+        );
+    }
+    if t.refresh_missed > 0 && t.refresh_no_connection > 0 {
+        advice.push(format!(
+            "{} popular results expired without a refresh, and refreshes often found no free connection. An account \
+             for refreshes (prefetch.user) solves this.",
+            n(t.refresh_missed)
+        ));
+    }
+    let mut same: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.c.refresh >= 20 && r.c.refresh_same * 100 >= r.c.refresh * 99)
+        .filter(|r| r.c.refresh_us * 100 >= t.backend_us)
+        .collect();
+    same.sort_by_key(|r| std::cmp::Reverse(r.c.refresh_us));
+    for r in same.into_iter().take(3) {
+        advice.push(format!(
+            "Query {} hardly ever changes: {} of {} refreshes returned the same. A TTL above {} would save refreshes.",
+            r.id,
+            n(r.c.refresh_same),
+            n(r.c.refresh),
+            ttl(r.ttl_ms)
+        ));
+    }
+
+    Report {
+        node: String::new(),
+        from: s.from,
+        to: s.to,
+        queries: t.queries,
+        from_cache_pct: pct(from_cache, t.queries),
+        database_ms: ms(t.backend_us),
+        without_cache_ms: ms(without),
+        saved_pct: if without == 0 {
+            0.0
+        } else {
+            (1000.0 - t.backend_us as f64 * 1000.0 / without as f64).round() / 10.0
+        },
+        answers,
+        local: Local {
+            entries: local.0,
+            bytes: local.1,
+            max_bytes: local.2,
+            evicted: t.evicted,
+            expired: t.expired,
+            evicted_too_early: early,
+            of_these_found_in_shared: t.early_shared,
+        },
+        shared: shared.map(|(available, bytes, max_bytes)| Shared {
+            available,
+            bytes,
+            max_bytes,
+            lookups,
+            found: t.shared_found,
+            found_pct: pct(t.shared_found, lookups),
+            lookup_median_ms: s.times.found.quantile(0.5),
+            lookup_p99_ms: s.times.found.quantile(0.99),
+            not_found_median_ms: s.times.missing.quantile(0.5),
+            stored: t.shared_stored,
+            stored_bytes: t.shared_stored_bytes,
+            not_stored_full: t.shared_full,
+            short_ttl: t.shared_short_ttl,
+            errors: t.shared_errors,
+        }),
+        refresh: Refresh {
+            enabled: on,
+            done: t.refresh,
+            database_ms: ms(t.refresh_us),
+            used: t.refresh_used,
+            unused: t.refresh_unused,
+            used_pct: (ended > 0).then(|| pct(t.refresh_used, ended)),
+            answers: t.refresh_hits,
+            waiting_avoided_ms: ms(t.refresh_used_us),
+            unused_database_ms: ms(t.refresh_unused_us),
+            unchanged_pct: pct(t.refresh_same, t.refresh),
+            by_other_proxies: t.refresh_shared,
+            missed: t.refresh_missed,
+            missed_ms: ms(t.refresh_missed_us),
+            no_connection: t.refresh_no_connection,
+            failed: t.refresh_failed,
+        },
+        works,
+        weak,
+        wasted_refreshes: wasted,
+        candidates,
+        not_cached,
+        advice,
+    }
+}
+
+fn set(id: &str, ttl_ms: u64, more: &str) -> String {
+    format!("funcache set query {id} --ttl {}{more}", ttl(ttl_ms))
+}
+
+// Formatting.
+
+fn n(v: u64) -> String {
+    let s = v.to_string();
+    let mut o = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            o.push(',');
+        }
+        o.push(c);
+    }
+    o
+}
+fn p(v: f64) -> String {
+    format!("{v:.1}%")
+}
+/// A time in milliseconds.
+fn d(ms: f64) -> String {
+    match ms {
+        m if m < 0.0 => format!("-{}", d(-m)),
+        m if m < 10.0 => format!("{m:.2} ms"),
+        m if m < 1_000.0 => format!("{m:.0} ms"),
+        m if m < 120_000.0 => format!("{:.1} s", m / 1e3),
+        m if m < 7_200_000.0 => format!("{:.1} min", m / 6e4),
+        m => format!("{:.1} h", m / 3.6e6),
+    }
+}
+fn od(ms: Option<f64>) -> String {
+    ms.map_or("-".into(), d)
+}
+fn size(b: u64) -> String {
+    match b as f64 {
+        x if x < 1024.0 => format!("{b} B"),
+        x if x < 1048576.0 => format!("{:.0} KB", x / 1024.0),
+        x if x < 1073741824.0 => format!("{:.1} MB", x / 1048576.0),
+        x => format!("{:.1} GB", x / 1073741824.0),
+    }
+}
+fn ttl(ms: u64) -> String {
+    match ms {
+        m if m % 3_600_000 == 0 && m > 0 => format!("{}h", m / 3_600_000),
+        m if m % 60_000 == 0 && m > 0 => format!("{}m", m / 60_000),
+        m if m % 1000 == 0 => format!("{}s", m / 1000),
+        m => format!("{m}ms"),
+    }
+}
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.into() } else { s.chars().take(max - 3).collect::<String>() + "..." }
+}
+/// Columns as wide as needed: the first one left, the others right. The last may be free text.
+fn table(o: &mut String, rows: &[Vec<String>], last_is_text: bool) {
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let w: Vec<usize> =
+        (0..cols).map(|i| rows.iter().filter_map(|r| r.get(i)).map(|c| c.chars().count()).max().unwrap_or(0)).collect();
+    for r in rows {
+        let mut l = String::from("  ");
+        for (i, c) in r.iter().enumerate() {
+            let _ = if i == 0 || (last_is_text && i + 1 == cols) {
+                write!(l, "{c:<0$}  ", w[i])
+            } else {
+                write!(l, "{c:>0$}  ", w[i])
+            };
+        }
+        o.push_str(l.trim_end());
+        o.push('\n');
+    }
+}
+fn row(c: &[&str]) -> Vec<String> {
+    c.iter().map(|s| s.to_string()).collect()
+}
+
+impl Report {
+    pub fn text(&self) -> String {
+        let mut o = String::new();
+        self.write(&mut o).expect("writing to a string");
+        o
+    }
+
+    fn write(&self, o: &mut String) -> std::fmt::Result {
+        writeln!(o, "FunCache report for the last {} of proxy {}\n", d((self.to - self.from) as f64), self.node)?;
+        if self.queries == 0 {
+            return writeln!(o, "No queries.");
+        }
+        writeln!(o, "{} of {} queries were answered without the database.", p(self.from_cache_pct), n(self.queries))?;
+        writeln!(
+            o,
+            "The database worked {}, instead of {} without the cache: {}.\n",
+            d(self.database_ms),
+            d(self.without_cache_ms),
+            if self.saved_pct >= 0.0 {
+                format!("{} saved", p(self.saved_pct))
+            } else {
+                format!("{} more, because of refreshes", p(-self.saved_pct))
+            }
+        )?;
+
+        let mut t = vec![row(&["Answers from", "queries", "", "data", "median", "95%", "99%"])];
+        let names = [
+            "local cache",
+            "shared cache",
+            "another client's query",
+            "database, not in cache",
+            "database, not cacheable",
+        ];
+        for (i, a) in self.answers.iter().enumerate() {
+            if i == 1 && self.shared.is_none() {
+                continue;
+            }
+            t.push(vec![
+                names[i].into(),
+                n(a.queries),
+                p(a.pct),
+                size(a.bytes),
+                od(a.median_ms),
+                od(a.p95_ms),
+                od(a.p99_ms),
+            ]);
+        }
+        table(o, &t, false);
+
+        if !self.advice.is_empty() {
+            writeln!(o, "\nAdvice")?;
+            self.advice.iter().try_for_each(|a| writeln!(o, "  - {a}"))?;
+        }
+
+        let l = &self.local;
+        writeln!(o, "\nLocal cache")?;
+        writeln!(o, "  {} results, {} of {} used", n(l.entries as u64), size(l.bytes), size(l.max_bytes))?;
+        writeln!(o, "  {} results expired, {} were removed earlier to make room", n(l.expired), n(l.evicted))?;
+        if l.evicted > 0 {
+            write!(o, "  {} queries asked for a result that had been removed", n(l.evicted_too_early))?;
+            match self.shared {
+                Some(_) => writeln!(o, "; {} of them found it in the shared cache", n(l.of_these_found_in_shared))?,
+                None => writeln!(o)?,
+            }
+        }
+        if let Some(s) = &self.shared {
+            writeln!(o, "\nShared cache{}", if s.available { "" } else { " (not available now)" })?;
+            writeln!(o, "  {} of {} used", size(s.bytes), size(s.max_bytes))?;
+            writeln!(
+                o,
+                "  {} lookups, {} found. Median time: {} if found, {} if not; 99%: {} if found",
+                n(s.lookups),
+                p(s.found_pct),
+                od(s.lookup_median_ms),
+                od(s.not_found_median_ms),
+                od(s.lookup_p99_ms)
+            )?;
+            writeln!(o, "  {} results stored, {} before compression", n(s.stored), size(s.stored_bytes))?;
+            if s.short_ttl > 0 {
+                writeln!(o, "  {} times it was not asked, because the TTL is below fdb.min_ttl", n(s.short_ttl))?;
+            }
+            if s.errors > 0 {
+                writeln!(o, "  {} errors", n(s.errors))?;
+            }
+        }
+
+        let r = &self.refresh;
+        writeln!(o, "\nRefreshes ahead of expiry{}", if r.enabled { "" } else { " (turned off)" })?;
+        if r.done + r.used + r.unused > 0 {
+            writeln!(
+                o,
+                "  {} done, {} of database time; {} returned the same result as before",
+                n(r.done),
+                d(r.database_ms),
+                p(r.unchanged_pct)
+            )?;
+            if let Some(u) = r.used_pct {
+                writeln!(
+                    o,
+                    "  Used:   {} ({}). They gave {} answers and saved clients {} of waiting",
+                    n(r.used),
+                    p(u),
+                    n(r.answers),
+                    d(r.waiting_avoided_ms)
+                )?;
+                let here = if self.shared.is_some() { " on this proxy" } else { "" };
+                writeln!(
+                    o,
+                    "  Unused: {} ({}){here}. They cost the database {} for nothing",
+                    n(r.unused),
+                    p(100.0 - u),
+                    d(r.unused_database_ms)
+                )?;
+            }
+        }
+        write!(o, "  Missed: {} popular results expired without a refresh", n(r.missed))?;
+        writeln!(o, "{}", if r.missed > 0 { format!(" ({} of query time)", d(r.missed_ms)) } else { String::new() })?;
+        if r.no_connection + r.failed > 0 {
+            writeln!(o, "  {} attempts found no free connection, {} failed", n(r.no_connection), n(r.failed))?;
+        }
+
+        let q = |l: &Line| cut(&l.text, 70);
+        if !self.wasted_refreshes.is_empty() {
+            writeln!(o, "\nRefreshes that are mostly wasted")?;
+            let mut t = vec![row(&["id", "refreshes", "unused", "wasted", "query"])];
+            for l in &self.wasted_refreshes {
+                t.push(vec![l.id.clone(), n(l.refreshes), n(l.refreshes_unused), d(l.refreshes_unused_ms), q(l)]);
+            }
+            table(o, &t, true);
+            commands(o, "To refresh them no more:", &self.wasted_refreshes)?;
+        }
+        if !self.works.is_empty() {
+            writeln!(o, "\nWorks well")?;
+            let mut t = vec![row(&["id", "calls", "cached", "ttl", "avg", "saved", "query"])];
+            for l in &self.works {
+                t.push(vec![l.id.clone(), n(l.calls), p(l.hit_pct), ttl(l.ttl_ms), d(l.avg_ms), d(l.saved_ms), q(l)]);
+            }
+            table(o, &t, true);
+        }
+        if !self.weak.is_empty() {
+            writeln!(o, "\nCached with little or no benefit")?;
+            let mut t = vec![row(&["id", "calls", "cached", "ttl", "avg", "saved", "query"])];
+            for l in &self.weak {
+                t.push(vec![l.id.clone(), n(l.calls), p(l.hit_pct), ttl(l.ttl_ms), d(l.avg_ms), d(l.saved_ms), q(l)]);
+            }
+            table(o, &t, true);
+            commands(o, "A longer TTL would help:", &self.weak)?;
+        }
+        if !self.candidates.is_empty() {
+            writeln!(o, "\nWorth caching")?;
+            let mut t = vec![row(&["id", "calls", "avg", "with ttl", "cached", "outdated", "would save", "query"])];
+            for l in &self.candidates {
+                let Some(b) = &l.better else { continue };
+                t.push(vec![
+                    l.id.clone(),
+                    n(l.calls),
+                    d(l.avg_ms),
+                    ttl(b.ttl_ms),
+                    p(b.hit_pct),
+                    b.outdated_pct.map_or("?".into(), p),
+                    d(b.saves_ms),
+                    q(l),
+                ]);
+            }
+            table(o, &t, true);
+            commands(o, "If results may be that old:", &self.candidates)?;
+        }
+        if !self.not_cached.is_empty() {
+            writeln!(o, "\nWhy queries could not use the cache")?;
+            let mut t = vec![row(&["reason", "queries", "", "database time"])];
+            for r in &self.not_cached {
+                t.push(vec![why(&r.reason).into(), n(r.queries), p(r.pct), d(r.database_ms)]);
+            }
+            table(o, &t, false);
+        }
+        Ok(())
+    }
+}
+
+fn commands(o: &mut String, head: &str, l: &[Line]) -> std::fmt::Result {
+    let c: Vec<&String> = l.iter().filter_map(|l| l.command.as_ref()).collect();
+    if !c.is_empty() {
+        writeln!(o, "  {head}")?;
+        c.iter().try_for_each(|c| writeln!(o, "    {c}"))?;
+    }
+    Ok(())
+}
+
+fn why(reason: &str) -> &str {
+    match reason {
+        "not_select" => "not a SELECT",
+        "multi_statement" => "several statements in one",
+        "locking_read" => "SELECT ... FOR UPDATE or similar",
+        "select_into" => "SELECT ... INTO",
+        "session_function" => "depends on the connection or has side effects",
+        "session_variable" => "uses variables",
+        "calc_found_rows" => "SQL_CALC_FOUND_ROWS",
+        "unparsed" => "not understood by the proxy",
+        "no_rule" => "no rule or comment allows it",
+        "rule_off" => "turned off by a rule",
+        "comment_off" => "turned off by a comment",
+        "table_limit" => "turned off by a table rule",
+        "nondeterministic" => "NOW(), RAND() or similar",
+        "no_tables" => "reads no table",
+        "tables_unknown" => "tables could not be determined",
+        "system_table" => "reads system tables",
+        "in_transaction" => "inside a transaction",
+        "session_state" => "unusual session state",
+        x => x,
+    }
+}
+
+/// The table of `funcache queries`.
+pub fn queries_text(v: &Value) -> String {
+    let four = |v: &Value| match v.as_array() {
+        Some(a) => a.iter().map(|x| x.as_f64().map_or("?".into(), |x| format!("{x:.0}"))).collect::<Vec<_>>().join("/"),
+        None => "-".into(),
+    };
+    let f = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let mut t = vec![row(&[
+        "id",
+        "calls",
+        "hit%",
+        "avg",
+        "saved",
+        "hit% if 1s/10s/1m/10m",
+        "outdated%",
+        "refreshes",
+        "unused",
+        "cache",
+        "query",
+    ])];
+    for r in v.as_array().into_iter().flatten() {
+        let int = |k: &str| n(r[k].as_u64().unwrap_or(0));
+        let cache = match (r["rule"]["ttl"].as_str(), r["not_cached"].as_str(), r["ttl_ms"].as_u64()) {
+            (Some(t), ..) => format!("rule {t}"),
+            (None, None, Some(t)) if t > 0 => ttl(t),
+            (None, Some(why), _) => why.into(),
+            _ => "-".into(),
+        };
+        t.push(vec![
+            r["id"].as_str().unwrap_or("").into(),
+            int("calls"),
+            format!("{:.1}", f(&r["hit_pct"])),
+            d(f(&r["avg_ms"])),
+            d(f(&r["saved_ms"])),
+            four(&r["would_hit_pct"]),
+            if r["would_hit_pct"].is_null() { "-".into() } else { four(&r["outdated_pct"]) },
+            int("refresh"),
+            int("refresh_unused"),
+            cache,
+            cut(r["text"].as_str().unwrap_or(""), 90),
+        ]);
+    }
+    let mut o = String::new();
+    table(&mut o, &t, true);
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(min: u64, calls: u64) -> Slice {
+        let c = Counts { calls, ..Default::default() };
+        let totals = TotalCounts { queries: calls, ..Default::default() };
+        Slice { from: 0, to: min * 60_000, totals, queries: [(7, c)].into(), ..Default::default() }
+    }
+
+    #[test]
+    fn history() {
+        let h = History::default();
+        for m in 1..=2000u64 {
+            h.push(at(m, m * 10));
+        }
+        {
+            let i = h.0.lock();
+            assert_eq!(i.minutes.len(), MINUTES);
+            assert!((130..=146).contains(&i.long.len()), "{}", i.long.len());
+        }
+        let now = 2001;
+        let s = h.since(at(now, now * 10 + 5), (now - 10) * 60_000);
+        assert_eq!((s.totals.queries, s.queries[&7].calls, s.to - s.from), (105, 105, 600_000));
+        let s = h.since(at(now, now * 10 + 5), (now - 600) * 60_000);
+        assert!((5_900..=6_200).contains(&s.totals.queries), "{}", s.totals.queries);
+    }
+
+    #[test]
+    fn advice() {
+        let row = |id: &str, why: Option<&str>, ttl_ms, c| Row {
+            id: id.into(),
+            text: format!("select {id}"),
+            not_cached: why.map(String::from),
+            ttl_ms,
+            c,
+            ..Default::default()
+        };
+        assert!(No::ALL.iter().all(|n| why(&n.name()) != n.name()));
+        let ms = 1000;
+        let good = Counts {
+            calls: 100,
+            hit_local: 90,
+            miss: 10,
+            backend_us: 10 * ms,
+            saved_us: 90 * ms,
+            ..Default::default()
+        };
+        let weak = Counts {
+            calls: 100,
+            hit_local: 1,
+            miss: 99,
+            sampled: 100,
+            would_hit: [0, 2, 70, 80],
+            ..Default::default()
+        };
+        let new = Counts {
+            calls: 1000,
+            backend_us: 5000 * ms,
+            sampled: 1000,
+            would_hit: [100, 850, 900, 950],
+            checked: [100, 850, 900, 950],
+            outdated: [0, 10, 20, 500],
+            ..Default::default()
+        };
+        let once = Counts { calls: 1000, backend_us: 5000 * ms, sampled: 1000, ..Default::default() };
+        let waste = Counts {
+            hit_local: 2,
+            miss: 1,
+            calls: 3,
+            refresh: 30,
+            refresh_used: 5,
+            refresh_unused: 25,
+            refresh_used_us: 5 * ms,
+            refresh_unused_us: 25 * ms,
+            ..Default::default()
+        };
+        let totals = TotalCounts {
+            queries: 2203,
+            hit_local: 93,
+            miss: 110,
+            bypass: 2000,
+            backend_us: 2_010 * ms,
+            saved_us: 90 * ms,
+            refresh: 30,
+            refresh_used: 5,
+            refresh_unused: 25,
+            refresh_used_us: 5 * ms,
+            refresh_unused_us: 25 * ms,
+            early_miss: 20,
+            evicted: 50,
+            ..Default::default()
+        };
+        let s = Slice { from: 0, to: 60_000, totals, ..Default::default() };
+        let r = make(
+            &s,
+            vec![
+                row("good", None, 10_000, good),
+                row("weak", None, 1_000, weak),
+                row("new", Some("no_rule"), 0, new),
+                row("once", Some("no_rule"), 0, once),
+                row("waste", None, 5_000, waste),
+            ],
+            (1, 1, 1),
+            None,
+            true,
+        );
+        let ids = |l: &[Line]| l.iter().map(|l| l.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&r.works), ["good"]);
+        assert_eq!(ids(&r.weak), ["weak"]);
+        assert_eq!(r.weak[0].command.as_deref(), Some("funcache set query weak --ttl 1m"));
+        assert_eq!(ids(&r.candidates), ["new"]);
+        assert_eq!(r.candidates[0].command.as_deref(), Some("funcache set query new --ttl 10s"));
+        assert_eq!(ids(&r.wasted_refreshes), ["waste"]);
+        assert_eq!(
+            r.wasted_refreshes[0].command.as_deref(),
+            Some("funcache set query waste --ttl 5s --prefetch false")
+        );
+        assert_eq!(r.advice.len(), 2, "{:?}", r.advice);
+        let t = r.text();
+        assert!(t.contains("4.2% of 2,203 queries") && t.contains("Unused: 25 (83.3%)"), "{t}");
+    }
+
+    #[test]
+    fn units() {
+        assert_eq!((n(1_234_567), n(12)), ("1,234,567".into(), "12".into()));
+        assert_eq!((ttl(1500), ttl(60_000), ttl(90_000)), ("1500ms".into(), "1m".into(), "90s".into()));
+        assert_eq!((d(-2_500.0), size(1536)), ("-2.5 s".into(), "2 KB".into()));
+    }
+}

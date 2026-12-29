@@ -8,7 +8,7 @@ use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, exact, wait};
 use crate::policy::{Grant, InTransaction, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
-use crate::stats::{Digest, Registry, now_ms};
+use crate::stats::{Digest, Source, add, inc, now_ms};
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::{HashMap, HashSet};
@@ -72,6 +72,9 @@ struct Session {
     handle: Arc<Handle>,
     jobs: mpsc::Receiver<Job>,
     registered: bool,
+    /// For statistics: where the current answer came from, and why it could not come from the cache.
+    source: Option<Source>,
+    why: Option<usize>,
 }
 
 /// Character sets in which a second byte can look like a quote or backslash.
@@ -108,8 +111,7 @@ pub async fn serve(app: Arc<App>, tcp: TcpStream) {
 }
 
 async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result<Option<Session>> {
-    let t = &app.reg.totals;
-    if t.connections_open.load(Relaxed) > app.cfg.max_connections as u64 {
+    if app.reg.open.load(Relaxed) > app.cfg.max_connections as u64 {
         client.send(&error(0, 1040, "08004", "Too many connections (FunCache)")).await?;
         return Ok(None);
     }
@@ -174,14 +176,14 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result
     let ok = match relay(&mut client, &mut seq, &mut back.c, reply, &app.rsa).await? {
         Verdict::Ok(p) => p,
         Verdict::Denied(p) => {
-            t.auth_failed.fetch_add(1, Relaxed);
+            inc(&app.reg.t().auth_failed);
             client.send_packet(seq.wrapping_add(1), &p).await?;
             tracing::info!("{peer}: login of {:?} refused: {}", login.user, parse_error(&p).1);
             return Ok(None);
         }
     };
     if pooled {
-        t.pool_reused.fetch_add(1, Relaxed);
+        inc(&app.reg.t().pool_reused);
     }
     let ok = strip_ok(&ok);
     client.send_packet(seq.wrapping_add(1), &ok).await?;
@@ -215,6 +217,8 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result
         handle: Arc::new(Handle { idle_since: AtomicU64::new(0), jobs: tx }),
         jobs,
         registered: false,
+        source: None,
+        why: None,
     };
     s.rekey();
     Ok(Some(s))
@@ -265,6 +269,7 @@ impl Session {
             };
             self.handle.idle_since.store(0, Relaxed);
             let Some(f) = f else { return Ok(()) };
+            let start = self.app.cfg.stats.timing.then(Instant::now);
             let p = payload(&f);
             let Some(&c) = p.first() else { bail!("empty command") };
             // Before a key is computed: rules decide who shares results, which is part of the key.
@@ -310,6 +315,9 @@ impl Session {
                 _ => self.pass(&f, Expect::Result).await.map(drop),
             };
             r?;
+            if let (Some(source), Some(start)) = (self.source.take(), start) {
+                self.app.reg.t().times.of(source).record(start.elapsed().as_micros() as u64);
+            }
         }
     }
 
@@ -546,7 +554,7 @@ impl Session {
                 Ok(())
             }
             Verdict::Denied(e) => {
-                self.app.reg.totals.auth_failed.fetch_add(1, Relaxed);
+                inc(&self.app.reg.t().auth_failed);
                 self.client.send_packet(seq.wrapping_add(1), &e).await?;
                 bail!("change user refused");
             }
@@ -589,7 +597,7 @@ impl Session {
             }
         }
         let x = self.pass(&f, Expect::Result).await?;
-        d.backend(x.us, x.bytes);
+        self.ran(&d, &x);
         self.apply(fx, &x);
         Ok(())
     }
@@ -663,19 +671,61 @@ impl Session {
         let fx = st.effects.clone();
         self.count(&d, Err(No::Block(d.shape.block.unwrap_or(Block::NotSelect))));
         let x = self.pass(&f, Expect::Result).await?;
-        d.backend(x.us, x.bytes);
+        self.ran(&d, &x);
         self.apply(fx, &x);
         Ok(())
     }
 
-    fn count(&self, d: &Digest, r: Result<(), No>) {
-        self.app.reg.totals.queries.fetch_add(1, Relaxed);
-        d.c.calls.fetch_add(1, Relaxed);
-        d.last_seen.store(now_ms(), Relaxed);
-        if let Err(no) = r {
-            self.app.reg.totals.bypass.fetch_add(1, Relaxed);
-            *d.last_no.lock() = Some(no);
+    fn count(&mut self, d: &Digest, r: Result<(), No>) {
+        let t = self.app.reg.t();
+        inc(&t.queries);
+        inc(&d.c.calls);
+        let now = now_ms();
+        if d.last_seen.load(Relaxed) != now {
+            d.last_seen.store(now, Relaxed);
         }
+        self.source = Some(Source::Miss);
+        self.why = None;
+        if let Err(no) = r {
+            inc(&t.bypass);
+            inc(&t.not_cached[no.index()]);
+            self.source = Some(Source::Direct);
+            self.why = Some(no.index());
+            let mut last = d.last_no.lock();
+            if *last != Some(no) {
+                *last = Some(no);
+            }
+        }
+    }
+
+    /// The server ran a query for the client.
+    fn ran(&self, d: &Digest, x: &Exec) {
+        self.app.reg.backend(d, x.us, x.bytes, x.error.is_some());
+        let t = self.app.reg.t();
+        let source = if let Some(i) = self.why {
+            add(&t.not_cached_us[i], x.us);
+            Source::Direct
+        } else {
+            Source::Miss
+        };
+        add(&t.bytes[source as usize], x.bytes);
+    }
+
+    /// Count an answer that did not need the server.
+    fn served(&mut self, d: &Digest, source: Source, bytes: usize, saved_us: u64) {
+        self.source = Some(source);
+        let t = self.app.reg.t();
+        let (all, one) = match source {
+            Source::Local => (&t.hit_local, &d.c.hit_local),
+            Source::Shared => (&t.hit_shared, &d.c.hit_shared),
+            Source::Waited => (&t.coalesced, &d.c.coalesced),
+            Source::Miss | Source::Direct => return,
+        };
+        inc(all);
+        inc(one);
+        add(&t.bytes[source as usize], bytes as u64);
+        add(&t.saved_us, saved_us);
+        add(&d.c.saved_us, saved_us);
     }
 
     fn plan(&mut self, d: &Digest, dir: Option<Directive>) -> Plan {
@@ -751,22 +801,20 @@ impl Session {
 
     /// Run on the server without storing the result.
     async fn direct(&mut self, f: &Bytes, key: Key, d: &Digest) -> Result<()> {
-        let hash = d.shape.block.is_none() && Registry::sampled(d, key);
+        let hash = d.shape.block.is_none() && self.app.reg.sampled(d, key);
         let x = self.pass_with(f, Expect::Result, Want { hash, ..Default::default() }).await?;
-        d.backend(x.us, x.bytes);
+        self.ran(d, &x);
         if hash && x.error.is_none() {
             self.app.reg.sample(d, key, Some(x.hash));
         }
         Ok(())
     }
 
-    async fn reply(&mut self, e: &Entry, how: impl Fn(&crate::stats::Counters, &crate::stats::Totals)) -> Result<()> {
+    async fn reply(&mut self, e: &Entry, source: Source) -> Result<()> {
         e.hits.fetch_add(1, Relaxed);
         let d = &e.spec.digest;
-        let t = &self.app.reg.totals;
-        how(&d.c, t);
-        t.bytes_from_cache.fetch_add(e.s.wire.len() as u64, Relaxed);
-        if Registry::sampled(d, e.key) {
+        self.served(d, source, e.s.wire.len(), e.s.runtime_us);
+        if self.app.reg.sampled(d, e.key) {
             self.app.reg.sample(d, e.key, None);
         }
         self.client.send(&e.wire_for(self.status)).await?;
@@ -784,14 +832,13 @@ impl Session {
         let may_fill = self.status & status::IN_TRANS == 0;
         // The rules may allow a shorter age now than when the result was stored.
         let fresh = |e: &Entry| e.s.expires.min(e.s.created + grant.ttl_ms) > now_ms() && e.s.created > floor;
-        let hit = |c: &crate::stats::Counters, t: &crate::stats::Totals| {
-            c.hit_local.fetch_add(1, Relaxed);
-            t.hit_local.fetch_add(1, Relaxed);
-        };
+        if r.digest.ttl_ms.load(Relaxed) != grant.ttl_ms {
+            r.digest.ttl_ms.store(grant.ttl_ms, Relaxed);
+        }
         let mut gate = None;
         for _ in 0..8 {
             if let Some(e) = app.local.map.get(&r.key).filter(|e| fresh(e)) {
-                return self.reply(&e, hit).await;
+                return self.reply(&e, Source::Local).await;
             }
             if !may_fill || app.local.skipped(r.key, now_ms()) {
                 break;
@@ -805,16 +852,10 @@ impl Session {
                     }
                     match tokio::time::timeout_at(deadline.into(), wait(w.rx)).await {
                         Ok(Outcome::Done(e)) if e.s.created > floor => {
-                            return self
-                                .reply(&e, |c, t| {
-                                    c.coalesced.fetch_add(1, Relaxed);
-                                    t.coalesced.fetch_add(1, Relaxed);
-                                })
-                                .await;
+                            return self.reply(&e, Source::Waited).await;
                         }
                         Ok(Outcome::Error(b)) => {
-                            r.digest.c.coalesced.fetch_add(1, Relaxed);
-                            app.reg.totals.coalesced.fetch_add(1, Relaxed);
+                            self.served(r.digest, Source::Waited, b.len(), 0);
                             self.client.send(&b).await?;
                             return Ok(());
                         }
@@ -827,7 +868,7 @@ impl Session {
             // Someone may have finished between the lookup and joining.
             if let Some(e) = app.local.map.get(&r.key).filter(|e| fresh(e)) {
                 flight.finish(Outcome::Done(e.clone()));
-                return self.reply(&e, hit).await;
+                return self.reply(&e, Source::Local).await;
             }
             let spec = Arc::new(Spec {
                 ctx: self.about(),
@@ -836,41 +877,39 @@ impl Session {
                 tables: r.plan.tables.clone(),
                 directive: r.directive,
             });
+            let early = app.local.evictions.early(r.key);
             let min_created = floor.max(now_ms().saturating_sub(grant.ttl_ms));
             let lease = match app.acquire(r.key, min_created, grant.ttl_ms, Some(deadline)).await {
                 Acquired::Hit(s) => {
                     let e = Entry::new(r.key, s, spec);
                     insert(&app, e.clone(), grant.prefetch);
                     flight.finish(Outcome::Done(e.clone()));
-                    return self
-                        .reply(&e, |c, t| {
-                            c.hit_shared.fetch_add(1, Relaxed);
-                            t.hit_shared.fetch_add(1, Relaxed);
-                        })
-                        .await;
+                    add(&app.reg.t().early_shared, early as u64);
+                    return self.reply(&e, Source::Shared).await;
                 }
                 Acquired::Run(l) => l,
                 Acquired::Busy => None,
             };
-            r.digest.c.miss.fetch_add(1, Relaxed);
-            app.reg.totals.miss.fetch_add(1, Relaxed);
+            inc(&r.digest.c.miss);
+            inc(&app.reg.t().miss);
+            add(&app.reg.t().early_miss, early as u64);
             let created = now_ms();
             // Shared between the callback for oversized results and the normal end.
             let mut hold = Some((flight, lease));
             let mut too_large = || {
                 app.local.skip.insert(r.key, now_ms() + grant.ttl_ms.max(10_000));
-                app.reg.totals.too_large.fetch_add(1, Relaxed);
+                inc(&app.reg.t().too_large);
                 r.digest.not_cacheable.fetch_add(1, Relaxed);
                 if let Some((f, _)) = hold.take() {
                     f.finish(Outcome::NotShareable);
                 }
             };
-            let hash = Registry::sampled(r.digest, r.key);
+            let hash = self.app.reg.sampled(r.digest, r.key);
             let want = Want { keep: app.cfg.cache.max_result.0 as usize, hash, too_large: Some(&mut too_large) };
             let x = exchange(&mut self.back.c, Some(&mut self.client), r.frame, Expect::Result, self.back.caps, want)
                 .await?;
             self.after(&x);
-            r.digest.backend(x.us, x.bytes);
+            self.ran(r.digest, &x);
             if hash && x.error.is_none() {
                 app.reg.sample(r.digest, r.key, Some(x.hash));
             }
@@ -900,8 +939,8 @@ impl Session {
             }
             return Ok(());
         }
-        r.digest.c.miss.fetch_add(1, Relaxed);
-        app.reg.totals.miss.fetch_add(1, Relaxed);
+        inc(&r.digest.c.miss);
+        inc(&app.reg.t().miss);
         // Clients that waited together must not all start at the same moment. The time limit is for the case that
         // those before us are held up by slow readers.
         let _turn = match gate {

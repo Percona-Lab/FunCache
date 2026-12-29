@@ -4,14 +4,14 @@ pub mod fdb;
 
 use crate::policy::Policy;
 use crate::sql::Directive;
-use crate::stats::Digest;
+use crate::stats::{Digest, Stripes, add, inc, now_ms};
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use quick_cache::OptionsBuilder;
 use quick_cache::sync::Cache;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use tokio::sync::{Semaphore, watch};
 
 pub type Key = u128;
@@ -84,6 +84,31 @@ pub struct Entry {
     pub s: Stored,
     pub hits: AtomicU32,
     pub spec: Arc<Spec>,
+    /// To be refreshed before it expires, if popular.
+    pub wanted: AtomicBool,
+    /// Set if this proxy ran the query ahead of time: count how often the result was used.
+    refreshed: Option<Arc<Stripes>>,
+}
+
+/// Every refreshed result ends here, whether it was replaced, evicted, flushed or expired.
+impl Drop for Entry {
+    fn drop(&mut self) {
+        let Some(s) = &self.refreshed else { return };
+        let (t, c, hits, us) = (s.mine(), &self.spec.digest.c, *self.hits.get_mut() as u64, self.s.runtime_us);
+        if hits > 0 {
+            inc(&t.refresh_used);
+            inc(&c.refresh_used);
+            add(&t.refresh_used_us, us);
+            add(&c.refresh_used_us, us);
+            add(&t.refresh_hits, hits);
+            add(&c.refresh_hits, hits);
+        } else {
+            inc(&t.refresh_unused);
+            inc(&c.refresh_unused);
+            add(&t.refresh_unused_us, us);
+            add(&c.refresh_unused_us, us);
+        }
+    }
 }
 
 const STATUS_IN_TRANS: u16 = 0x0001;
@@ -92,10 +117,16 @@ const STATUS_IN_TRANS_RO: u16 = 0x2000;
 pub const STATUS_SESSION: u16 = STATUS_IN_TRANS | STATUS_AUTOCOMMIT | STATUS_IN_TRANS_RO;
 
 impl Entry {
-    pub fn new(key: Key, mut s: Stored, spec: Arc<Spec>) -> Arc<Self> {
+    pub fn new(key: Key, s: Stored, spec: Arc<Spec>) -> Arc<Self> {
+        Self::make(key, s, spec, None)
+    }
+    pub fn refreshed(key: Key, s: Stored, spec: Arc<Spec>, stats: &Arc<Stripes>) -> Arc<Self> {
+        Self::make(key, s, spec, Some(stats.clone()))
+    }
+    fn make(key: Key, mut s: Stored, spec: Arc<Spec>, refreshed: Option<Arc<Stripes>>) -> Arc<Self> {
         s.wire = exact(&s.wire);
         s.status_at.shrink_to_fit();
-        Arc::new(Entry { key, s, hits: AtomicU32::new(0), spec })
+        Arc::new(Entry { key, s, hits: AtomicU32::new(0), spec, wanted: AtomicBool::new(false), refreshed })
     }
 
     pub fn flushed(&self, p: &Policy) -> bool {
@@ -132,8 +163,60 @@ impl quick_cache::Weighter<Key, Arc<Entry>> for Weigh {
     }
 }
 
+/// Remembers for a while which valid results were evicted: a sign that the local tier is too small.
+/// One word per slot: part of the key, and the time the result would have expired, in seconds.
+#[derive(Clone)]
+pub struct Evictions {
+    slots: Arc<[AtomicU64]>,
+    stats: Arc<Stripes>,
+}
+
+impl Evictions {
+    fn new(size: u64, stats: &Arc<Stripes>) -> Self {
+        let n = (size / 4000).clamp(1 << 10, 1 << 20).next_power_of_two();
+        Evictions { slots: (0..n).map(|_| AtomicU64::new(0)).collect(), stats: stats.clone() }
+    }
+    fn slot(&self, key: Key) -> &AtomicU64 {
+        &self.slots[(key as usize) & (self.slots.len() - 1)]
+    }
+    fn tag(key: Key) -> u64 {
+        (key >> 96) as u64
+    }
+    fn note(&self, e: &Entry) {
+        if e.s.expires > now_ms() {
+            inc(&self.stats.mine().evicted);
+            self.slot(e.key).store(Self::tag(e.key) << 32 | (e.s.expires / 1000) & 0xffff_ffff, Relaxed);
+        }
+    }
+    /// Would the result still be there with a larger cache?
+    pub fn early(&self, key: Key) -> bool {
+        let s = self.slot(key);
+        let v = s.load(Relaxed);
+        let found = v >> 32 == Self::tag(key) && v & 0xffff_ffff > now_ms() / 1000;
+        if found {
+            s.store(0, Relaxed);
+        }
+        found
+    }
+}
+
+impl quick_cache::Lifecycle<Key, Arc<Entry>> for Evictions {
+    // Handled after the lock is released.
+    type RequestState = Vec<Arc<Entry>>;
+    fn begin_request(&self) -> Self::RequestState {
+        Vec::new()
+    }
+    fn on_evict(&self, state: &mut Self::RequestState, _: Key, e: Arc<Entry>) {
+        state.push(e);
+    }
+    fn end_request(&self, state: Self::RequestState) {
+        state.iter().for_each(|e| self.note(e));
+    }
+}
+
 pub struct Local {
-    pub map: Cache<Key, Arc<Entry>, Weigh>,
+    pub map: Cache<Key, Arc<Entry>, Weigh, quick_cache::DefaultHashBuilder, Evictions>,
+    pub evictions: Evictions,
     /// Statements that turned out not to be cacheable (too large, with warnings): until when to skip.
     pub skip: Cache<Key, u64>,
     pub flights: Flights,
@@ -141,7 +224,7 @@ pub struct Local {
 
 impl Local {
     /// `max_result`: the largest result that will be stored.
-    pub fn new(size: u64, max_result: u64) -> Self {
+    pub fn new(size: u64, max_result: u64, stats: &Arc<Stripes>) -> Self {
         // The cache is divided into parts with their own locks. A result must fit into one part, together with others.
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
         let parts = (size / (4 * max_result.max(1))).clamp(1, 4 * cpus);
@@ -151,8 +234,10 @@ impl Local {
             .shards(1 << parts.ilog2())
             .build()
             .expect("all required options are set");
+        let evictions = Evictions::new(size, stats);
         Local {
-            map: Cache::with_options(opt, Weigh, Default::default(), Default::default()),
+            map: Cache::with_options(opt, Weigh, Default::default(), evictions.clone()),
+            evictions,
             skip: Cache::new(20_000),
             flights: Flights::default(),
         }
@@ -249,11 +334,11 @@ mod tests {
     #[test]
     fn largest_results_fit() {
         for (size, max) in [(64 << 20, 4 << 20), (256 << 20, 4 << 20), (256 << 20, 8 << 20), (4 << 30, 8 << 20)] {
-            let l = Local::new(size, max);
+            let l = Local::new(size, max, &Default::default());
             assert!(l.map.shard_capacity() >= 4 * max, "{size} {max}");
             assert!(l.map.capacity() >= size);
         }
         // Smaller than one result: still works.
-        assert_eq!(Local::new(1 << 20, 4 << 20).map.num_shards(), 1);
+        assert_eq!(Local::new(1 << 20, 4 << 20, &Default::default()).map.num_shards(), 1);
     }
 }

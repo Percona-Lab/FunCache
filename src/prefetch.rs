@@ -3,7 +3,7 @@
 use crate::app::{Acquired, App, Job};
 use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
 use crate::mysql::backend::{Exec, replay, rerun, reset};
-use crate::stats::{Registry, now_ms};
+use crate::stats::{add, inc, now_ms};
 use anyhow::Result;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
@@ -57,6 +57,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     }
     let want = app.cfg.prefetch.enabled && prefetch != Some(false);
     let at = if want { (e.s.expires - lead(&e.s)).max(now) } else { e.s.expires };
+    e.wanted.store(want, Relaxed);
     app.sched.at(at, &e);
     app.local.map.insert(e.key, e);
 }
@@ -75,6 +76,15 @@ pub async fn run(app: Arc<App>) {
             let Some(e) = app.local.map.peek(&key).filter(|e| e.s.created == created) else { continue };
             if e.s.expires <= now {
                 app.local.map.remove_if(&key, |x| x.s.created == created);
+                let t = app.reg.t();
+                inc(&t.expired);
+                // It was popular, and the next client has to wait.
+                if e.wanted.load(Relaxed) && e.hits.load(Relaxed) >= app.cfg.prefetch.min_hits {
+                    inc(&t.refresh_missed);
+                    inc(&e.spec.digest.c.refresh_missed);
+                    add(&t.refresh_missed_us, e.s.runtime_us);
+                    add(&e.spec.digest.c.refresh_missed_us, e.s.runtime_us);
+                }
             } else if app.cfg.prefetch.enabled
                 && e.hits.load(Relaxed) >= app.cfg.prefetch.min_hits
                 && now.saturating_sub(e.s.client_run) < app.cfg.prefetch.max_age.0
@@ -109,7 +119,7 @@ enum Next {
 }
 
 async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
-    let (spec, t) = (&e.spec, &app.reg.totals);
+    let spec = &e.spec;
     let policy = app.policy.load_full();
     let Ok(grant) = policy.decide(&spec.ctx.user, &spec.ctx.db, &spec.digest, spec.directive) else {
         return Next::LetExpire;
@@ -122,7 +132,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     };
     let lease = match app.acquire(e.key, e.s.created, grant.ttl_ms, None).await {
         Acquired::Hit(s) => {
-            t.prefetch_shared.fetch_add(1, Relaxed);
+            inc(&app.reg.t().refresh_shared);
             let new = Entry::new(e.key, s, spec.clone());
             insert(app, new.clone(), grant.prefetch);
             flight.finish(Outcome::Done(new));
@@ -135,26 +145,28 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     let x = match execute(app, spec, e.s.runtime_us).await {
         Ok(Some(x)) => x,
         Ok(None) => {
-            t.prefetch_no_connection.fetch_add(1, Relaxed);
+            inc(&app.reg.t().refresh_no_connection);
             return Next::Retry;
         }
         Err(err) => {
-            t.prefetch_failed.fetch_add(1, Relaxed);
+            inc(&app.reg.t().refresh_failed);
             tracing::debug!("refresh of {}: {err:#}", spec.digest.id_text);
             return Next::LetExpire;
         }
     };
     let Some(stored) = storable(&x, created, grant.ttl_ms, e.s.client_run) else {
-        t.prefetch_failed.fetch_add(1, Relaxed);
+        inc(&app.reg.t().refresh_failed);
         return Next::LetExpire;
     };
-    t.prefetch_ok.fetch_add(1, Relaxed);
-    spec.digest.c.prefetch.fetch_add(1, Relaxed);
-    spec.digest.backend(x.us, x.bytes);
-    if Registry::sampled(&spec.digest, e.key) {
-        app.reg.sample(&spec.digest, e.key, Some(x.hash));
-    }
-    let new = Entry::new(e.key, stored, spec.clone());
+    let new = Entry::refreshed(e.key, stored, spec.clone(), &app.reg.stripes);
+    let (t, c, same) = (app.reg.t(), &spec.digest.c, (new.s.wire == e.s.wire) as u64);
+    app.reg.backend(&spec.digest, x.us, x.bytes, false);
+    inc(&t.refresh);
+    inc(&c.refresh);
+    add(&t.refresh_us, x.us);
+    add(&c.refresh_us, x.us);
+    add(&t.refresh_same, same);
+    add(&c.refresh_same, same);
     if let Some(l) = lease {
         l.store(new.s.clone());
     }

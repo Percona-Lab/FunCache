@@ -17,8 +17,8 @@ proxies share. FoundationDB is optional.
 - **Refreshes popular results before they expire**, so nobody pays for the miss.
 - **Knows no passwords.** Logins are checked by the server itself, so new users and changed passwords need no
   work on the proxy.
-- **Shows what is worth caching**: for every query pattern the load it causes, how often it repeats, and how
-  often the result was unchanged.
+- **Shows whether it helps**: database time saved, response times, what each tier and each refresh contributed, and
+  which other queries are worth caching. With Prometheus metrics and a Grafana dashboard.
 - **Keeps rules in one place.** With FoundationDB a rule or flush made on one proxy applies to all of them.
 
 ## Quick start
@@ -60,19 +60,42 @@ welcome to use it. Some clients and drivers remove ordinary comments, for exampl
 removes cache hints in `/*+ */` before the query goes to the server, which would otherwise warn about an unknown optimizer hint.
 Put real optimizer hints in a comment of their own; they are passed on.
 
-To find candidates:
+## Is it worth it?
+
+Run the application through the proxy for a while, even without any rule, and ask:
 
 ```
-$ funcache queries --sort repeat
-id                   calls   hit%    avg ms  repeat% 1s/10s/1m/10m  same%  cache          query
-2c0c9e3f7a514b7e     48211      0      12.4            61/93/99/99     98  no_rule        select ... from products where category = ?
+$ funcache report --since 1h
+61.1% of 178,824 queries were answered without the database.
+The database worked 79.9 s, instead of 6.3 min without the cache: 78.9% saved.
+
+  Answers from             queries            data   median      95%      99%
+  local cache              106,453  59.5%  17.9 MB  0.03 ms  0.05 ms  0.17 ms
+  shared cache               2,739   1.5%   913 KB  0.87 ms  4.47 ms    17 ms
+  another client's query        64   0.0%    12 KB  4.77 ms    19 ms    40 ms
+  database, not in cache    20,082  11.2%   8.9 MB  3.88 ms    11 ms    20 ms
+  database, not cacheable   49,485  27.7%  11.5 MB  1.36 ms  4.47 ms  4.93 ms
+
+Advice
+  - The local cache is too small: 3.2% of cacheable queries asked for a result that had been removed to make room. ...
+
+Refreshes ahead of expiry
+  531 done, 189 ms of database time; 97.4% returned the same result as before
+  Used:   329 (66.9%). They gave 903 answers and saved clients 121 ms of waiting
+  Unused: 163 (33.1%) on this proxy. They cost the database 54 ms for nothing
+...
+Worth caching
+  id                 calls      avg  with ttl  cached  outdated  would save  query
+  63066f99da9e708c  16,335  2.22 ms       10s   42.7%      3.7%      15.5 s  select * from items where name = ?
+  If results may be that old:
+    funcache set query 63066f99da9e708c --ttl 10s
 ```
 
-`repeat%` is how often the identical query had been seen within that time, and `same%` how often it returned the same
-result as before. Both come from a sample.
+[Reports and monitoring](docs/monitoring.md) explains the numbers, the Prometheus metrics and the
+[Grafana dashboard](contrib/grafana/funcache.json).
 
 Other commands: `status`, `rules`, `unset`, `flush --all | --table db.t | --query id`. They use the HTTP interface
-on `admin.listen`, which also serves Prometheus metrics at `/metrics`.
+on `admin.listen`.
 
 ## What to expect from cached results
 
@@ -125,6 +148,6 @@ MYSQL=127.0.0.1:3306 MYSQL_ROOT=root:pw FDB_CLUSTER_FILE=/etc/foundationdb/fdb.c
 
 The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
 
-More: [design](docs/design.md), [all settings](funcache.example.toml).
+More: [reports and monitoring](docs/monitoring.md), [design](docs/design.md), [all settings](funcache.example.toml).
 
 Licensed under [Apache 2.0](LICENSE).

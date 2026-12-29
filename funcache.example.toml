@@ -78,3 +78,14 @@ timeout = "500ms"
 listen = "127.0.0.1:3380"
 # Required if listen is not a local address.
 # token = "..."
+
+[stats]
+# Counting is always on. These parts cost a little more and can be switched off.
+# Measure response times (histograms by where the answer came from).
+timing = true
+# Follow one statement in this many to find out which queries are worth caching, and with which TTL. 0 = off.
+sample = 8
+# Keep the numbers of the last 24 hours in memory, up to about 10MB, for "funcache report --since".
+history = true
+# Show this many query patterns one by one in /metrics. 0 = totals only.
+metrics_queries = 20

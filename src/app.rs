@@ -7,7 +7,8 @@ use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
 use crate::policy::{Change, Policy, Rules};
 use crate::prefetch::Scheduler;
-use crate::stats::{Registry, now_ms};
+use crate::report::History;
+use crate::stats::{Registry, add, inc, now_ms};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -37,6 +38,7 @@ pub struct App {
     pub started: u64,
     pub policy: ArcSwap<Policy>,
     pub reg: Registry,
+    pub history: Option<History>,
     pub local: Local,
     pub shared: Option<Arc<Shared>>,
     /// Holds rules and statistics; may be a different cluster than `shared`.
@@ -70,12 +72,14 @@ impl App {
             (Some(s), None) if cfg.fdb.cache => Some(s.clone()),
             _ => None,
         };
+        let reg = Registry::new(cfg.stats.sample);
         Ok(App {
             node: format!("{node:016x}"),
             started: now_ms(),
             policy: Default::default(),
-            reg: Default::default(),
-            local: Local::new(cfg.cache.local_size.0, cfg.cache.max_result.0),
+            local: Local::new(cfg.cache.local_size.0, cfg.cache.max_result.0, &reg.stripes),
+            history: cfg.stats.history.then(Default::default),
+            reg,
             shared: shared.map(|fdb| {
                 Arc::new(Shared {
                     fdb,
@@ -179,17 +183,33 @@ impl App {
         ttl_ms: u64,
         wait_until: Option<Instant>,
     ) -> Acquired {
-        let Some(s) = self.shared.as_ref().filter(|_| ttl_ms >= self.cfg.fdb.min_ttl.0) else {
+        let Some(s) = self.shared.as_ref() else { return Acquired::Run(None) };
+        if ttl_ms < self.cfg.fdb.min_ttl.0 {
+            inc(&self.reg.t().shared_short_ttl);
             return Acquired::Run(None);
-        };
+        }
         loop {
             if s.down.load(Relaxed) {
                 return Acquired::Run(None);
             }
-            match s.fdb.acquire(key, newer_than).await {
-                Ok(Got::Hit(e)) => return Acquired::Hit(e),
-                Ok(Got::Lease) => return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key))),
+            let start = self.cfg.stats.timing.then(Instant::now);
+            let got = s.fdb.acquire(key, newer_than).await;
+            let t = self.reg.t();
+            if let Some(start) = start {
+                if matches!(got, Ok(Got::Hit(_))) { &t.times.found } else { &t.times.missing }
+                    .record(start.elapsed().as_micros() as u64);
+            }
+            match got {
+                Ok(Got::Hit(e)) => {
+                    inc(&t.shared_found);
+                    return Acquired::Hit(e);
+                }
+                Ok(Got::Lease) => {
+                    inc(&t.shared_missing);
+                    return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key)));
+                }
                 Ok(Got::Wait(w)) => {
+                    inc(&t.shared_busy);
                     let left = wait_until.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or_default();
                     if left.is_zero() {
                         return Acquired::Busy;
@@ -205,7 +225,7 @@ impl App {
     }
 
     fn shared_failed(&self, s: &Arc<Shared>, e: &anyhow::Error) {
-        self.reg.totals.shared_errors.fetch_add(1, Relaxed);
+        inc(&self.reg.t().shared_errors);
         if s.down.swap(true, Relaxed) {
             return;
         }
@@ -264,15 +284,22 @@ impl Lease {
     /// Publish the result in the background.
     pub fn store(mut self, s: Stored) {
         if self.shared.full.load(Relaxed) {
-            self.app.reg.totals.shared_full.fetch_add(1, Relaxed);
+            inc(&self.app.reg.t().shared_full);
             return;
         }
         self.stored = true;
         let (app, shared, key) = (self.app.clone(), self.shared.clone(), self.key);
         tokio::spawn(async move {
-            if let Err(e) = shared.fdb.put(key, &s).await {
-                app.shared_failed(&shared, &e);
-                let _ = shared.fdb.release(key).await;
+            match shared.fdb.put(key, &s).await {
+                Ok(()) => {
+                    let t = app.reg.t();
+                    inc(&t.shared_stored);
+                    add(&t.shared_stored_bytes, s.wire.len() as u64);
+                }
+                Err(e) => {
+                    app.shared_failed(&shared, &e);
+                    let _ = shared.fdb.release(key).await;
+                }
             }
         });
     }
@@ -300,6 +327,15 @@ pub fn start_tasks(app: &Arc<App>) {
             a.backend.expire_idle();
         }
     });
+    if app.history.is_some() {
+        let a = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                a.history.iter().for_each(|h| h.tick(&a.reg));
+            }
+        });
+    }
     if let Some(s) = app.state.clone() {
         let a = app.clone();
         tokio::spawn(async move {
@@ -360,6 +396,11 @@ pub struct NodeInfo {
     pub seen: u64,
 }
 
+/// Changes whenever a pattern has news.
+fn seen(r: &crate::stats::Row) -> u64 {
+    r.c.calls + r.c.refresh + r.c.refresh_used + r.c.refresh_unused
+}
+
 async fn publish(a: &App, s: &Fdb, last: &mut HashMap<String, u64>) -> Result<()> {
     let info = NodeInfo {
         node: a.node.clone(),
@@ -369,14 +410,14 @@ async fn publish(a: &App, s: &Fdb, last: &mut HashMap<String, u64>) -> Result<()
         seen: now_ms(),
     };
     let info = serde_json::to_vec(&info)?;
-    let rows: Vec<_> = a.reg.digests.iter().map(|d| d.row()).filter(|r| last.get(&r.id) != Some(&r.calls)).collect();
+    let rows: Vec<_> = a.reg.digests.iter().map(|d| d.row()).filter(|r| last.get(&r.id) != Some(&seen(r))).collect();
     if rows.is_empty() {
         s.publish(&a.node, info.clone(), vec![]).await?;
     }
     for part in rows.chunks(300) {
         let kv = part.iter().map(|r| Ok((r.id.clone(), serde_json::to_vec(r)?))).collect::<Result<_>>()?;
         s.publish(&a.node, info.clone(), kv).await?;
-        last.extend(part.iter().map(|r| (r.id.clone(), r.calls)));
+        last.extend(part.iter().map(|r| (r.id.clone(), seen(r))));
     }
     for n in s.nodes().await? {
         if let Ok(n) = serde_json::from_slice::<NodeInfo>(&n) {

@@ -10,6 +10,7 @@ mod config;
 mod mysql;
 mod policy;
 mod prefetch;
+mod report;
 mod sql;
 mod stats;
 
@@ -43,9 +44,17 @@ enum Cmd {
     },
     /// Show the state of a proxy
     Status,
+    /// Is the cache worth it, and what could be better?
+    Report {
+        /// Look at the last 10m, 1h, 1d, ...; without it, everything since the proxy started
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show query patterns with their statistics
     Queries {
-        /// load, calls, repeat (what caching could save) or hits
+        /// load (time on the server), calls, repeat (what caching could save), hits, saved or refresh (wasted refreshes)
         #[arg(long, default_value = "load")]
         sort: String,
         #[arg(long, default_value_t = 20)]
@@ -162,15 +171,15 @@ async fn serve(cfg: config::Config) -> Result<()> {
             c = sql.accept() => match c {
                 Ok((s, _)) => {
                     let app = app.clone();
-                    let t = &app.reg.totals;
-                    t.connections.fetch_add(1, Relaxed);
-                    t.connections_open.fetch_add(1, Relaxed);
+                    let t = app.reg.t();
+                    stats::inc(&t.connections);
+                    stats::inc(&app.reg.open);
                     tokio::spawn(async move {
                         // Counts down even if the session panics.
                         struct Open(Arc<App>);
                         impl Drop for Open {
                             fn drop(&mut self) {
-                                self.0.reg.totals.connections_open.fetch_sub(1, Relaxed);
+                                self.0.reg.open.fetch_sub(1, Relaxed);
                             }
                         }
                         let open = Open(app);
@@ -215,40 +224,22 @@ fn ctl(cli: &Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Serve { .. } => unreachable!(),
         Cmd::Status => show(call("GET", "/v1/status", None)?),
+        Cmd::Report { since, json } => {
+            let format = if *json { "json" } else { "text" };
+            let since = since.as_ref().map(|s| format!("&since={}", enc(s))).unwrap_or_default();
+            match call("GET", &format!("/v1/report?format={format}{since}"), None)? {
+                Value::String(s) => print!("{s}"),
+                v => show(v)?,
+            }
+            Ok(())
+        }
         Cmd::Rules => show(call("GET", "/v1/rules", None)?),
         Cmd::Queries { sort, limit, all_nodes, json } => {
             let v = call("GET", &format!("/v1/queries?sort={}&limit={limit}&all_nodes={all_nodes}", enc(sort)), None)?;
             if *json {
                 return show(v);
             }
-            println!(
-                "{:<16} {:>9} {:>6} {:>9} {:>20} {:>6}  {:<14} query",
-                "id", "calls", "hit%", "avg ms", "repeat% 1s/10s/1m/10m", "same%", "cache"
-            );
-            for r in v.as_array().into_iter().flatten() {
-                let rep: Vec<String> = r["repeat_pct"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|x| format!("{:.0}", x.as_f64().unwrap_or(0.0)))
-                    .collect();
-                let rule = r["rule"]["ttl"]
-                    .as_str()
-                    .map(|t| format!("rule {t}"))
-                    .or(r["not_cached"].as_str().map(String::from))
-                    .unwrap_or("yes".into());
-                println!(
-                    "{:<16} {:>9} {:>6} {:>9} {:>21} {:>6}  {:<14} {}",
-                    r["id"].as_str().unwrap_or(""),
-                    r["calls"],
-                    r["hit_pct"],
-                    r["avg_ms"],
-                    if rep.is_empty() { "-".into() } else { rep.join("/") },
-                    r["unchanged_pct"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()),
-                    rule,
-                    r["text"].as_str().unwrap_or("").chars().take(100).collect::<String>()
-                );
-            }
+            print!("{}", report::queries_text(&v));
             Ok(())
         }
         Cmd::Set(s) => done(match s {

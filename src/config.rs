@@ -55,6 +55,7 @@ section!(Config {
     fdb: Fdb = Fdb::default(),
     policy: Policy = Policy::default(),
     admin: Admin = Admin::default(),
+    stats: Stats = Stats::default(),
 });
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -140,6 +141,17 @@ section!(Policy {
 section!(Admin {
     listen: String = "127.0.0.1:3380".into(),
     token: Option<String> = None,
+});
+
+section!(Stats {
+    /// Measure response times.
+    timing: bool = true,
+    /// Follow one statement in this many to find out which queries are worth caching, and with which TTL. 0 = off.
+    sample: u64 = 8,
+    /// Keep the numbers of the last 24 hours in memory, for `funcache report --since`.
+    history: bool = true,
+    /// Show this many query patterns one by one in /metrics.
+    metrics_queries: usize = 20,
 });
 
 impl Config {

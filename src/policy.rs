@@ -133,6 +133,40 @@ pub enum No {
     SessionState,
 }
 
+impl No {
+    pub const COUNT: usize = 18;
+    pub const ALL: [No; No::COUNT] = [
+        No::Block(Block::NotSelect),
+        No::Block(Block::MultiStatement),
+        No::Block(Block::LockingRead),
+        No::Block(Block::SelectInto),
+        No::Block(Block::SessionFunction),
+        No::Block(Block::SessionVariable),
+        No::Block(Block::CalcFoundRows),
+        No::Block(Block::Unparsed),
+        No::NoRule,
+        No::RuleOff,
+        No::CommentOff,
+        No::TableLimit,
+        No::Nondeterministic,
+        No::NoTables,
+        No::TablesUnknown,
+        No::SystemTable,
+        No::InTransaction,
+        No::SessionState,
+    ];
+    /// Position in `ALL`.
+    pub fn index(self) -> usize {
+        No::ALL.iter().position(|n| *n == self).unwrap_or(0)
+    }
+    pub fn name(self) -> String {
+        match self {
+            No::Block(b) => crate::stats::name(&b),
+            n => crate::stats::name(&n),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grant {
     pub ttl_ms: u64,
@@ -327,6 +361,13 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasons_have_names() {
+        let names: std::collections::HashSet<_> = No::ALL.iter().map(|n| n.name()).collect();
+        assert_eq!(names.len(), No::COUNT);
+        assert!(No::ALL.iter().enumerate().all(|(i, n)| n.index() == i));
+    }
     use crate::{sql, stats::Digest};
 
     fn policy(t: &str) -> Policy {

@@ -9,7 +9,7 @@
 Every execution on the server is visible to the tests: they read views that contain UUID(), so two answers
 with the same id came from one execution.
 """
-import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback
+import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.request
 import faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
 
@@ -446,7 +446,7 @@ def query_rule_and_statistics(P):
     P.ctl("flush", "--table", f"{DB}.{v}")
     ne(one(c, f"select u from {v} where id = 1 and 'qr'='qr'"), b, "flushed by table")
     assert v in open(f"{TMP}/{P.name}.rules.toml").read(), "rules are kept in the file"
-    assert "funcache_queries_total" in __import__("urllib.request").request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+    assert "funcache_answers_total" in __import__("urllib.request").request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
 
 
 @test("local")
@@ -717,7 +717,7 @@ def prefetch_prepared_with_settings(P, L):
         eq({t.hour for _, t in seen}, {3}, X.name)
         assert 3 <= len(seen) <= 6, len(seen)
         d = [r for r in json.loads(X.ctl("queries", "--limit", "10000", "--json")) if "v_tz" in r["text"] and "where" in r["text"]]
-        assert d[0]["prefetch"] >= 2, d
+        assert d[0]["refresh"] >= 2, d
 
 
 @test("local")
@@ -725,7 +725,7 @@ def prefetch_stops_when_unused(P):
     v = table("pf3", rows=1)
     s = f"/* sqlcache: ttl=400ms */ select u from {v}"
     c = P.connect(); [one(c, s) for _ in range(5)]
-    d = lambda: [r for r in json.loads(P.ctl("queries", "--limit", "10000", "--json")) if v in r["text"]][0]["prefetch"]
+    d = lambda: [r for r in json.loads(P.ctl("queries", "--limit", "10000", "--json")) if v in r["text"]][0]["refresh"]
     time.sleep(1.5); n = d(); time.sleep(1); eq(d(), n)
     assert n <= 2, n
 
@@ -744,6 +744,126 @@ def pool_reuses_connections(P):
         c.close(); time.sleep(0.03)
     assert len(ids) <= 12, f"{len(ids)} server connections for 20 logins"
     assert P.totals()["pool_reused"] >= 8
+
+
+# ---------------------------------------------------------------- statistics
+
+def metrics(P):
+    """{name{labels}: value}, after checking that the page is well formed."""
+    page = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+    out, types = {}, {}
+    for l in page.splitlines():
+        if l.startswith("# TYPE"):
+            _, _, n, t = l.split()
+            assert n not in types, f"{n} twice"
+            types[n] = t
+        elif not l.startswith("#"):
+            l = l.replace('db_cluster="default",', "").replace('{db_cluster="default"}', "")
+            m = re.fullmatch(r'(funcache_\w+(?:{(?:\w+="(?:[^"\\\\]|\\\\.)*",?)+})?) ([-+.\w]+)', l)
+            assert m, l
+            assert m[1] not in out, l
+            out[m[1]] = float(m[2])
+            assert any(m[1].split("{")[0] in (n, n + "_bucket", n + "_sum", n + "_count") for n in types), l
+    return out
+
+
+def pattern(P, text):
+    return [r for r in json.loads(P.ctl("queries", "--limit", "10000", "--json")) if text in r["text"]][0]
+
+
+@test("statsonly")
+def report_and_metrics(P):
+    v, w = table("rep", rows=3), table("cand", rows=3, slow=0.01)
+    c = P.connect()
+    s = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
+    for _ in range(20):
+        one(c, s)
+    for i in range(60):
+        one(c, f"select u from {w} where id={i % 3 + 1}")
+    q(c, f"select id from {w} for update")
+    m, t = metrics(P), P.totals()
+    eq([m[f'funcache_answers_total{{source="{x}"}}'] for x in ("local", "shared", "waited", "database")], [19, 0, 0, 1])
+    eq(m['funcache_answers_total{source="not_cached"}'], t["bypass"])
+    eq(m['funcache_not_cached_total{reason="no_rule"}'], t["not_cached"]["no_rule"])
+    eq(m['funcache_response_seconds_count{source="local"}'], 19)
+    eq(m['funcache_response_seconds_bucket{source="local",le="+Inf"}'], 19)
+    assert m["funcache_database_saved_seconds_total"] > 0
+    i = pattern(P, w)["id"]
+    eq(m[f'funcache_query_answers_total{{query="{i}",source="database"}}'], 60)
+    r = json.loads(P.ctl("report", "--json"))
+    d = [x for x in r["candidates"] if x["id"] == i][0]
+    assert d["better"]["outdated_pct"] == 100, "uuid() changes every time"
+    eq([x["calls"] for x in r["works"] if v in x["text"]], [20])
+    assert "locking_read" in [x["reason"] for x in r["not_cached"]], r["not_cached"]
+    text = P.ctl("report", "--since", "5m")
+    assert d["command"] in text and "local cache" in text, text
+    # The command works as it is.
+    P.ctl(*d["command"].split()[1:])
+    one(c, f"select u from {w} where id=1"); one(c, f"select u from {w} where id=1")
+    assert pattern(P, w)["hit_local"] >= 1
+    assert P.ctl("report", "--since", "0s", ok=False)[0] != 0
+
+
+@test("local")
+def outdated_answers_are_found(P):
+    v = table("outd", rows=1)
+    q(direct(db=DB), f"create table if not exists outd_t (id int primary key, n int)")
+    q(direct(db=DB), "replace into outd_t values (1, 0)")
+    c = P.connect()
+    for i in range(40):
+        if i % 4 == 0:
+            q(c, f"update outd_t set n={i} where id=1")
+        one(c, "select n from outd_t where id=1")
+    r = pattern(P, "select n from outd_t")
+    assert r["would_hit_pct"][2] >= 95 and r["outdated_pct"][2] >= 80, r
+
+
+@test("prefetchuser")
+def refreshes_used_or_not(P):
+    v = table("ru", rows=2)
+    c = P.connect()
+    a, b = (f"/* sqlcache: ttl=600ms */ select {x} from {v} where id=1" for x in ("u", "u, id"))
+    end = time.time() + 3
+    q(c, b); q(c, b); q(c, b)
+    while time.time() < end:
+        one(c, a); time.sleep(0.02)
+    time.sleep(1.3)
+    ra, rb = pattern(P, f"select u from {v}"), pattern(P, f"select u, id from {v}")
+    assert ra["refresh_used"] >= 3 and ra["refresh_unused"] <= 1 and ra["refresh_hits"] > 50, ra
+    eq((rb["refresh"], rb["refresh_used"], rb["refresh_unused"]), (1, 0, 1), "nobody used it")
+    for r in (ra, rb):
+        eq(r["refresh_used"] + r["refresh_unused"], r["refresh"])
+        assert r["refresh_same"] == 0, "uuid() changes every time"
+    t = json.loads(P.ctl("report", "--json"))
+    assert t["refresh"]["unused"] >= 1 and rb["id"] in [x["id"] for x in t["wasted_refreshes"]], t["refresh"]
+
+
+@test("quiet")
+def statistics_switched_off(P):
+    c = P.connect()
+    v = table("qu", rows=1)
+    for _ in range(5):
+        one(c, f"/* sqlcache: ttl=60s */ select u from {v}")
+    m = metrics(P)
+    eq(m['funcache_answers_total{source="local"}'], 4)
+    assert not [k for k in m if "response_seconds" in k or "query=" in k]
+    eq(pattern(P, v)["sampled"], 0)
+    assert "local cache" in P.ctl("report")
+
+
+@test("fdb1", "tiny")
+def evicted_too_early(A, T):
+    v = table("ev", rows=1)
+    c = T.connect()
+    f = lambda i: q(c, f"/* sqlcache: ttl=60s */ select u, repeat('x', 200000), {i} from {v}")
+    first = [f(i) for i in range(30)]
+    time.sleep(1)
+    eq([f(i) for i in range(30)], first, "from the shared cache")
+    t = T.totals()
+    assert t["evicted"] >= 20 and t["early_shared"] >= 15 and t["hit_shared"] >= 15, t
+    assert t["shared_found"] >= 15 and t["shared_stored"] >= 25, t
+    r = T.ctl("report")
+    assert "Raise cache.local_size" in r and "lookups" in r, r
 
 
 # ---------------------------------------------------------------- several proxies
@@ -826,6 +946,9 @@ CONFIGS = {
     "limit3": PLAIN + '[cache]\nmax_same_query = 3\n',
     "untilwrite": PLAIN + '[cache]\nin_transaction = "until_write"\n',
     "prefetchuser": PLAIN + '[prefetch]\nuser = "prefetcher"\npassword = "prefetcher-pw"\n',
+    "statsonly": PLAIN,
+    "quiet": PLAIN + "[stats]\ntiming = false\nsample = 0\nhistory = false\nmetrics_queries = 0\n",
+    "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
     "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
 
@@ -835,7 +958,7 @@ MARIADB = "MariaDB" in one(direct(), "select version()")
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):

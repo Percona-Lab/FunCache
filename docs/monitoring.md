@@ -1,0 +1,103 @@
+# Is it worth it? Reports and monitoring
+
+Four ways to look at the same numbers:
+
+| | Good for |
+|---|---|
+| `funcache report` | Does the cache help this application, and what should I change? Start here. |
+| `funcache queries` | All query patterns, sorted by `load`, `calls`, `repeat`, `hits`, `saved` or `refresh` |
+| `/metrics` | Prometheus, with an [example dashboard](../contrib/grafana/funcache.json) for Grafana |
+| `funcache status` | All counters as JSON |
+
+`report` and `queries` have `--json`. `funcache report --since 1h` looks at the last hour only, up to `24h`.
+
+## Reading the report
+
+**Database time saved** compares two sums: the time queries took on the database, and the time they would have taken
+without the cache. Every answer from the cache counts with the time its query took when it last ran.
+Refreshes count as a cost. The result can be negative, which means the cache makes more work than it saves.
+
+**Answers from** splits the queries by where the answer came from, with response times measured in the proxy, from the
+arrival of the query to the end of its answer:
+
+- *local cache*: the memory of this proxy
+- *shared cache*: FoundationDB, put there by another proxy or before a restart, or no longer in local memory
+- *another client's query*: the same query was running already, so this client got the same answer
+- *database, not in cache*: may be cached, but was not there
+- *database, not cacheable*: no rule, or a reason listed at the end of the report
+
+**Local cache.** "Asked for a result that had been removed" counts queries whose result had to make room for others although
+it was still valid. If there are many, a larger `cache.local_size` helps. The proxy remembers only some of the removed
+results, so the number is a lower limit.
+
+**Shared cache.** A lookup that finds nothing takes longer, because the proxy then also takes the right to run the
+query. If the proxies rarely find anything, the shared cache costs more than it brings for this workload.
+
+**Refreshes** happen shortly before a popular result expires. When a refreshed result leaves the cache, it counts as
+
+- *used*, if at least one client got it. Without the refresh, one client would have had to wait for the database. The time
+  saved is one run of the query for each such result.
+- *unused*, if nobody did. Its database time was wasted. Other proxies that share the cache may have used it; one proxy
+  cannot see that.
+
+*Missed* are popular results that expired without a refresh, for example because no connection was free, with
+the time their queries take. "Returned the same result" close to 100% means that a longer TTL would save work.
+
+**Worth caching** lists queries that no rule covers yet. The proxy follows a sample of the queries and plays a cache with a
+TTL of 1 s, 10 s, 1 min and 10 min, without storing results. *cached* is the share of calls such a cache would have
+answered. *outdated* is how many of these answers would have differed from what the database really returned. The proposed
+TTL is the shortest one that gives at least 80% of what a longer one would give, among those with at most 5% outdated
+answers. If the result changes all the time, it is 1 s, and you have to decide whether that is acceptable.
+A query whose rows come back in a different order each time also counts as changed.
+
+The report covers one proxy. `funcache queries --all-nodes` and Grafana add up several.
+
+## Prometheus and Grafana
+
+Set `admin.listen` to an address Prometheus can reach, and `admin.token`. [contrib/prometheus.yml](../contrib/prometheus.yml)
+shows the scrape settings. Then import [contrib/grafana/funcache.json](../contrib/grafana/funcache.json).
+
+![The first part of the dashboard, with a test workload](grafana.png)
+
+Every metric has the label `db_cluster` with the setting `cluster`. The most useful ones:
+
+| Metric | |
+|---|---|
+| `funcache_answers_total{source}` | `local`, `shared`, `waited`, `database`, `not_cached` |
+| `funcache_response_seconds{source}` | histogram |
+| `funcache_database_seconds_total{by}` | `clients`, `refreshes` |
+| `funcache_database_saved_seconds_total` | what the answers from the cache would have taken |
+| `funcache_local_cache_removed_total{reason}` | `expired`, `evicted` |
+| `funcache_evicted_too_early_total{found}` | asked again; found in `shared`, or had to ask the `database` |
+| `funcache_shared_lookups_total{result}` | `found`, `missing`, `busy` |
+| `funcache_shared_lookup_seconds{found}` | histogram |
+| `funcache_refreshed_results_total{used}`, `funcache_refreshed_results_seconds_total{used}` | were refreshes useful, and their database time |
+| `funcache_refresh_missed_seconds_total` | query time of popular results that expired without a refresh |
+| `funcache_not_cached_total{reason}` | why queries could not use the cache |
+| `funcache_query_*{query}` | the query patterns with the most database time; `funcache_query_info` has their text |
+
+Query texts contain no values: these are replaced by `?`.
+
+An alert that is usually worth having: `funcache_shared_cache_available == 0`.
+
+## What it costs
+
+Measured with [cache-bench](https://github.com/Percona-Lab/cache-bench) (scenario P1, 64 clients, 1 KB results, 4 CPUs for
+proxy and driver together, 10 alternating runs, medians): no difference larger than the variation between runs, which was
+about 4%.
+
+| CPU time of the proxy per query | before these statistics | all on | all switched off |
+|---|---|---|---|
+| answered from local memory | 16.3 µs | 16.3 µs | 16.1 µs |
+| not cached | 30.9 µs | 31.1 µs | 30.8 µs |
+| answered from FoundationDB (8 runs) | 49.8 µs | 50.6 µs | not measured |
+
+The counters themselves are always on. The other parts can be switched off:
+
+```toml
+[stats]
+timing = true          # response times
+sample = 8             # candidates: follow one statement in 8; 0 = off
+history = true         # report --since
+metrics_queries = 20   # patterns in /metrics; 0 = totals only
+```

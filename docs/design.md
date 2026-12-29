@@ -61,6 +61,11 @@ when it prepares or refreshes a statement. An ordinary comment is sent unchanged
 8. The result goes to the waiting clients and the local tier, then in the background to FoundationDB, which also
    releases the lease.
 
+Every new result goes to FoundationDB at once, not only when it proves popular or leaves local memory. Other proxies that
+wait for the same result get it this way, and it survives a restart of the proxy. The price is one write for every
+result, wasted for queries that never repeat. Other choices, such as writing on the second use, have not been compared
+by measurement yet. `funcache report` shows how much was stored and how often something was found.
+
 If the result cannot be shared (too large, or with warnings), the waiting clients run the query themselves, at most
 `max_same_query` at a time, so that waiting does not turn into a stampede. After three such results in a row for a query
 pattern, clients no longer wait for each other but start at once, within the same limit, until a result of that pattern
@@ -98,6 +103,21 @@ background until it is back. Proxies that start during an outage fail, because t
 
 Times are compared between proxies, so their clocks must be synchronized. A difference shifts the age of shared
 results by the same amount.
+
+## Statistics
+
+Counters are kept in 16 sets, and a thread always uses the same one, so that threads do not wait for each other's memory.
+Reading adds them up. Per query pattern there is one set. The rest is described in [monitoring](monitoring.md); some details:
+
+- A refreshed result counts itself as used or unused when it is dropped, however that happens.
+- Results evicted while still valid leave a mark in a small table of one word per slot. The next lookup of the same key
+  finds it. Newer marks overwrite older ones.
+- Candidates: for a sample of the keys, the proxy keeps for four TTLs when a cache would have stored the result, and
+  a hash of it.
+
+What we took from others: cache hits next to database runs for each query (ProxySQL), separate numbers for each tier
+(MaxScale), refreshes by whether the result had changed or was used (ReadySet), eviction apart from expiry and reasons for
+not caching (Varnish). None of those we looked at shows the database time saved.
 
 ## PostgreSQL later
 
