@@ -75,7 +75,7 @@ impl App {
             started: now_ms(),
             policy: Default::default(),
             reg: Default::default(),
-            local: Local::new(cfg.cache.local_size.0),
+            local: Local::new(cfg.cache.local_size.0, cfg.cache.max_result.0),
             shared: shared.map(|fdb| {
                 Arc::new(Shared {
                     fdb,

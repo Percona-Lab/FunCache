@@ -4,7 +4,7 @@ use super::auth::{Login, Verdict, relay};
 use super::backend::{BackConn, Exec, Want, can_replay, effective, exchange, rerun};
 use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Job};
-use crate::cache::{Cmd, Entry, Join, Key, Outcome, Spec, wait};
+use crate::cache::{Cmd, Entry, Join, Key, Outcome, Spec, exact, wait};
 use crate::policy::{Grant, InTransaction, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
@@ -589,7 +589,7 @@ impl Session {
             canon(&mut h, &sql, &sc);
             let effects = if digest.shape.kind == Kind::Select { vec![] } else { sql::effects(&sql, &sc) };
             let st = Stmt {
-                sql: sent.map_or(sql, |s| s.slice(1..)),
+                sql: exact(&sent.map_or(sql, |s| s.slice(1..))),
                 digest,
                 directive: sc.directive,
                 canon: *h.finalize().as_bytes(),
@@ -616,7 +616,9 @@ impl Session {
         if n > 0 {
             let nulls = 10 + n.div_ceil(8);
             match p.get(nulls) {
-                Some(1) if p.len() >= nulls + 1 + 2 * n => st.types = p.slice(nulls + 1..nulls + 1 + 2 * n),
+                Some(1) if p.len() >= nulls + 1 + 2 * n => {
+                    st.types = exact(&p.slice(nulls + 1..nulls + 1 + 2 * n));
+                }
                 Some(0) if !st.types.is_empty() => {
                     let mut b = BytesMut::with_capacity(p.len() + 2 * n);
                     b.extend_from_slice(&p[5..nulls]);
@@ -816,7 +818,7 @@ impl Session {
                 set_log: self.set_log.iter().map(|s| s.sql.clone()).collect(),
                 replayable: can_replay(self.charset),
                 ctx: self.ctx,
-                cmd: r.cmd,
+                cmd: r.cmd.exact(),
                 digest: r.digest.clone(),
                 directive: r.directive,
             });

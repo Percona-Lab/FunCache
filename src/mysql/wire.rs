@@ -96,22 +96,41 @@ impl AsyncWrite for Io {
 pub struct Conn {
     pub io: Io,
     pub rbuf: BytesMut,
+    /// How much to read at once: follows the amount that arrives.
+    chunk: usize,
 }
+
+const CHUNK_MIN: usize = 4 << 10;
+const CHUNK_MAX: usize = 256 << 10;
 
 const MAX_COMMAND: usize = 1 << 30;
 
 impl Conn {
     pub fn new(s: TcpStream) -> Self {
         let _ = s.set_nodelay(true);
-        Conn { io: Io::Tcp(s), rbuf: BytesMut::new() }
+        Conn { io: Io::Tcp(s), rbuf: BytesMut::new(), chunk: CHUNK_MIN }
     }
     pub fn is_tls(&self) -> bool {
         !matches!(self.io, Io::Tcp(_))
     }
     /// Read whatever is available. Cancel-safe. 0 = closed.
     pub async fn fill(&mut self) -> io::Result<usize> {
-        self.rbuf.reserve(16 << 10);
-        self.io.read_buf(&mut self.rbuf).await
+        if let Io::Tcp(s) = &self.io {
+            if self.rbuf.is_empty() {
+                // Most connections are idle most of the time: they need no buffer until something arrives.
+                self.rbuf = BytesMut::new();
+            }
+            s.readable().await?;
+        }
+        self.rbuf.reserve(self.chunk);
+        let room = self.rbuf.capacity() - self.rbuf.len();
+        let n = self.io.read_buf(&mut self.rbuf).await?;
+        if n == room {
+            self.chunk = (self.chunk * 4).min(CHUNK_MAX);
+        } else if n < self.chunk / 4 {
+            self.chunk = (self.chunk / 2).max(CHUNK_MIN);
+        }
+        Ok(n)
     }
     /// Next complete packet with headers (several frames if longer than 16 MB). Cancel-safe.
     pub async fn frame(&mut self) -> io::Result<Option<Bytes>> {

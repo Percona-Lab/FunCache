@@ -7,6 +7,7 @@ use crate::sql::Directive;
 use crate::stats::Digest;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
+use quick_cache::OptionsBuilder;
 use quick_cache::sync::Cache;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -41,6 +42,21 @@ pub enum Cmd {
     },
 }
 
+/// A copy that uses only as much memory as it is long. What comes from the network is a part of a read buffer of
+/// 16 KB or more, and keeps all of it in memory.
+pub fn exact(b: &Bytes) -> Bytes {
+    Bytes::copy_from_slice(b)
+}
+
+impl Cmd {
+    pub fn exact(&self) -> Cmd {
+        match self {
+            Cmd::Query(q) => Cmd::Query(exact(q)),
+            Cmd::Stmt { sql, exec } => Cmd::Stmt { sql: exact(sql), exec: exact(exec) },
+        }
+    }
+}
+
 /// What travels to the shared tier: a complete server response and its times.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Stored {
@@ -70,7 +86,9 @@ const STATUS_IN_TRANS_RO: u16 = 0x2000;
 pub const STATUS_SESSION: u16 = STATUS_IN_TRANS | STATUS_AUTOCOMMIT | STATUS_IN_TRANS_RO;
 
 impl Entry {
-    pub fn new(key: Key, s: Stored, spec: Arc<Spec>) -> Arc<Self> {
+    pub fn new(key: Key, mut s: Stored, spec: Arc<Spec>) -> Arc<Self> {
+        s.wire = exact(&s.wire);
+        s.status_at.shrink_to_fit();
         let tables = spec.digest.shape.tables.iter().map(|t| crate::policy::qualify(t, &spec.db)).collect();
         Arc::new(Entry { key, s, hits: AtomicU32::new(0), tables, spec })
     }
@@ -99,9 +117,9 @@ impl Entry {
 pub struct Weigh;
 impl quick_cache::Weighter<Key, Arc<Entry>> for Weigh {
     fn weight(&self, _: &Key, e: &Arc<Entry>) -> u64 {
-        // The entry, its spec and queue slot take roughly 600 bytes besides the payload.
+        // Measured: the entry, its spec, the refresh list and the allocator take about 1000 bytes besides the payload.
         e.s.wire.len() as u64
-            + 600
+            + 1000
             + match &e.spec.cmd {
                 Cmd::Query(q) => q.len() as u64,
                 Cmd::Stmt { sql, exec } => (sql.len() + exec.len()) as u64,
@@ -117,9 +135,19 @@ pub struct Local {
 }
 
 impl Local {
-    pub fn new(size: u64) -> Self {
+    /// `max_result`: the largest result that will be stored.
+    pub fn new(size: u64, max_result: u64) -> Self {
+        // The cache is divided into parts with their own locks. A result must fit into one part, together with others.
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+        let parts = (size / (4 * max_result.max(1))).clamp(1, 4 * cpus);
+        let opt = OptionsBuilder::new()
+            .estimated_items_capacity((size / 2000).clamp(1000, 50_000_000) as usize)
+            .weight_capacity(size)
+            .shards(1 << parts.ilog2())
+            .build()
+            .expect("all required options are set");
         Local {
-            map: Cache::with_weighter((size / 2000).clamp(1000, 50_000_000) as usize, size, Weigh),
+            map: Cache::with_options(opt, Weigh, Default::default(), Default::default()),
             skip: Cache::new(20_000),
             flights: Flights::default(),
         }
@@ -206,5 +234,21 @@ pub async fn wait(mut rx: watch::Receiver<Outcome>) -> Outcome {
     match rx.wait_for(|o| !matches!(o, Outcome::Pending)).await {
         Ok(o) => o.clone(),
         Err(_) => Outcome::Abandoned,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn largest_results_fit() {
+        for (size, max) in [(64 << 20, 4 << 20), (256 << 20, 4 << 20), (256 << 20, 8 << 20), (4 << 30, 8 << 20)] {
+            let l = Local::new(size, max);
+            assert!(l.map.shard_capacity() >= 4 * max, "{size} {max}");
+            assert!(l.map.capacity() >= size);
+        }
+        // Smaller than one result: still works.
+        assert_eq!(Local::new(1 << 20, 4 << 20).map.num_shards(), 1);
     }
 }
