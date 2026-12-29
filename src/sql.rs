@@ -1,0 +1,922 @@
+//! A small, allocation-light SQL scanner.
+//!
+//! The proxy does not need a full parse tree. It needs to know, for every statement: may the result be
+//! cached at all, which tables are involved, what is the statement's pattern (digest), and does it change
+//! the session in a way that changes later results. When the scanner is unsure it says so, and callers
+//! treat "unsure" as "do not cache".
+
+use std::hash::Hasher;
+use xxhash_rust::xxh3::Xxh3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum T {
+    Word,
+    /// `quoted`
+    Ident,
+    Str,
+    /// "double quoted": a string, or an identifier under ANSI_QUOTES.
+    DStr,
+    Num,
+    Param,
+    /// @x
+    UserVar,
+    /// @@x
+    SysVar,
+    P(u8),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Tok {
+    pub t: T,
+    pub s: u32,
+    pub e: u32,
+}
+
+impl Tok {
+    fn text<'a>(&self, sql: &'a [u8]) -> &'a [u8] {
+        &sql[self.s as usize..self.e as usize]
+    }
+}
+
+/// Instruction given in a `/* funcache: ... */` comment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Directive {
+    /// 0 means "do not cache".
+    pub ttl_ms: Option<u64>,
+    pub prefetch: Option<bool>,
+    /// Ignore the stored result, run the query and store the new result.
+    pub refresh: bool,
+}
+
+pub struct Scan {
+    pub toks: Vec<Tok>,
+    pub directive: Option<Directive>,
+    /// Byte ranges of the statement without ordinary comments. Hints and `/*! */` stay in.
+    pub canon: Vec<(u32, u32)>,
+    /// Unterminated string or comment.
+    pub broken: bool,
+}
+
+fn is_word_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80
+}
+fn is_word(c: u8) -> bool {
+    is_word_start(c) || c.is_ascii_digit()
+}
+
+pub fn parse_duration_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let n = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let v: f64 = s[..n].parse().ok()?;
+    let mult = match s[n..].trim() {
+        "ms" => 1.0,
+        "" | "s" | "sec" => 1000.0,
+        "m" | "min" => 60_000.0,
+        "h" => 3_600_000.0,
+        _ => return None,
+    };
+    Some((v * mult) as u64)
+}
+
+fn parse_directive(body: &str) -> Option<Directive> {
+    let body = body.trim();
+    if let Some(rest) = body.strip_prefix("funcache:") {
+        let mut d = Directive::default();
+        for part in rest.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+            match part.split_once('=').unwrap_or((part, "")) {
+                ("off", _) => d.ttl_ms = Some(0),
+                ("refresh", _) => d.refresh = true,
+                ("ttl", v) => d.ttl_ms = parse_duration_ms(v),
+                ("prefetch", v) => d.prefetch = Some(matches!(v, "" | "on" | "1" | "true")),
+                _ => tracing::debug!("unknown funcache directive: {part}"),
+            }
+        }
+        return Some(d);
+    }
+    // ProxySQL annotation: /*+ ;cache_ttl=5000 */ in milliseconds.
+    let rest = body.strip_prefix('+')?;
+    if !rest.trim_start().starts_with(';') {
+        return None;
+    }
+    rest.split(';').find_map(|p| p.trim().strip_prefix("cache_ttl=")).and_then(|v| v.trim().parse().ok()).map(|v| {
+        Directive { ttl_ms: Some(v), ..Default::default() }
+    })
+}
+
+/// Split a statement into tokens. `nobs` is the NO_BACKSLASH_ESCAPES state of the session.
+pub fn scan(sql: &[u8], nobs: bool) -> Scan {
+    let mut out = Scan { toks: Vec::with_capacity(32), directive: None, canon: Vec::with_capacity(2), broken: false };
+    let n = sql.len();
+    let mut i = 0;
+    let mut keep = 0; // start of the current comment-free range
+    let mut versioned = false;
+    macro_rules! drop_comment {
+        ($from:expr, $to:expr) => {{
+            if $from > keep {
+                out.canon.push((keep as u32, $from as u32));
+            }
+            keep = $to;
+        }};
+    }
+    while i < n {
+        let c = sql[i];
+        let s = i;
+        let t = match c {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
+                i += 1;
+                continue;
+            }
+            b'#' => {
+                while i < n && sql[i] != b'\n' {
+                    i += 1;
+                }
+                drop_comment!(s, i);
+                continue;
+            }
+            b'-' if sql.get(i + 1) == Some(&b'-') && sql.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) => {
+                while i < n && sql[i] != b'\n' {
+                    i += 1;
+                }
+                drop_comment!(s, i);
+                continue;
+            }
+            b'*' if versioned && sql.get(i + 1) == Some(&b'/') => {
+                versioned = false;
+                i += 2;
+                continue;
+            }
+            b'/' if sql.get(i + 1) == Some(&b'*') => {
+                let after = sql.get(i + 2).copied().unwrap_or(0);
+                if after == b'!' || (after == b'M' && sql.get(i + 3) == Some(&b'!')) {
+                    // Executable comment: its content is part of the statement.
+                    i += if after == b'!' { 3 } else { 4 };
+                    while i < n && sql[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    versioned = true;
+                    continue;
+                }
+                match find(&sql[i + 2..], b"*/") {
+                    Some(p) => {
+                        let body = &sql[i + 2..i + 2 + p];
+                        i += p + 4;
+                        let dir = std::str::from_utf8(body).ok().and_then(parse_directive);
+                        if dir.is_some() {
+                            out.directive = dir;
+                        }
+                        // Optimizer hints influence the statement, so they stay in the key.
+                        if dir.is_some() || after != b'+' {
+                            drop_comment!(s, i);
+                        }
+                    }
+                    None => {
+                        out.broken = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            b'\'' | b'"' | b'`' => {
+                i += 1;
+                loop {
+                    if i >= n {
+                        out.broken = true;
+                        break;
+                    }
+                    if sql[i] == b'\\' && c != b'`' && !nobs {
+                        i += 2;
+                    } else if sql[i] == c {
+                        if sql.get(i + 1) == Some(&c) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                i = i.min(n);
+                match c {
+                    b'\'' => T::Str,
+                    b'"' => T::DStr,
+                    _ => T::Ident,
+                }
+            }
+            b'0'..=b'9' => {
+                num(sql, &mut i);
+                T::Num
+            }
+            b'.' if sql.get(i + 1).is_some_and(u8::is_ascii_digit)
+                && !matches!(out.toks.last(), Some(t) if t.e as usize == i && matches!(t.t, T::Word | T::Ident)) =>
+            {
+                num(sql, &mut i);
+                T::Num
+            }
+            b'?' => {
+                i += 1;
+                T::Param
+            }
+            b'@' => {
+                i += 1;
+                let sys = sql.get(i) == Some(&b'@');
+                if sys {
+                    i += 1;
+                }
+                while i < n && (is_word(sql[i]) || sql[i] == b'.') {
+                    i += 1;
+                }
+                if sys { T::SysVar } else { T::UserVar }
+            }
+            c if is_word_start(c) => {
+                while i < n && is_word(sql[i]) {
+                    i += 1;
+                }
+                T::Word
+            }
+            _ => {
+                i += 1;
+                T::P(c)
+            }
+        };
+        out.toks.push(Tok { t, s: s as u32, e: i as u32 });
+    }
+    if keep < n {
+        out.canon.push((keep as u32, n as u32));
+    }
+    while matches!(out.toks.last(), Some(Tok { t: T::P(b';'), .. })) {
+        out.toks.pop();
+    }
+    out
+}
+
+fn num(sql: &[u8], i: &mut usize) {
+    while *i < sql.len()
+        && (is_word(sql[*i])
+            || sql[*i] == b'.'
+            || (matches!(sql[*i], b'+' | b'-')
+                && matches!(sql[*i - 1], b'e' | b'E')
+                && !sql[..*i].ends_with(b"0xe")
+                && sql.get(*i + 1).is_some_and(u8::is_ascii_digit)))
+    {
+        *i += 1;
+    }
+}
+
+fn find(h: &[u8], needle: &[u8]) -> Option<usize> {
+    h.windows(needle.len()).position(|w| w == needle)
+}
+
+impl Scan {
+    /// Hash of the statement pattern: literals become `?`, lists collapse, unquoted words ignore case.
+    pub fn digest(&self, sql: &[u8]) -> u64 {
+        struct H(Xxh3);
+        impl Sink for H {
+            fn put(&mut self, b: &[u8]) {
+                self.0.write(b);
+                self.0.write(b" ");
+            }
+        }
+        let mut h = H(Xxh3::new());
+        self.normalize(sql, &mut h);
+        h.0.digest()
+    }
+
+    pub fn digest_text(&self, sql: &[u8]) -> String {
+        struct S(Vec<u8>);
+        impl Sink for S {
+            fn put(&mut self, b: &[u8]) {
+                let tight = matches!(b, b"," | b")" | b"." | b";") || matches!(self.0.last(), Some(b'(' | b'.') | None);
+                if !tight {
+                    self.0.push(b' ');
+                }
+                self.0.extend_from_slice(b);
+            }
+        }
+        let mut s = S(Vec::with_capacity(sql.len()));
+        self.normalize(sql, &mut s);
+        s.0.truncate(4096);
+        String::from_utf8_lossy(&s.0).into_owned()
+    }
+
+    fn normalize(&self, sql: &[u8], out: &mut impl Sink) {
+        let mut buf = [0u8; 64];
+        let mut lit = false; // the last thing written was a literal
+        let mut comma = false; // a comma after a literal is pending
+        for t in &self.toks {
+            let is_lit = matches!(t.t, T::Str | T::DStr | T::Num | T::Param);
+            if is_lit {
+                if comma || !lit {
+                    if !comma {
+                        out.put(b"?");
+                    }
+                }
+                comma = false;
+                lit = true;
+                continue;
+            }
+            if comma {
+                out.put(b",");
+                comma = false;
+            }
+            if lit && t.t == T::P(b',') {
+                comma = true;
+                continue;
+            }
+            lit = false;
+            let x = t.text(sql);
+            if t.t == T::Word && x.len() <= buf.len() {
+                let b = &mut buf[..x.len()];
+                b.copy_from_slice(x);
+                b.make_ascii_lowercase();
+                out.put(b);
+            } else {
+                out.put(x);
+            }
+        }
+    }
+}
+
+trait Sink {
+    fn put(&mut self, b: &[u8]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Select,
+    Write,
+    Set,
+    Use,
+    Other,
+}
+
+/// Why a statement can never, or only on explicit request, be cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Block {
+    NotSelect,
+    MultiStatement,
+    LockingRead,
+    SelectInto,
+    SessionFunction,
+    SessionVariable,
+    CalcFoundRows,
+    Unparsed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Effect {
+    #[default]
+    None,
+    /// Assignments (variable, statement text to replay). `opaque` = the value cannot be known.
+    Set { vars: Vec<SetVar>, opaque: bool },
+    Use(String),
+    /// Tables written; None = unknown, treat as all.
+    Write(Option<Vec<String>>),
+    /// CALL, EXECUTE: may do anything to the session.
+    Opaque,
+    TempTable(String),
+    LockTables,
+    UnlockTables,
+    Kill(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetVar {
+    pub name: String,
+    pub sql: String,
+    /// The new value depends on earlier session state.
+    pub chained: bool,
+}
+
+/// Everything that is the same for all statements of one pattern.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    pub kind: Kind,
+    /// Referenced tables in lower case, as written: `t` or `db.t`.
+    pub tables: Vec<String>,
+    pub tables_unknown: bool,
+    pub block: Option<Block>,
+    /// Uses NOW(), RAND() and the like: only cached when asked for explicitly.
+    pub nondeterministic: bool,
+}
+
+fn word_eq(sql: &[u8], t: &Tok, w: &str) -> bool {
+    t.t == T::Word && t.text(sql).eq_ignore_ascii_case(w.as_bytes())
+}
+fn lower(sql: &[u8], t: &Tok) -> String {
+    let x = String::from_utf8_lossy(t.text(sql));
+    match t.t {
+        T::Ident => x[1..x.len().saturating_sub(1).max(1)].replace("``", "`").to_lowercase(),
+        _ => x.to_lowercase(),
+    }
+}
+
+const NONDET: &[&str] = &[
+    "now", "sysdate", "curdate", "curtime", "current_timestamp", "current_date", "current_time", "localtime",
+    "localtimestamp", "utc_timestamp", "utc_date", "utc_time", "unix_timestamp", "rand", "uuid", "uuid_short",
+    "random_bytes", "uuid_v4", "uuid_v7", "sys_guid",
+];
+/// These work without parentheses.
+const NONDET_BARE: &[&str] = &[
+    "current_timestamp", "current_date", "current_time", "localtime", "localtimestamp", "utc_timestamp", "utc_date",
+    "utc_time", "sysdate",
+];
+const SESSION_FN: &[&str] = &[
+    "connection_id", "last_insert_id", "found_rows", "row_count", "get_lock", "release_lock", "release_all_locks",
+    "is_free_lock", "is_used_lock", "sleep", "benchmark", "user", "current_user", "session_user", "system_user",
+    "current_role", "load_file", "master_pos_wait", "source_pos_wait", "wait_for_executed_gtid_set", "master_gtid_wait",
+    "nextval", "lastval", "setval", "ps_current_thread_id", "roles_graphml", "icu_version",
+];
+
+/// Analyse the statement pattern. Called once per digest.
+pub fn shape(sql: &[u8], sc: &Scan) -> Shape {
+    let toks = &sc.toks[..];
+    let first = toks.iter().find(|t| t.t != T::P(b'(')).map(|t| lower(sql, t)).unwrap_or_default();
+    let mut kind = match first.as_str() {
+        "select" | "with" | "table" | "values" => Kind::Select,
+        "insert" | "update" | "delete" | "replace" | "load" | "truncate" | "alter" | "drop" | "rename" | "create"
+        | "import" | "optimize" => Kind::Write,
+        "set" => Kind::Set,
+        "use" => Kind::Use,
+        _ => Kind::Other,
+    };
+    let mut block = None;
+    let mut deny = |b: Block| {
+        block.get_or_insert(b);
+    };
+    if sc.broken {
+        deny(Block::Unparsed);
+    }
+    let mut nondeterministic = false;
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate() {
+        let next = toks.get(i + 1).map(|t| t.t);
+        let after_dot = i > 0 && toks[i - 1].t == T::P(b'.');
+        match t.t {
+            T::P(b'(') => depth += 1,
+            T::P(b')') => depth -= 1,
+            T::P(b';') => deny(Block::MultiStatement),
+            T::UserVar | T::SysVar => deny(Block::SessionVariable),
+            T::Word if !after_dot => {
+                let w = lower(sql, t);
+                let w = w.as_str();
+                let call = next == Some(T::P(b'('));
+                if first == "with" && depth == 0 && matches!(w, "update" | "delete" | "insert" | "replace") && !call {
+                    kind = Kind::Write;
+                }
+                if call && SESSION_FN.contains(&w) || w == "current_user" || w == "current_role" {
+                    deny(Block::SessionFunction);
+                }
+                if call && NONDET.contains(&w) || NONDET_BARE.contains(&w) {
+                    nondeterministic = true;
+                }
+                match w {
+                    "sql_calc_found_rows" => deny(Block::CalcFoundRows),
+                    "into" => deny(Block::SelectInto),
+                    "sql_no_cache" => {}
+                    "for" if toks.get(i + 1).is_some_and(|n| word_eq(sql, n, "update") || word_eq(sql, n, "share")) => {
+                        deny(Block::LockingRead)
+                    }
+                    "lock" if toks.get(i + 1).is_some_and(|n| word_eq(sql, n, "in")) => deny(Block::LockingRead),
+                    // MariaDB: NEXT VALUE FOR seq
+                    "next" | "previous" if toks.get(i + 1).is_some_and(|n| word_eq(sql, n, "value")) => {
+                        deny(Block::SessionFunction)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind != Kind::Select {
+        block = Some(if block == Some(Block::MultiStatement) { Block::MultiStatement } else { Block::NotSelect });
+    }
+    let (tables, tables_unknown) = tables(sql, toks);
+    Shape { kind, tables, tables_unknown: tables_unknown || sc.broken, block, nondeterministic }
+}
+
+/// Collect table names. Returns (names, unsure).
+fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
+    #[derive(Clone, Copy, Default)]
+    struct Level {
+        in_from: bool,
+        expect: bool,
+        func_from: bool, // FROM here belongs to EXTRACT(), TRIM(), ...
+    }
+    let mut st = vec![Level::default()];
+    let mut found: Vec<(String, usize)> = vec![];
+    let mut unknown = false;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i];
+        let lv = st.last_mut().unwrap();
+        match t.t {
+            T::P(b'(') => {
+                let func_from = i > 0
+                    && ["extract", "trim", "substring", "substr", "mid", "overlay"]
+                        .iter()
+                        .any(|f| word_eq(sql, &toks[i - 1], f));
+                let new = Level { in_from: lv.expect, expect: lv.expect, func_from };
+                lv.expect = false;
+                st.push(new);
+            }
+            T::P(b')') => {
+                if st.len() > 1 {
+                    st.pop();
+                }
+            }
+            T::P(b',') if lv.in_from => lv.expect = true,
+            T::P(b'{') if lv.expect => unknown = true,
+            T::P(b';') => *lv = Level::default(),
+            T::DStr | T::Str if lv.expect => {
+                unknown = true;
+                lv.expect = false;
+            }
+            T::Word | T::Ident => {
+                let kw = if t.t == T::Word { lower(sql, &t) } else { String::new() };
+                let after_dot = i > 0 && toks[i - 1].t == T::P(b'.');
+                match kw.as_str() {
+                    _ if after_dot => {}
+                    "from" => {
+                        if !lv.func_from {
+                            (lv.in_from, lv.expect) = (true, true);
+                        }
+                    }
+                    "join" if in_for_hint(sql, toks, i) => {}
+                    "order" | "group" if in_for_hint(sql, toks, i) => {}
+                    "join" => (lv.in_from, lv.expect) = (true, true),
+                    "straight_join" if lv.in_from => (lv.in_from, lv.expect) = (true, true),
+                    // ON DUPLICATE KEY UPDATE, FOR UPDATE, ON UPDATE are not table positions.
+                    "update" if i > 0 && ["key", "for", "on"].iter().any(|w| word_eq(sql, &toks[i - 1], w)) => {
+                        *lv = Level::default()
+                    }
+                    "insert" | "replace" if toks.get(i + 1).is_some_and(|n| n.t == T::P(b'(')) => {}
+                    "update" | "insert" | "replace" | "table" | "into" | "truncate" => {
+                        (lv.in_from, lv.expect) = (kw == "update", true)
+                    }
+                    "low_priority" | "delayed" | "high_priority" | "ignore" | "quick" | "lateral" | "only"
+                        if lv.expect => {}
+                    "dual" if lv.expect => lv.expect = false,
+                    "where" | "group" | "order" | "having" | "limit" | "union" | "except" | "intersect" | "window"
+                    | "select" | "set" | "values" | "for" | "returning" | "with"
+                        if !(kw == "for" && in_index_hint(sql, toks, i)) =>
+                    {
+                        (lv.in_from, lv.expect) = (false, false)
+                    }
+                    _ if lv.expect => {
+                        lv.expect = false;
+                        let mut name = lower(sql, &t);
+                        let start = i;
+                        while toks.get(i + 1).is_some_and(|d| d.t == T::P(b'.')) {
+                            let Some(n) = toks.get(i + 2) else { break };
+                            if n.t == T::DStr {
+                                unknown = true;
+                            }
+                            name = format!("{name}.{}", lower(sql, n));
+                            i += 2;
+                        }
+                        // Table functions such as JSON_TABLE( are not tables.
+                        let call = kw_call(toks, i) && t.t == T::Word && !matches!(prev_word(sql, toks, start).as_str(), "into" | "insert" | "replace");
+                        if !call {
+                            found.push((name, start));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // Remove names defined by WITH, except where the name still means the real table.
+    let ctes = ctes(sql, toks);
+    let mut out: Vec<String> = found
+        .into_iter()
+        .filter(|(n, pos)| !ctes.iter().any(|(c, end, recursive)| c == n && (*recursive || pos > end)))
+        .map(|(n, _)| n)
+        .collect();
+    out.sort();
+    out.dedup();
+    (out, unknown)
+}
+
+/// USE INDEX FOR JOIN (...) inside a table reference.
+fn in_index_hint(sql: &[u8], toks: &[Tok], i: usize) -> bool {
+    i > 0 && (word_eq(sql, &toks[i - 1], "index") || word_eq(sql, &toks[i - 1], "key"))
+}
+fn in_for_hint(sql: &[u8], toks: &[Tok], i: usize) -> bool {
+    i > 1 && word_eq(sql, &toks[i - 1], "for") && in_index_hint(sql, toks, i - 1)
+}
+fn kw_call(toks: &[Tok], i: usize) -> bool {
+    toks.get(i + 1).is_some_and(|n| n.t == T::P(b'('))
+}
+fn prev_word(sql: &[u8], toks: &[Tok], i: usize) -> String {
+    if i == 0 { String::new() } else { lower(sql, &toks[i - 1]) }
+}
+
+/// (name, index of the token that closes its definition, recursive)
+fn ctes(sql: &[u8], toks: &[Tok]) -> Vec<(String, usize, bool)> {
+    let mut out = vec![];
+    let close = |mut i: usize| {
+        let mut d = 0;
+        while i < toks.len() {
+            match toks[i].t {
+                T::P(b'(') => d += 1,
+                T::P(b')') => {
+                    d -= 1;
+                    if d == 0 {
+                        return i;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        toks.len()
+    };
+    for w in 0..toks.len() {
+        if !word_eq(sql, &toks[w], "with") {
+            continue;
+        }
+        let mut i = w + 1;
+        let recursive = toks.get(i).is_some_and(|t| word_eq(sql, t, "recursive"));
+        if recursive {
+            i += 1;
+        }
+        while let Some(t) = toks.get(i).filter(|t| matches!(t.t, T::Word | T::Ident)) {
+            let name = lower(sql, t);
+            i += 1;
+            if toks.get(i).is_some_and(|t| t.t == T::P(b'(')) {
+                i = close(i) + 1;
+            }
+            if !toks.get(i).is_some_and(|t| word_eq(sql, t, "as")) {
+                break;
+            }
+            let end = close(i + 1);
+            out.push((name, end, recursive));
+            i = end + 1;
+            if !toks.get(i).is_some_and(|t| t.t == T::P(b',')) {
+                break;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// What the statement does to the session. A multi-statement string yields one effect per statement.
+pub fn effects(sql: &[u8], sc: &Scan) -> Vec<Effect> {
+    sc.toks.split(|t| t.t == T::P(b';')).filter(|p| !p.is_empty()).map(|p| effect(sql, p)).collect()
+}
+
+fn effect(sql: &[u8], toks: &[Tok]) -> Effect {
+    let w = |i: usize| toks.get(i).map(|t| lower(sql, t)).unwrap_or_default();
+    let first = w(0);
+    match first.as_str() {
+        "set" => set_effect(sql, toks),
+        "use" => Effect::Use(toks.get(1).map(|t| original(sql, t)).unwrap_or_default()),
+        "call" | "execute" | "prepare" => {
+            if first == "prepare" { Effect::None } else { Effect::Opaque }
+        }
+        "lock" => Effect::LockTables,
+        "unlock" => Effect::UnlockTables,
+        "kill" => match toks.last().filter(|t| t.t == T::Num) {
+            Some(t) => String::from_utf8_lossy(t.text(sql)).parse().map(Effect::Kill).unwrap_or_default(),
+            None => Effect::None,
+        },
+        "create" if toks.iter().take(4).any(|t| word_eq(sql, t, "temporary")) => {
+            let p = toks.iter().position(|t| word_eq(sql, t, "table")).unwrap_or(0) + 1;
+            let p = if w(p) == "if" { p + 3 } else { p };
+            let name = if toks.get(p + 1).is_some_and(|t| t.t == T::P(b'.')) { w(p + 2) } else { w(p) };
+            Effect::TempTable(name)
+        }
+        "insert" | "update" | "delete" | "replace" | "with" => {
+            if first == "with" && !toks.iter().any(|t| ["update", "delete"].iter().any(|k| word_eq(sql, t, k))) {
+                return Effect::None;
+            }
+            let (t, unknown) = tables(sql, toks);
+            Effect::Write((!unknown && !t.is_empty()).then_some(t))
+        }
+        "load" | "truncate" | "alter" | "drop" | "rename" | "create" | "import" => Effect::Write(None),
+        _ => Effect::None,
+    }
+}
+
+fn original(sql: &[u8], t: &Tok) -> String {
+    let x = String::from_utf8_lossy(t.text(sql)).into_owned();
+    if t.t == T::Ident { x[1..x.len() - 1].replace("``", "`") } else { x }
+}
+
+fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
+    let mut vars = vec![];
+    let mut opaque = false;
+    let body = &toks[1..];
+    let head = body.first().map(|t| lower(sql, t)).unwrap_or_default();
+    if matches!(head.as_str(), "statement") {
+        return Effect::Write(None); // MariaDB: SET STATEMENT ... FOR <any statement>
+    }
+    if matches!(head.as_str(), "password" | "transaction" | "default" | "resource") {
+        return Effect::None;
+    }
+    let raw = |p: &[Tok]| {
+        String::from_utf8_lossy(&sql[p[0].s as usize..p[p.len() - 1].e as usize]).into_owned()
+    };
+    if head == "role" {
+        return Effect::Set {
+            vars: vec![SetVar { name: "role".into(), sql: format!("SET {}", raw(body)), chained: false }],
+            opaque,
+        };
+    }
+    let mut depth = 0;
+    for part in body.split(|t| {
+        match t.t {
+            T::P(b'(') => depth += 1,
+            T::P(b')') => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && t.t == T::P(b',')
+    }) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut p = 0;
+        let mut name = lower(sql, &part[0]);
+        if part[0].t == T::UserVar {
+            continue; // statements reading user variables are never cached
+        }
+        if matches!(name.as_str(), "global" | "persist" | "persist_only") {
+            continue;
+        }
+        if matches!(name.as_str(), "session" | "local") && part.len() > 1 {
+            p = 1;
+            name = lower(sql, &part[1]);
+            if name == "transaction" {
+                continue;
+            }
+        }
+        if let Some(x) = name.strip_prefix("@@") {
+            let x = x.to_string();
+            let mut x = x.as_str();
+            if ["global.", "persist.", "persist_only."].iter().any(|g| x.starts_with(g)) {
+                continue;
+            }
+            x = x.strip_prefix("session.").or(x.strip_prefix("local.")).unwrap_or(x);
+            name = x.to_string();
+        }
+        if name == "autocommit" {
+            continue; // visible in the server status flags
+        }
+        if name == "names" || name == "charset" || (name == "character" && part.len() > p + 1) {
+            name = "names".into();
+        }
+        let val = &part[p + 1..];
+        opaque |= val.iter().any(|t| t.t == T::UserVar);
+        let chained = val.iter().any(|t| matches!(t.t, T::SysVar | T::P(b'(')));
+        vars.push(SetVar { name, sql: format!("SET {}", raw(part)), chained });
+    }
+    Effect::Set { vars, opaque }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sh(q: &str) -> Shape {
+        shape(q.as_bytes(), &scan(q.as_bytes(), false))
+    }
+    fn tb(q: &str) -> String {
+        let s = sh(q);
+        assert!(!s.tables_unknown, "{q}");
+        s.tables.join(" ")
+    }
+    fn dg(q: &str) -> u64 {
+        scan(q.as_bytes(), false).digest(q.as_bytes())
+    }
+    fn txt(q: &str) -> String {
+        scan(q.as_bytes(), false).digest_text(q.as_bytes())
+    }
+    fn ef(q: &str) -> Vec<Effect> {
+        effects(q.as_bytes(), &scan(q.as_bytes(), false))
+    }
+
+    #[test]
+    fn table_extraction() {
+        for (q, want) in [
+            ("select * from t", "t"),
+            ("SELECT * FROM `My``T` x, db.B AS y, (select 1 from c) z, d", "b c d my`t"),
+            ("select a, b from t1 join t2 on t1.a=t2.b, t3 where x in (1,2)", "t1 t2 t3"),
+            ("select a from t use index (i1,i2), u order by a, b", "t u"),
+            ("select a from t use index for join (i1), u", "t u"),
+            ("select extract(year from d), trim(both 'x' from y) from t", "t"),
+            ("select substring(a from 2 for 3) from t", "t"),
+            ("select * from (a, b) left join (c join d on 1) on 1", "a b c d"),
+            ("select * from a where x = (select max(y) from b) and z in (select 1 from c, d)", "a b c d"),
+            ("select 1 from a union select 2 from b", "a b"),
+            ("with x as (select * from a), y (c1) as (select * from x) select * from x, y, b", "a b"),
+            ("with t as (select * from t) select * from t", "t"),
+            ("with recursive t as (select 1 union all select * from t) select * from t", ""),
+            ("select * from json_table('[1]', '$[*]' columns (a int path '$')) j, t", "t"),
+            ("select * from a, lateral (select * from b) x", "a b"),
+            ("select 1 from dual", ""),
+            ("table t1", "t1"),
+            ("insert into t (a,b) values (1,2) on duplicate key update a=values(a)", "t"),
+            ("insert ignore into db.t select * from s", "db.t s"),
+            ("insert t(a) values (1)", "t"),
+            ("replace t set a=1", "t"),
+            ("update a, b set a.x=b.y where 1", "a b"),
+            ("update low_priority ignore a set x=1, y=2", "a"),
+            ("delete t1 from t1 join t2 on 1", "t1 t2"),
+            ("select replace(a,'x','y'), insert(a,1,1,'x') from t for update", "t"),
+            ("select t.from_date, t.`from` from t partition (p0,p1) as z, q", "q t"),
+            ("select a from t1 straight_join t2", "t1 t2"),
+            ("select count(*) over (partition by a order by b) from t window w as (order by a)", "t"),
+            ("select /*! straight_join */ a from t /*!50000 use index (x) */, u", "t u"),
+        ] {
+            let want: String = want.replace("b c d my`t", "c d db.b my`t");
+            assert_eq!(tb(q), want, "{q}");
+        }
+        assert!(sh("select * from \"t\"").tables_unknown);
+        assert!(sh("select * from { oj a left join b on 1 }").tables_unknown);
+    }
+
+    #[test]
+    fn digests() {
+        assert_eq!(dg("SELECT a FROM t WHERE id = 5"), dg("select a  from t where id='x' -- hi"));
+        assert_eq!(dg("select 1 from t where id in (1,2,3)"), dg("select 1 from t where id in (?)"));
+        assert_ne!(dg("select a from t"), dg("select b from t"));
+        assert_eq!(txt("select a.b, 'x' from t where id in (1, 2) and c = -1.5e-3"), "select a.b, ? from t where id in (?) and c = - ?");
+        assert_eq!(txt("select ?, a from t"), "select ?, a from t");
+        assert_eq!(txt("select 'it''s \\' ok', x from t1.t2"), "select ?, x from t1.t2");
+    }
+
+    #[test]
+    fn blocks() {
+        for (q, want) in [
+            ("select a from t for update", Some(Block::LockingRead)),
+            ("select a from t for share", Some(Block::LockingRead)),
+            ("select a from t lock in share mode", Some(Block::LockingRead)),
+            ("select @a from t", Some(Block::SessionVariable)),
+            ("select @@version", Some(Block::SessionVariable)),
+            ("select a into outfile '/x' from t", Some(Block::SelectInto)),
+            ("select last_insert_id()", Some(Block::SessionFunction)),
+            ("select current_user", Some(Block::SessionFunction)),
+            ("select sql_calc_found_rows * from t", Some(Block::CalcFoundRows)),
+            ("select 1; select 2", Some(Block::MultiStatement)),
+            ("select 'for update', `for` , user from t;", None),
+            ("select t.user, sleep from t", None),
+            ("insert into t values (1)", Some(Block::NotSelect)),
+            ("with x as (select 1) delete from t", Some(Block::NotSelect)),
+            ("(select 1) union (select 2)", None),
+            ("select 'unterminated", Some(Block::Unparsed)),
+            ("select /*!50000 sleep(1) */ from t", Some(Block::SessionFunction)),
+        ] {
+            assert_eq!(sh(q).block, want, "{q}");
+        }
+        assert!(sh("select now()").nondeterministic);
+        assert!(sh("select CURRENT_TIMESTAMP").nondeterministic);
+        assert!(!sh("select t.now from t").nondeterministic);
+    }
+
+    #[test]
+    fn backslashes() {
+        let q = b"select '\\' , sleep(1), '";
+        assert!(!scan(q, false).broken);
+        let q2 = b"select '\\', sleep(1)";
+        assert_eq!(shape(q2, &scan(q2, true)).block, Some(Block::SessionFunction));
+    }
+
+    #[test]
+    fn comments_and_directives() {
+        let q = "select /* funcache: ttl=1.5s, prefetch=off */ a from t /* trace=1 */";
+        let s = scan(q.as_bytes(), false);
+        assert_eq!(s.directive, Some(Directive { ttl_ms: Some(1500), prefetch: Some(false), refresh: false }));
+        let c: String = s.canon.iter().map(|&(a, b)| &q[a as usize..b as usize]).collect();
+        assert_eq!(c, "select  a from t ");
+        let s = scan(b"/*+ ;cache_ttl=250 */ select 1", false);
+        assert_eq!(s.directive.unwrap().ttl_ms, Some(250));
+        let s = scan(b"select /*+ MAX_EXECUTION_TIME(5) */ 1", false);
+        assert_eq!((s.directive, s.canon.len()), (None, 1));
+        assert_eq!(scan(b"/* funcache: off */ select 1", false).directive.unwrap().ttl_ms, Some(0));
+    }
+
+    #[test]
+    fn session_effects() {
+        let v = |q: &str| match &ef(q)[0] {
+            Effect::Set { vars, opaque } => {
+                (vars.iter().map(|v| format!("{}{}", v.name, if v.chained { "+" } else { "" })).collect::<Vec<_>>().join(","), *opaque)
+            }
+            e => panic!("{e:?}"),
+        };
+        assert_eq!(v("SET NAMES utf8mb4 COLLATE utf8mb4_bin"), ("names".into(), false));
+        assert_eq!(v("set session sql_mode='A,B', @@session.time_zone = '+00:00', autocommit=1, @x=1"), ("sql_mode,time_zone".into(), false));
+        assert_eq!(v("set sql_mode=(select concat(@@sql_mode, ',X')), a=1"), ("sql_mode+,a".into(), false));
+        assert_eq!(v("SET SQL_MODE=@OLD_SQL_MODE"), ("sql_mode".into(), true));
+        assert_eq!(v("set global x=1"), ("".into(), false));
+        assert_eq!(ef("set transaction read only"), [Effect::None]);
+        assert_eq!(ef("use `Db`"), [Effect::Use("Db".into())]);
+        assert_eq!(ef("create temporary table if not exists x.Tmp (a int)"), [Effect::TempTable("tmp".into())]);
+        assert_eq!(ef("update a set x=1; call p()"), [Effect::Write(Some(vec!["a".into()])), Effect::Opaque]);
+        assert_eq!(ef("kill query 77"), [Effect::Kill(77)]);
+    }
+}

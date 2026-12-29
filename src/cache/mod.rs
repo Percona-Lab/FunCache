@@ -1,0 +1,198 @@
+//! Local cache tier and request coalescing.
+
+pub mod fdb;
+
+use crate::policy::Policy;
+use crate::sql::Directive;
+use crate::stats::Digest;
+use bytes::{Bytes, BytesMut};
+use dashmap::DashMap;
+use quick_cache::sync::Cache;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use tokio::sync::watch;
+
+pub type Key = u128;
+
+/// How to run the query again, for refreshes.
+pub struct Spec {
+    pub user: String,
+    pub db: String,
+    pub charset: u16,
+    pub caps: u32,
+    /// SET statements that bring a fresh session into the state of the original one.
+    pub set_log: Vec<String>,
+    /// False if a fresh session cannot be brought into that state.
+    pub replayable: bool,
+    /// Identifies sessions that can run the query as they are.
+    pub ctx: u128,
+    pub cmd: Cmd,
+    pub digest: Arc<Digest>,
+    pub directive: Option<Directive>,
+}
+
+pub enum Cmd {
+    Query(Bytes),
+    /// SQL text and the COM_STMT_EXECUTE payload after the statement id, with parameter types included.
+    Stmt { sql: Bytes, exec: Bytes },
+}
+
+/// What travels to the shared tier: a complete server response and its times.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Stored {
+    /// Start of the query that produced the result, ms since epoch. Age is counted from here.
+    pub created: u64,
+    pub expires: u64,
+    pub runtime_us: u64,
+    /// When a client (not a refresh) last ran the query.
+    pub client_run: u64,
+    /// Offsets of the two-byte server status in `wire`.
+    pub status_at: Vec<u32>,
+    #[serde(skip)]
+    pub wire: Bytes,
+}
+
+pub struct Entry {
+    pub key: Key,
+    pub s: Stored,
+    pub hits: AtomicU32,
+    pub tables: Vec<String>,
+    pub spec: Arc<Spec>,
+}
+
+const STATUS_IN_TRANS: u16 = 0x0001;
+const STATUS_AUTOCOMMIT: u16 = 0x0002;
+const STATUS_IN_TRANS_RO: u16 = 0x2000;
+pub const STATUS_SESSION: u16 = STATUS_IN_TRANS | STATUS_AUTOCOMMIT | STATUS_IN_TRANS_RO;
+
+impl Entry {
+    pub fn new(key: Key, s: Stored, spec: Arc<Spec>) -> Arc<Self> {
+        let tables = spec.digest.shape.tables.iter().map(|t| crate::policy::qualify(t, &spec.db)).collect();
+        Arc::new(Entry { key, s, hits: AtomicU32::new(0), tables, spec })
+    }
+
+    pub fn flushed(&self, p: &Policy) -> bool {
+        p.flushed_at(&self.spec.digest.id_text, &self.tables) >= self.s.created
+    }
+
+    /// The response with the transaction flags of the receiving session.
+    pub fn wire_for(&self, status: u16) -> Bytes {
+        let want = status & STATUS_SESSION;
+        let get = |at: u32| u16::from_le_bytes([self.s.wire[at as usize], self.s.wire[at as usize + 1]]);
+        if self.s.status_at.iter().all(|&at| get(at) & STATUS_SESSION == want) {
+            return self.s.wire.clone();
+        }
+        let mut b = BytesMut::from(&self.s.wire[..]);
+        for &at in &self.s.status_at {
+            let v = (get(at) & !STATUS_SESSION) | want;
+            b[at as usize..at as usize + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        b.freeze()
+    }
+}
+
+#[derive(Clone)]
+pub struct Weigh;
+impl quick_cache::Weighter<Key, Arc<Entry>> for Weigh {
+    fn weight(&self, _: &Key, e: &Arc<Entry>) -> u64 {
+        // The entry, its spec and queue slot take roughly 600 bytes besides the payload.
+        e.s.wire.len() as u64
+            + 600
+            + match &e.spec.cmd {
+                Cmd::Query(q) => q.len() as u64,
+                Cmd::Stmt { sql, exec } => (sql.len() + exec.len()) as u64,
+            }
+    }
+}
+
+pub struct Local {
+    pub map: Cache<Key, Arc<Entry>, Weigh>,
+    /// Statements that turned out not to be cacheable (too large, with warnings): until when to skip.
+    pub skip: Cache<Key, u64>,
+    pub flights: Flights,
+}
+
+impl Local {
+    pub fn new(size: u64) -> Self {
+        Local {
+            map: Cache::with_weighter((size / 2000).clamp(1000, 50_000_000) as usize, size, Weigh),
+            skip: Cache::new(20_000),
+            flights: Flights::default(),
+        }
+    }
+    pub fn skipped(&self, key: Key, now: u64) -> bool {
+        !self.skip.is_empty() && self.skip.get(&key).is_some_and(|t| t > now)
+    }
+}
+
+/// Result of the one execution that several clients wait for.
+#[derive(Clone)]
+pub enum Outcome {
+    Pending,
+    Done(Arc<Entry>),
+    /// The server answered with an error; everyone gets it.
+    Error(Bytes),
+    /// The result cannot be shared; run your own.
+    NotShareable,
+    /// The execution did not finish. One of the waiters should take over.
+    Abandoned,
+}
+
+#[derive(Default)]
+pub struct Flights(DashMap<Key, watch::Receiver<Outcome>>);
+
+pub enum Join<'a> {
+    Leader(Flight<'a>),
+    Follower(watch::Receiver<Outcome>),
+}
+
+/// Held by whoever runs the query. Dropping it without a result wakes the waiters.
+pub struct Flight<'a> {
+    flights: &'a Flights,
+    key: Key,
+    tx: watch::Sender<Outcome>,
+    finished: bool,
+}
+
+impl Flights {
+    pub fn join(&self, key: Key) -> Join<'_> {
+        match self.0.entry(key) {
+            dashmap::Entry::Occupied(e) => Join::Follower(e.get().clone()),
+            dashmap::Entry::Vacant(v) => {
+                let (tx, rx) = watch::channel(Outcome::Pending);
+                v.insert(rx);
+                Join::Leader(Flight { flights: self, key, tx, finished: false })
+            }
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Flight<'_> {
+    pub fn finish(mut self, o: Outcome) {
+        self.done(o);
+    }
+    fn done(&mut self, o: Outcome) {
+        if !self.finished {
+            self.finished = true;
+            // Remove first: a client arriving now must not join a finished flight.
+            self.flights.0.remove(&self.key);
+            self.tx.send_replace(o);
+        }
+    }
+}
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.done(Outcome::Abandoned);
+    }
+}
+
+pub async fn wait(mut rx: watch::Receiver<Outcome>) -> Outcome {
+    match rx.wait_for(|o| !matches!(o, Outcome::Pending)).await {
+        Ok(o) => o.clone(),
+        Err(_) => Outcome::Abandoned,
+    }
+}

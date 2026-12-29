@@ -1,0 +1,198 @@
+//! Refreshes popular results shortly before they expire, so nobody has to wait for them.
+
+use crate::app::{Acquired, App, Job};
+use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
+use crate::mysql::backend::{Exec, rerun, replay, reset};
+use crate::stats::{Registry, now_ms};
+use anyhow::Result;
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+
+/// Time-ordered list of results to look at: at their refresh time or at expiry.
+#[derive(Default)]
+pub struct Scheduler(Mutex<BTreeMap<u64, Vec<(Key, u64)>>>);
+
+const TICK_MS: u64 = 5;
+
+impl Scheduler {
+    fn at(&self, when: u64, e: &Entry) {
+        self.0.lock().entry(when / TICK_MS + 1).or_default().push((e.key, e.s.created));
+    }
+    fn due(&self, now: u64) -> Vec<(Key, u64)> {
+        let mut m = self.0.lock();
+        let later = m.split_off(&(now / TICK_MS + 1));
+        std::mem::replace(&mut *m, later).into_values().flatten().collect()
+    }
+}
+
+/// How long before expiry the refresh starts: enough for a few runs of the query, at most half the TTL.
+fn lead(s: &Stored) -> u64 {
+    let ttl = s.expires.saturating_sub(s.created);
+    (ttl / 10).max(3 * s.runtime_us / 1000 + 10).min(ttl / 2)
+}
+
+/// Put a result into the local tier.
+pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
+    let now = now_ms();
+    if e.s.expires <= now {
+        return;
+    }
+    let want = app.cfg.prefetch.enabled && prefetch != Some(false);
+    let at = if want { (e.s.expires - lead(&e.s)).max(now) } else { e.s.expires };
+    app.sched.at(at, &e);
+    app.local.map.insert(e.key, e);
+}
+
+pub async fn run(app: Arc<App>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let now = now_ms();
+        for (key, created) in app.sched.due(now) {
+            // Not found: evicted, so not popular enough. Different: already replaced by a newer result.
+            let Some(e) = app.local.map.peek(&key).filter(|e| e.s.created == created) else { continue };
+            if e.s.expires <= now {
+                app.local.map.remove_if(&key, |x| x.s.created == created);
+            } else if app.cfg.prefetch.enabled
+                && e.hits.load(Relaxed) >= app.cfg.prefetch.min_hits
+                && now.saturating_sub(e.s.client_run) < app.cfg.prefetch.max_age.0
+            {
+                match app.refresh_slots.clone().try_acquire_owned() {
+                    Ok(slot) => {
+                        let app = app.clone();
+                        tokio::spawn(async move {
+                            let next = refresh(&app, &e).await;
+                            drop(slot);
+                            if let Next::Retry = next {
+                                let pause = (lead(&e.s) / 8).max(TICK_MS);
+                                app.sched.at((now_ms() + pause).min(e.s.expires), &e);
+                            } else if let Next::LetExpire = next {
+                                app.sched.at(e.s.expires, &e);
+                            }
+                        });
+                    }
+                    Err(_) => app.sched.at((now + TICK_MS).min(e.s.expires), &e),
+                }
+            } else {
+                app.sched.at(e.s.expires, &e);
+            }
+        }
+    }
+}
+
+enum Next {
+    Done,
+    Retry,
+    LetExpire,
+}
+
+async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
+    let (spec, t) = (&e.spec, &app.reg.totals);
+    let policy = app.policy.load_full();
+    let Ok(grant) = policy.decide(&spec.user, &spec.db, &spec.digest, spec.directive) else { return Next::LetExpire };
+    if grant.prefetch == Some(false) || e.flushed(&policy) {
+        return Next::LetExpire;
+    }
+    let Join::Leader(flight) = app.local.flights.join(e.key) else { return Next::LetExpire };
+    let lease = match app.acquire(e.key, e.s.created, grant.ttl_ms, None).await {
+        Acquired::Hit(s) => {
+            t.prefetch_shared.fetch_add(1, Relaxed);
+            let new = Entry::new(e.key, s, spec.clone());
+            insert(app, new.clone(), grant.prefetch);
+            flight.finish(Outcome::Done(new));
+            return Next::Done;
+        }
+        Acquired::Busy => return Next::Retry,
+        Acquired::Run(l) => l,
+    };
+    let created = now_ms();
+    let x = match execute(app, spec, e.s.runtime_us).await {
+        Ok(Some(x)) => x,
+        Ok(None) => {
+            t.prefetch_no_connection.fetch_add(1, Relaxed);
+            return Next::Retry;
+        }
+        Err(err) => {
+            t.prefetch_failed.fetch_add(1, Relaxed);
+            tracing::debug!("refresh of {}: {err:#}", spec.digest.id_text);
+            return Next::LetExpire;
+        }
+    };
+    let Some(stored) = storable(&x, created, grant.ttl_ms, e.s.client_run) else {
+        t.prefetch_failed.fetch_add(1, Relaxed);
+        return Next::LetExpire;
+    };
+    t.prefetch_ok.fetch_add(1, Relaxed);
+    spec.digest.c.prefetch.fetch_add(1, Relaxed);
+    spec.digest.backend(x.us, x.bytes);
+    if Registry::sampled(e.key) {
+        app.reg.sample(&spec.digest, e.key, Some(x.hash));
+    }
+    let new = Entry::new(e.key, stored, spec.clone());
+    if let Some(l) = lease {
+        l.store(new.s.clone());
+    }
+    insert(app, new.clone(), grant.prefetch);
+    flight.finish(Outcome::Done(new));
+    Next::Done
+}
+
+/// A response that may be given to others: one complete result set without warnings.
+pub fn storable(x: &Exec, created: u64, ttl_ms: u64, client_run: u64) -> Option<Stored> {
+    let wire = x.wire.clone()?;
+    (x.error.is_none() && x.result_sets == 1 && x.warnings == 0).then(|| Stored {
+        created,
+        expires: created + ttl_ms,
+        runtime_us: x.us,
+        client_run,
+        status_at: x.status_at.clone(),
+        wire,
+    })
+}
+
+/// Find a connection for the query: the prefetch account, an idle pooled connection of the same user, or an
+/// idle client session of the same user in the same state. None = nothing free.
+async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Option<Exec>> {
+    let max = app.cfg.cache.max_result.0 as usize;
+    if spec.replayable {
+        if let (Some(u), Some(p)) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password) {
+            let (mut b, state) = match app.dedicated.take(spec.caps, spec.ctx) {
+                Some(c) => c,
+                None => (app.backend.login(u, p, spec.caps).await?, 0),
+            };
+            if state != spec.ctx {
+                if state != 0 {
+                    reset(&mut b).await?;
+                }
+                replay(&mut b, spec).await?;
+            }
+            let x = rerun(&mut b, spec, max).await?;
+            app.dedicated.put(spec.caps, b, spec.ctx);
+            return Ok(Some(x));
+        }
+        if let Some(mut b) = app.backend.take_for(&spec.user, spec.caps) {
+            replay(&mut b, spec).await?;
+            let x = rerun(&mut b, spec, max).await?;
+            app.backend.give_back(b).await;
+            return Ok(Some(x));
+        }
+    }
+    if last_us > app.cfg.prefetch.borrow_max.0 * 1000 {
+        return Ok(None);
+    }
+    // Longest idle first: the least likely to be needed in the next moment.
+    let pick = app.sessions.get(&spec.ctx).and_then(|m| {
+        let idle = |h: &Arc<crate::app::Handle>| Some(h.idle_since.load(Relaxed)).filter(|t| *t > 0);
+        m.values().take(64).filter_map(|h| Some((idle(h)?, h.clone()))).min_by_key(|x| x.0).map(|x| x.1)
+    });
+    let Some(h) = pick else { return Ok(None) };
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    if h.jobs.try_send(Job { spec: spec.clone(), reply }).is_err() {
+        return Ok(None);
+    }
+    Ok(rx.await.ok())
+}

@@ -1,0 +1,877 @@
+//! One client connection and its server connection.
+
+use super::auth::{Login, Verdict, relay};
+use super::backend::{BackConn, Exec, Want, can_replay, effective, exchange, rerun};
+use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
+use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Job};
+use crate::cache::{Cmd, Entry, Join, Key, Outcome, Spec, wait};
+use crate::policy::{Grant, InTransaction, No, Policy, qualify};
+use crate::prefetch::{insert, storable};
+use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
+use crate::stats::{Digest, Registry, now_ms};
+use anyhow::{Context, Result, bail};
+use bytes::{BufMut, Bytes, BytesMut};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+struct Stmt {
+    sql: Bytes,
+    digest: Arc<Digest>,
+    directive: Option<Directive>,
+    canon: [u8; 32],
+    effects: Vec<Effect>,
+    params: u16,
+    types: Bytes,
+    long_data: bool,
+}
+
+#[derive(Clone)]
+struct Plan {
+    grant: Result<Grant, No>,
+    tables: Arc<[String]>,
+}
+
+struct Session {
+    app: Arc<App>,
+    client: Conn,
+    back: BackConn,
+    login: Login,
+    peer: String,
+    db: String,
+    charset: u16,
+    /// Last server status seen: transaction and autocommit state.
+    status: u16,
+    set_log: Vec<SetVar>,
+    /// The session is in a state the proxy cannot describe, so nothing is cached.
+    opaque: bool,
+    locked: bool,
+    temp: HashSet<String>,
+    stmts: HashMap<u32, Stmt>,
+    last_stmt: u32,
+    /// When this session last wrote to a table.
+    wrote: HashMap<String, u64>,
+    wrote_all: u64,
+    /// Written in the open transaction; stamped again when it ends.
+    pending: Vec<Option<String>>,
+    trx_wrote: bool,
+
+    ctx: u128,
+    keyer: blake3::Hasher,
+    generation: u64,
+    policy: Arc<Policy>,
+    plans: HashMap<u64, Plan>,
+
+    id: u32,
+    handle: Arc<Handle>,
+    jobs: mpsc::Receiver<Job>,
+    registered: bool,
+}
+
+/// Character sets in which a second byte can look like a quote or backslash.
+fn unsafe_charset(id: u16) -> bool {
+    matches!(id, 1 | 84 | 13 | 88 | 28 | 87 | 95 | 96 | 248..=250)
+}
+fn unsafe_charset_name(s: &str) -> bool {
+    let s = s.to_lowercase();
+    ["gbk", "sjis", "cp932", "big5", "gb18030"].iter().any(|c| s.contains(c))
+}
+
+pub async fn serve(app: Arc<App>, tcp: TcpStream) {
+    let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    let id = app.conn_id();
+    let login = tokio::time::timeout(Duration::from_secs(30), accept(&app, Conn::new(tcp), &peer, id)).await;
+    match login {
+        Ok(Ok(Some(mut s))) => {
+            app.conn_ids.insert(id, s.back.id);
+            let r = s.run().await;
+            app.conn_ids.remove(&id);
+            s.unregister();
+            match r {
+                Ok(()) => {
+                    drop(s.client);
+                    app.backend.give_back(s.back).await;
+                }
+                Err(e) => tracing::debug!("{peer}: {e:#}"),
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => tracing::debug!("{peer}: login: {e:#}"),
+        Err(_) => tracing::debug!("{peer}: login timed out"),
+    }
+}
+
+async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result<Option<Session>> {
+    let t = &app.reg.totals;
+    if t.connections_open.load(Relaxed) > app.cfg.max_connections as u64 {
+        client.send(&error(0, 1040, "08004", "Too many connections (FunCache)")).await?;
+        return Ok(None);
+    }
+    let info = match app.backend.server().await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("{e:#}");
+            client.send(&error(0, 1105, "HY000", "FunCache cannot reach the MySQL server")).await?;
+            return Ok(None);
+        }
+    };
+    let offered = effective(cap::OFFERED, info.caps) | if app.tls.is_some() { cap::SSL } else { 0 };
+    let mut salt = [0u8; 20];
+    aws_lc_rs::rand::fill(&mut salt).ok().context("random numbers")?;
+    salt.iter_mut().for_each(|b| *b = b'!' + *b % 90);
+    let mut g = BytesMut::new();
+    g.put_u8(10);
+    put_nul(&mut g, info.version.as_bytes());
+    g.put_u32_le(id);
+    put_nul(&mut g, &salt[..8]);
+    g.put_u16_le(offered as u16);
+    g.put_u8(info.charset);
+    g.put_u16_le(status::AUTOCOMMIT);
+    g.put_u16_le((offered >> 16) as u16);
+    g.put_u8(21);
+    g.put_bytes(0, 10);
+    put_nul(&mut g, &salt[8..]);
+    put_nul(&mut g, info.plugin.as_bytes());
+    client.send_packet(0, &g).await?;
+
+    // Read the first answer without reading ahead: TLS may start right behind it.
+    let mut head = [0u8; 4];
+    if client.io.read_exact(&mut head).await.is_err() {
+        return Ok(None); // a port check
+    }
+    anyhow::ensure!(len3(&head) <= 1 << 20, "oversized login packet");
+    let mut p = vec![0; len3(&head)];
+    client.io.read_exact(&mut p).await?;
+    let mut seq = head[3];
+    let mut p = Bytes::from(p);
+    if p.len() == 32 && p[1] & (cap::SSL >> 8) as u8 != 0 {
+        let acc = app.tls.as_ref().context("client asked for TLS, which is off")?;
+        let Io::Tcp(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
+        client.io = Io::Server(Box::new(acc.accept(s).await.context("TLS with the client")?));
+        (seq, p) = client.packet().await?;
+    }
+    let login = Login::parse(&p).context("bad login packet")?;
+    if login.caps & cap::PLUGIN_AUTH == 0 || login.caps & cap::PROTOCOL_41 == 0 {
+        client.send(&error(seq + 1, 1251, "08004", "FunCache needs a client that supports authentication plugins")).await?;
+        return Ok(None);
+    }
+    let (mut back, reply, pooled) = match app.backend.begin_login(&login, peer).await {
+        Ok(x) => x,
+        Err(e) => {
+            tracing::warn!("{e:#}");
+            client.send(&error(seq.wrapping_add(1), 1105, "HY000", "FunCache cannot reach the MySQL server")).await?;
+            return Ok(None);
+        }
+    };
+    let ok = match relay(&mut client, &mut seq, &mut back.c, reply, &app.rsa).await? {
+        Verdict::Ok(p) => p,
+        Verdict::Denied(p) => {
+            t.auth_failed.fetch_add(1, Relaxed);
+            client.send_packet(seq.wrapping_add(1), &p).await?;
+            tracing::info!("{peer}: login of {:?} refused: {}", login.user, parse_error(&p).1);
+            return Ok(None);
+        }
+    };
+    if pooled {
+        t.pool_reused.fetch_add(1, Relaxed);
+    }
+    let ok = strip_ok(&ok);
+    client.send_packet(seq.wrapping_add(1), &ok).await?;
+    let (tx, jobs) = mpsc::channel(1);
+    let mut s = Session {
+        app: app.clone(),
+        client,
+        back,
+        peer: peer.into(),
+        db: login.db.clone(),
+        charset: login.charset,
+        login,
+        status: ok_status(&ok),
+        set_log: vec![],
+        opaque: false,
+        locked: false,
+        temp: HashSet::new(),
+        stmts: HashMap::new(),
+        last_stmt: 0,
+        wrote: HashMap::new(),
+        wrote_all: 0,
+        pending: vec![],
+        trx_wrote: false,
+        ctx: 0,
+        keyer: blake3::Hasher::new(),
+        generation: 0,
+        policy: app.policy.load_full(),
+        plans: HashMap::new(),
+        id,
+        handle: Arc::new(Handle { idle_since: AtomicU64::new(0), jobs: tx }),
+        jobs,
+        registered: false,
+    };
+    s.rekey();
+    Ok(Some(s))
+}
+
+/// The final OK of a login; anything after the warning count is not needed.
+fn strip_ok(p: &Bytes) -> Bytes {
+    if p.len() > 7 && p[1] == 0 && p[2] == 0 { p.slice(..7) } else { p.clone() }
+}
+fn ok_status(p: &[u8]) -> u16 {
+    if p.len() >= 5 { u16::from_le_bytes([p[3], p[4]]) } else { status::AUTOCOMMIT }
+}
+
+/// A statement that may be answered from the cache.
+struct Request<'a> {
+    frame: &'a Bytes,
+    key: Key,
+    digest: &'a Arc<Digest>,
+    directive: Option<Directive>,
+    plan: Plan,
+    cmd: Cmd,
+}
+
+impl Session {
+    async fn run(&mut self) -> Result<()> {
+        loop {
+            let idle = self.registered && self.status & status::IN_TRANS == 0 && !self.locked;
+            self.handle.idle_since.store(if idle { now_ms() } else { 0 }, Relaxed);
+            let f = tokio::select! {
+                biased;
+                f = self.client.frame() => f?,
+                n = self.back.c.fill() => {
+                    // The server has something to say between commands: it is closing the connection.
+                    if n? > 0 {
+                        let _ = self.client.send(&self.back.c.rbuf).await;
+                    }
+                    bail!("server closed the connection");
+                }
+                Some(job) = self.jobs.recv() => {
+                    self.handle.idle_since.store(0, Relaxed);
+                    if job.spec.ctx == self.ctx && idle {
+                        // On error the connection is in an unknown state, so the session ends.
+                        let x = rerun(&mut self.back, &job.spec, self.app.cfg.cache.max_result.0 as usize).await?;
+                        let _ = job.reply.send(x);
+                    }
+                    continue;
+                }
+            };
+            self.handle.idle_since.store(0, Relaxed);
+            let Some(f) = f else { return Ok(()) };
+            let p = payload(&f);
+            let Some(&c) = p.first() else { bail!("empty command") };
+            let r = match c {
+                0x01 => return Ok(()),
+                0x02 => self.init_db(&f, &p).await,
+                0x03 => self.query(f, p).await,
+                0x04 | 0x1c => self.pass(&f, Expect::Rows).await.map(drop),
+                0x09 => self.pass(&f, Expect::One).await.map(drop),
+                0x11 => self.change_user(&f, &p).await,
+                0x12 | 0x1e => return self.tunnel(&f).await,
+                0x16 => self.prepare(&f, p).await,
+                0x17 => self.execute(f, p).await,
+                0x18 | 0x19 => {
+                    // No response to these.
+                    let id = p.get(1..5).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                    if c == 0x19 {
+                        self.stmts.remove(&id);
+                    } else if let Some(s) = self.stmts.get_mut(&id) {
+                        s.long_data = true;
+                    }
+                    self.back.c.send(&f).await.map_err(Into::into)
+                }
+                0x1a => {
+                    let id = p.get(1..5).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                    if let Some(s) = self.stmts.get_mut(&id) {
+                        s.long_data = false;
+                    }
+                    self.pass(&f, Expect::Result).await.map(drop)
+                }
+                0x1f => self.reset(&f).await,
+                0xfa => {
+                    // MariaDB bulk execute: a write to the statement's tables.
+                    let id = p.get(1..5).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                    let fx = self.stmts.get(&id).map(|s| s.effects.clone()).unwrap_or(vec![Effect::Write(None)]);
+                    let x = self.pass(&f, Expect::Result).await?;
+                    self.apply(fx, &x);
+                    Ok(())
+                }
+                _ => self.pass(&f, Expect::Result).await.map(drop),
+            };
+            r?;
+        }
+    }
+
+    /// Send a command to the server and its response to the client.
+    async fn pass(&mut self, f: &[u8], e: Expect) -> Result<Exec> {
+        self.pass_with(f, e, Want::default()).await
+    }
+    async fn pass_with(&mut self, f: &[u8], e: Expect, w: Want<'_>) -> Result<Exec> {
+        let x = exchange(&mut self.back.c, Some(&mut self.client), f, e, self.back.caps, w).await?;
+        self.after(&x);
+        Ok(x)
+    }
+
+    /// Follow the transaction state after a response.
+    fn after(&mut self, x: &Exec) {
+        if let Some(s) = x.status {
+            self.status = s;
+        }
+        // An error can end a transaction (deadlock) without saying so. Until the next status arrives the
+        // proxy assumes the transaction is still open, which only means less caching.
+        if x.status.is_some() && self.status & status::IN_TRANS == 0 {
+            self.trx_wrote = false;
+            if !self.pending.is_empty() {
+                let p = std::mem::take(&mut self.pending);
+                p.into_iter().for_each(|t| self.stamp(t));
+            }
+        }
+    }
+
+    fn stamp(&mut self, table: Option<String>) {
+        let now = now_ms();
+        match table {
+            Some(t) if self.wrote.len() < 500 => drop(self.wrote.insert(t, now)),
+            _ => {
+                self.wrote.clear();
+                self.wrote_all = now;
+            }
+        }
+    }
+
+    /// Take note of what successful statements did to the session.
+    fn apply(&mut self, effects: Vec<Effect>, x: &Exec) {
+        let failed = x.error.is_some();
+        let many = effects.len() > 1;
+        let mut changed = false;
+        for e in effects {
+            if let Effect::Write(t) = e {
+                // Also after errors: part of the work may have been done.
+                let ts: Vec<Option<String>> = match t {
+                    Some(v) => v.into_iter().map(|t| Some(qualify(&t, &self.db))).collect(),
+                    None => vec![None],
+                };
+                for t in ts {
+                    self.stamp(t.clone());
+                    if self.status & status::IN_TRANS != 0 {
+                        self.trx_wrote = true;
+                        self.pending.push(t);
+                    }
+                }
+                continue;
+            }
+            if e == Effect::None {
+                continue;
+            }
+            if failed && !many {
+                continue;
+            }
+            if failed {
+                // Unknown which statements of the batch ran.
+                self.opaque = true;
+                continue;
+            }
+            match e {
+                Effect::Set { vars, opaque } => {
+                    self.opaque |= opaque;
+                    for v in vars {
+                        self.opaque |= unsafe_charset_name(&v.sql);
+                        if v.name == "names" {
+                            self.set_log.retain(|o| !o.name.starts_with("character_set_") && o.name != "collation_connection");
+                        }
+                        if !v.chained {
+                            self.set_log.retain(|o| o.name != v.name);
+                        }
+                        if self.set_log.len() > 100 {
+                            self.opaque = true;
+                        } else {
+                            self.set_log.push(v);
+                        }
+                        changed = true;
+                    }
+                }
+                Effect::Use(db) => {
+                    self.db = db;
+                    changed = true;
+                }
+                Effect::Opaque => {
+                    // CALL and EXECUTE can set variables, create temporary tables and write anywhere.
+                    self.opaque = true;
+                    self.stamp(None);
+                    if self.status & status::IN_TRANS != 0 {
+                        self.trx_wrote = true;
+                        self.pending.push(None);
+                    }
+                }
+                Effect::TempTable(t) => drop(self.temp.insert(t)),
+                Effect::LockTables => self.locked = true,
+                Effect::UnlockTables => self.locked = false,
+                Effect::Kill(_) | Effect::None | Effect::Write(_) => {}
+            }
+        }
+        if changed {
+            self.rekey();
+        }
+    }
+
+    /// Recompute everything derived from session state and rules.
+    fn rekey(&mut self) {
+        self.unregister();
+        self.policy = self.app.policy.load_full();
+        self.generation = self.policy.generation;
+        self.plans.clear();
+        // Sorted, so that sessions that made the same settings in a different order share results. Entries of
+        // one variable keep their order; character set names come first because they imply other settings.
+        self.set_log.sort_by(|a, b| (a.name != "names", &a.name).cmp(&(b.name != "names", &b.name)));
+        let mut h = blake3::Hasher::new();
+        let mut put = |b: &[u8]| {
+            h.update(&(b.len() as u32).to_le_bytes());
+            h.update(b);
+        };
+        put(b"funcache-1");
+        put(self.app.cfg.cluster.as_bytes());
+        put(self.db.as_bytes());
+        put(&self.charset.to_le_bytes());
+        put(&(self.back.caps & cap::IN_KEY).to_le_bytes());
+        for s in &self.set_log {
+            put(s.sql.as_bytes());
+        }
+        put(b"");
+        let mut ctx = h.clone();
+        ctx.update(self.login.user.as_bytes());
+        self.ctx = first16(ctx);
+        let (tag, scope) = match self.policy.group(&self.login.user) {
+            Some(g) => (b"g", g),
+            None => (b"u", self.login.user.as_str()),
+        };
+        h.update(tag);
+        h.update(&(scope.len() as u32).to_le_bytes());
+        h.update(scope.as_bytes());
+        self.keyer = h;
+    }
+
+    /// Make this session available for refreshes. Done only once it uses cached queries.
+    fn register(&mut self) {
+        if !self.registered {
+            self.registered = true;
+            self.app.sessions.entry(self.ctx).or_default().insert(self.id as u64, self.handle.clone());
+        }
+    }
+    fn unregister(&mut self) {
+        if std::mem::take(&mut self.registered) {
+            if let Some(mut m) = self.app.sessions.get_mut(&self.ctx) {
+                m.remove(&(self.id as u64));
+            }
+            self.app.sessions.remove_if(&self.ctx, |_, m| m.is_empty());
+        }
+    }
+
+    fn clear_state(&mut self) {
+        self.set_log.clear();
+        self.opaque = false;
+        self.locked = false;
+        self.temp.clear();
+        self.stmts.clear();
+        self.trx_wrote = false;
+        // Ending the transaction rolled it back, so nothing pending became visible.
+        self.pending.clear();
+    }
+
+    async fn init_db(&mut self, f: &Bytes, p: &Bytes) -> Result<()> {
+        let x = self.pass(f, Expect::Result).await?;
+        if x.error.is_none() {
+            self.db = String::from_utf8_lossy(&p[1..]).into_owned();
+            self.rekey();
+        }
+        Ok(())
+    }
+
+    async fn reset(&mut self, f: &Bytes) -> Result<()> {
+        let x = self.pass(f, Expect::Result).await?;
+        if x.error.is_none() {
+            self.clear_state();
+            // The character set of the login is lost; the server default applies.
+            self.charset = u16::MAX;
+            self.rekey();
+        }
+        Ok(())
+    }
+
+    async fn change_user(&mut self, f: &Bytes, p: &Bytes) -> Result<()> {
+        let l = Login::parse_change_user(p, self.back.caps).context("bad COM_CHANGE_USER")?;
+        self.unregister();
+        self.back.c.send_packet(0, &l.change_user(&self.peer)).await?;
+        let r = self.back.c.packet().await?;
+        let mut seq = f[3];
+        match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.rsa).await? {
+            Verdict::Ok(ok) => {
+                let ok = strip_ok(&ok);
+                self.client.send_packet(seq.wrapping_add(1), &ok).await?;
+                self.status = ok_status(&ok);
+                self.db = l.db.clone();
+                self.charset = l.charset;
+                self.back.user = l.user.clone();
+                self.login = l;
+                self.wrote.clear();
+                self.clear_state();
+                self.rekey();
+                Ok(())
+            }
+            Verdict::Denied(e) => {
+                self.app.reg.totals.auth_failed.fetch_add(1, Relaxed);
+                self.client.send_packet(seq.wrapping_add(1), &e).await?;
+                bail!("change user refused");
+            }
+        }
+    }
+
+    /// Replication stream: no more request/response structure to follow.
+    async fn tunnel(&mut self, f: &Bytes) -> Result<()> {
+        self.back.c.send(f).await?;
+        tokio::io::copy_bidirectional(&mut self.client.io, &mut self.back.c.io).await?;
+        bail!("replication stream ended")
+    }
+
+    async fn query(&mut self, f: Bytes, p: Bytes) -> Result<()> {
+        let q = p.slice(1..);
+        let sc = sql::scan(&q, self.status & status::NO_BACKSLASH_ESCAPES != 0);
+        let d = self.app.reg.digest(&q, &sc);
+        if d.shape.kind == Kind::Select && d.shape.block != Some(Block::MultiStatement) {
+            let mut h = self.keyer.clone();
+            h.update(b"Q");
+            canon(&mut h, &q, &sc);
+            let key = first16(h);
+            return self.select(&f, key, &d, sc.directive, Cmd::Query(q)).await;
+        }
+        self.count(&d, Err(No::Block(d.shape.block.unwrap_or(Block::NotSelect))));
+        let fx = sql::effects(&q, &sc);
+        let mut f = f;
+        if let [Effect::Kill(n)] = fx[..] {
+            // Clients know the proxy's connection id, the server its own.
+            let real = u32::try_from(n).ok().filter(|n| *n >= FIRST_CONN_ID).and_then(|n| self.app.conn_ids.get(&n).map(|r| *r));
+            if let Some(real) = real {
+                let s = String::from_utf8_lossy(&p).replace(&n.to_string(), &real.to_string());
+                f = frame(0, s.as_bytes());
+            }
+        }
+        let x = self.pass(&f, Expect::Result).await?;
+        d.backend(x.us, x.bytes);
+        self.apply(fx, &x);
+        Ok(())
+    }
+
+    async fn prepare(&mut self, f: &Bytes, p: Bytes) -> Result<()> {
+        let x = self.pass(f, Expect::Prepare).await?;
+        if let Some((id, params)) = x.stmt.filter(|_| x.error.is_none()) {
+            let sql = p.slice(1..);
+            let sc = sql::scan(&sql, self.status & status::NO_BACKSLASH_ESCAPES != 0);
+            let digest = self.app.reg.digest(&sql, &sc);
+            let mut h = blake3::Hasher::new();
+            canon(&mut h, &sql, &sc);
+            let effects = if digest.shape.kind == Kind::Select { vec![] } else { sql::effects(&sql, &sc) };
+            let st = Stmt {
+                sql, digest, directive: sc.directive, canon: *h.finalize().as_bytes(), effects, params, types: Bytes::new(),
+                long_data: false,
+            };
+            self.stmts.insert(id, st);
+            self.last_stmt = id;
+        }
+        Ok(())
+    }
+
+    async fn execute(&mut self, f: Bytes, p: Bytes) -> Result<()> {
+        let mut id = p.get(1..5).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+        if id == u32::MAX {
+            id = self.last_stmt; // MariaDB: the statement just prepared
+        }
+        let Some(st) = self.stmts.get_mut(&id) else { return self.pass(&f, Expect::Result).await.map(drop) };
+        // Bring the parameters into one form: with types, which clients send only the first time.
+        let n = st.params as usize;
+        let mut exec = Some(p.slice(5..)).filter(|_| !st.long_data && p.len() >= 10);
+        if n > 0 {
+            let nulls = 10 + n.div_ceil(8);
+            match p.get(nulls) {
+                Some(1) if p.len() >= nulls + 1 + 2 * n => st.types = p.slice(nulls + 1..nulls + 1 + 2 * n),
+                Some(0) if !st.types.is_empty() => {
+                    let mut b = BytesMut::with_capacity(p.len() + 2 * n);
+                    b.extend_from_slice(&p[5..nulls]);
+                    b.put_u8(1);
+                    b.extend_from_slice(&st.types);
+                    b.extend_from_slice(&p[nulls + 1..]);
+                    exec = exec.map(|_| b.freeze());
+                }
+                _ => exec = None,
+            }
+        }
+        // Flags other than 0 ask for a cursor.
+        let exec = exec.filter(|e| e[0] == 0);
+        let (d, dir) = (st.digest.clone(), st.directive);
+        if let (Kind::Select, Some(exec)) = (d.shape.kind, exec) {
+            let mut h = self.keyer.clone();
+            h.update(b"S");
+            h.update(&st.canon);
+            h.update(&exec);
+            let sql = st.sql.clone();
+            return self.select(&f, first16(h), &d, dir, Cmd::Stmt { sql, exec }).await;
+        }
+        let fx = st.effects.clone();
+        self.count(&d, Err(No::Block(d.shape.block.unwrap_or(Block::NotSelect))));
+        let x = self.pass(&f, Expect::Result).await?;
+        d.backend(x.us, x.bytes);
+        self.apply(fx, &x);
+        Ok(())
+    }
+
+    fn count(&self, d: &Digest, r: Result<(), No>) {
+        self.app.reg.totals.queries.fetch_add(1, Relaxed);
+        d.c.calls.fetch_add(1, Relaxed);
+        d.last_seen.store(now_ms(), Relaxed);
+        if let Err(no) = r {
+            self.app.reg.totals.bypass.fetch_add(1, Relaxed);
+            *d.last_no.lock() = Some(no);
+        }
+    }
+
+    fn plan(&mut self, d: &Digest, dir: Option<Directive>) -> Plan {
+        if self.app.policy.load().generation != self.generation {
+            self.rekey();
+        }
+        if dir.is_none() {
+            if let Some(p) = self.plans.get(&d.id) {
+                return p.clone();
+            }
+        }
+        let p = Plan {
+            grant: self.policy.decide(&self.login.user, &self.db, d, dir),
+            tables: d.shape.tables.iter().map(|t| qualify(t, &self.db)).collect(),
+        };
+        if dir.is_none() {
+            if self.plans.len() > 1000 {
+                self.plans.clear();
+            }
+            self.plans.insert(d.id, p.clone());
+        }
+        p
+    }
+
+    /// Can this session use cached results for the query right now?
+    fn allowed(&self, d: &Digest) -> Result<(), No> {
+        if self.opaque
+            || self.locked
+            || unsafe_charset(self.charset)
+            || (!self.temp.is_empty() && d.shape.tables.iter().any(|t| self.temp.contains(t.rsplit('.').next().unwrap_or(t))))
+        {
+            return Err(No::SessionState);
+        }
+        if self.status & (status::IN_TRANS | status::AUTOCOMMIT) != status::AUTOCOMMIT {
+            let u = self.policy.rules.users.get(&self.login.user).and_then(|u| u.in_transaction);
+            if u.unwrap_or(self.app.cfg.cache.in_transaction) == InTransaction::Never || self.trx_wrote {
+                return Err(No::InTransaction);
+            }
+        }
+        Ok(())
+    }
+
+    /// Results must be newer than this: flushes and the session's own writes.
+    fn floor(&self, d: &Digest, tables: &[String]) -> u64 {
+        let mut t = self.policy.flushed_at(&d.id_text, tables);
+        if self.app.cfg.cache.read_your_writes {
+            t = t.max(self.wrote_all);
+            if !self.wrote.is_empty() {
+                t = if d.shape.tables_unknown {
+                    t.max(self.wrote.values().copied().max().unwrap_or(0))
+                } else {
+                    tables.iter().filter_map(|x| self.wrote.get(x)).copied().fold(t, u64::max)
+                };
+            }
+        }
+        t
+    }
+
+    async fn select(&mut self, f: &Bytes, key: Key, d: &Arc<Digest>, directive: Option<Directive>, cmd: Cmd) -> Result<()> {
+        let gen0 = self.generation;
+        let plan = self.plan(d, directive);
+        if self.generation != gen0 {
+            // The rules changed under us and may have changed the scope of the key; do not cache this one.
+            return self.direct(f, key, d).await;
+        }
+        let ok = plan.grant.map(drop).and_then(|_| self.allowed(d));
+        self.count(d, ok);
+        if ok.is_err() || len3(f) == 0xff_ffff {
+            return self.direct(f, key, d).await;
+        }
+        self.cached(Request { frame: f, key, digest: d, directive, plan, cmd }).await
+    }
+
+    /// Run on the server without storing the result.
+    async fn direct(&mut self, f: &Bytes, key: Key, d: &Digest) -> Result<()> {
+        let hash = d.shape.block.is_none() && Registry::sampled(key);
+        let x = self.pass_with(f, Expect::Result, Want { hash, ..Default::default() }).await?;
+        d.backend(x.us, x.bytes);
+        if hash && x.error.is_none() {
+            self.app.reg.sample(d, key, Some(x.hash));
+        }
+        Ok(())
+    }
+
+    async fn reply(&mut self, e: &Entry, how: impl Fn(&crate::stats::Counters, &crate::stats::Totals)) -> Result<()> {
+        e.hits.fetch_add(1, Relaxed);
+        let d = &e.spec.digest;
+        let t = &self.app.reg.totals;
+        how(&d.c, t);
+        t.bytes_from_cache.fetch_add(e.s.wire.len() as u64, Relaxed);
+        if Registry::sampled(e.key) {
+            self.app.reg.sample(d, e.key, None);
+        }
+        self.client.send(&e.wire_for(self.status)).await?;
+        Ok(())
+    }
+
+    async fn cached(&mut self, r: Request<'_>) -> Result<()> {
+        let app = self.app.clone();
+        let Ok(grant) = r.plan.grant else { return self.direct(r.frame, r.key, r.digest).await };
+        self.register();
+        let floor = if r.directive.is_some_and(|d| d.refresh) { now_ms() } else { self.floor(r.digest, &r.plan.tables) };
+        let deadline = Instant::now() + app.cfg.cache.coalesce_timeout.get();
+        // Inside a transaction the result may come from an old snapshot, which must not be given to others.
+        let may_fill = self.status & status::IN_TRANS == 0;
+        // The rules may allow a shorter age now than when the result was stored.
+        let fresh = |e: &Entry| e.s.expires.min(e.s.created + grant.ttl_ms) > now_ms() && e.s.created > floor;
+        let hit = |c: &crate::stats::Counters, t: &crate::stats::Totals| {
+            c.hit_local.fetch_add(1, Relaxed);
+            t.hit_local.fetch_add(1, Relaxed);
+        };
+        for _ in 0..8 {
+            if let Some(e) = app.local.map.get(&r.key).filter(|e| fresh(e)) {
+                return self.reply(&e, hit).await;
+            }
+            if !may_fill || app.local.skipped(r.key, now_ms()) {
+                break;
+            }
+            let flight = match app.local.flights.join(r.key) {
+                Join::Leader(f) => f,
+                Join::Follower(rx) => {
+                    match tokio::time::timeout_at(deadline.into(), wait(rx)).await {
+                        Ok(Outcome::Done(e)) if e.s.created > floor => {
+                            return self
+                                .reply(&e, |c, t| {
+                                    c.coalesced.fetch_add(1, Relaxed);
+                                    t.coalesced.fetch_add(1, Relaxed);
+                                })
+                                .await;
+                        }
+                        Ok(Outcome::Error(b)) => {
+                            r.digest.c.coalesced.fetch_add(1, Relaxed);
+                            app.reg.totals.coalesced.fetch_add(1, Relaxed);
+                            self.client.send(&b).await?;
+                            return Ok(());
+                        }
+                        // Started before this session's own write, or not finished: try again.
+                        Ok(Outcome::Done(_) | Outcome::Abandoned | Outcome::Pending) => continue,
+                        Ok(Outcome::NotShareable) | Err(_) => break,
+                    }
+                }
+            };
+            // Someone may have finished between the lookup and joining.
+            if let Some(e) = app.local.map.get(&r.key).filter(|e| fresh(e)) {
+                flight.finish(Outcome::Done(e.clone()));
+                return self.reply(&e, hit).await;
+            }
+            let spec = Arc::new(Spec {
+                user: self.login.user.clone(),
+                db: self.db.clone(),
+                charset: self.charset,
+                caps: self.back.caps,
+                set_log: self.set_log.iter().map(|s| s.sql.clone()).collect(),
+                replayable: can_replay(self.charset),
+                ctx: self.ctx,
+                cmd: r.cmd,
+                digest: r.digest.clone(),
+                directive: r.directive,
+            });
+            let min_created = floor.max(now_ms().saturating_sub(grant.ttl_ms));
+            let lease = match app.acquire(r.key, min_created, grant.ttl_ms, Some(deadline)).await {
+                Acquired::Hit(s) => {
+                    let e = Entry::new(r.key, s, spec);
+                    insert(&app, e.clone(), grant.prefetch);
+                    flight.finish(Outcome::Done(e.clone()));
+                    return self
+                        .reply(&e, |c, t| {
+                            c.hit_shared.fetch_add(1, Relaxed);
+                            t.hit_shared.fetch_add(1, Relaxed);
+                        })
+                        .await;
+                }
+                Acquired::Run(l) => l,
+                Acquired::Busy => None,
+            };
+            r.digest.c.miss.fetch_add(1, Relaxed);
+            app.reg.totals.miss.fetch_add(1, Relaxed);
+            let created = now_ms();
+            // Shared between the callback for oversized results and the normal end.
+            let mut hold = Some((flight, lease));
+            let mut too_large = || {
+                app.local.skip.insert(r.key, now_ms() + grant.ttl_ms.max(10_000));
+                app.reg.totals.too_large.fetch_add(1, Relaxed);
+                if let Some((f, _)) = hold.take() {
+                    f.finish(Outcome::NotShareable);
+                }
+            };
+            let hash = Registry::sampled(r.key);
+            let want = Want { keep: app.cfg.cache.max_result.0 as usize, hash, too_large: Some(&mut too_large) };
+            let x = exchange(&mut self.back.c, Some(&mut self.client), r.frame, Expect::Result, self.back.caps, want).await?;
+            self.after(&x);
+            r.digest.backend(x.us, x.bytes);
+            if hash && x.error.is_none() {
+                app.reg.sample(r.digest, r.key, Some(x.hash));
+            }
+            if let Some((flight, lease)) = hold {
+                match (storable(&x, created, grant.ttl_ms, created), x.error, x.wire) {
+                    (Some(s), ..) => {
+                        let e = Entry::new(r.key, s, spec);
+                        insert(&app, e.clone(), grant.prefetch);
+                        flight.finish(Outcome::Done(e.clone()));
+                        if let Some(l) = lease {
+                            l.store(e.s.clone());
+                        }
+                    }
+                    // Interrupted by KILL or a time limit: says nothing about the query itself.
+                    (None, Some(1317 | 3024 | 1969 | 1927), _) => flight.finish(Outcome::Abandoned),
+                    (None, Some(_), Some(w)) => flight.finish(Outcome::Error(w)),
+                    _ => {
+                        app.local.skip.insert(r.key, now_ms() + grant.ttl_ms);
+                        flight.finish(Outcome::NotShareable);
+                    }
+                }
+            }
+            if x.client_lost {
+                bail!("client connection lost");
+            }
+            return Ok(());
+        }
+        r.digest.c.miss.fetch_add(1, Relaxed);
+        app.reg.totals.miss.fetch_add(1, Relaxed);
+        self.direct(r.frame, r.key, r.digest).await
+    }
+}
+
+fn first16(h: blake3::Hasher) -> u128 {
+    u128::from_be_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
+}
+
+/// Hash the statement text without comments and outer white space.
+fn canon(h: &mut blake3::Hasher, q: &[u8], sc: &Scan) {
+    let last = sc.canon.len().wrapping_sub(1);
+    for (i, &(a, b)) in sc.canon.iter().enumerate() {
+        let mut s = &q[a as usize..b as usize];
+        if i == 0 {
+            s = s.trim_ascii_start();
+        }
+        if i == last {
+            s = s.trim_ascii_end();
+        }
+        h.update(s);
+    }
+}

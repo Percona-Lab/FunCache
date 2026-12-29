@@ -1,0 +1,390 @@
+//! FoundationDB: the shared cache tier and the shared state (rules, flushes, node list, statistics).
+//!
+//! Layout below `<prefix>/`:
+//!   e/<key16><chunk u16>   cached response; chunk 0 starts with a header
+//!   l/<key16>              lease: who is running this query at the moment
+//!   x/<bucket u64><key16>  expiry index, swept in the background
+//!   s/r/{u,t,q}/<name>     rules        s/f/{a,t/..,q/..}  flush times
+//!   s/v                    version, watched by all proxies
+//!   s/n/<node>             proxies      s/q/<node>/<digest> their statistics
+
+use super::{Key, Stored};
+use crate::policy::{Change, Flushes, Rules};
+use anyhow::Result;
+use std::future::Future;
+use std::pin::Pin;
+
+pub type Changed = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+pub enum Got {
+    Hit(Stored),
+    /// Nobody has the result; the caller now holds the lease to produce it.
+    Lease,
+    /// Another proxy is running the query. The future resolves when something changed.
+    Wait(Changed),
+}
+
+#[cfg(not(feature = "fdb"))]
+pub use stub::Fdb;
+#[cfg(not(feature = "fdb"))]
+mod stub {
+    use super::*;
+    /// Built without FoundationDB: no value of this type exists.
+    pub enum Fdb {}
+    impl Fdb {
+        pub fn open(_: &str, _: &str, _: u64, _: u64) -> Result<Self> {
+            anyhow::bail!("this binary was built without FoundationDB support")
+        }
+        pub async fn acquire(&self, _: Key, _: u64) -> Result<Got> { match *self {} }
+        pub async fn renew(&self, _: Key) -> Result<()> { match *self {} }
+        pub async fn release(&self, _: Key) -> Result<()> { match *self {} }
+        pub async fn put(&self, _: Key, _: &Stored) -> Result<()> { match *self {} }
+        pub async fn size(&self) -> Result<u64> { match *self {} }
+        pub async fn sweep(&self) -> Result<usize> { match *self {} }
+        pub async fn load(&self) -> Result<(Rules, Flushes, u64, Changed)> { match *self {} }
+        pub async fn change(&self, _: &[Change]) -> Result<()> { match *self {} }
+        pub async fn publish(&self, _: &str, _: Vec<u8>, _: Vec<(String, Vec<u8>)>) -> Result<()> { match *self {} }
+        pub async fn nodes(&self) -> Result<Vec<Vec<u8>>> { match *self {} }
+        pub async fn node_stats(&self) -> Result<Vec<Vec<u8>>> { match *self {} }
+        pub async fn forget_node(&self, _: &str) -> Result<()> { match *self {} }
+    }
+}
+
+#[cfg(feature = "fdb")]
+pub use real::Fdb;
+#[cfg(feature = "fdb")]
+mod real {
+    use super::*;
+    use crate::policy::{MAX_TTL_MS, QueryRule, TableRule, UserRule};
+    use crate::stats::now_ms;
+    use anyhow::Context;
+    use bytes::Bytes;
+    use foundationdb::options::{MutationType, TransactionOption as O};
+    use foundationdb::{Database, FdbError, RangeOption, Transaction};
+    use futures_util::TryStreamExt;
+    use std::sync::OnceLock;
+
+    const CHUNK: usize = 90_000;
+    const LEASE_MS: u64 = 3_000;
+    const BUCKET_MS: u64 = 5_000;
+
+    pub struct Fdb {
+        db: Database,
+        prefix: String,
+        node: u64,
+        timeout_ms: i64,
+    }
+
+    static NETWORK: OnceLock<()> = OnceLock::new();
+
+    type R<T> = Result<T, FdbError>;
+
+    /// Run a transaction body until it commits, following FoundationDB's retry rules.
+    macro_rules! retry {
+        ($self:ident, $tr:ident, $body:expr) => {{
+            let mut $tr = $self.trx()?;
+            loop {
+                let r: R<_> = async { $body }.await;
+                $tr = match r {
+                    Ok(v) => match $tr.commit().await {
+                        Ok(_) => break Ok::<_, anyhow::Error>(v),
+                        Err(e) => e.on_error().await?,
+                    },
+                    Err(e) => $tr.on_error(e).await?,
+                };
+            }
+        }};
+    }
+
+    impl Fdb {
+        pub fn open(cluster_file: &str, prefix: &str, node: u64, timeout_ms: u64) -> Result<Self> {
+            NETWORK.get_or_init(|| {
+                // Called once per process. The network thread runs until the process exits, so the
+                // guard is deliberately leaked; no transaction can outlive it.
+                std::mem::forget(foundationdb::boot());
+            });
+            anyhow::ensure!(std::path::Path::new(cluster_file).exists(), "no cluster file at {cluster_file}");
+            let db = Database::from_path(cluster_file).with_context(|| format!("opening {cluster_file}"))?;
+            Ok(Fdb { db, prefix: prefix.into(), node, timeout_ms: timeout_ms as i64 })
+        }
+
+        fn trx(&self) -> R<Transaction> {
+            let t = self.db.create_trx()?;
+            t.set_option(O::Timeout(self.timeout_ms))?;
+            Ok(t)
+        }
+
+        fn k(&self, kind: &str, rest: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(self.prefix.len() + 2 + kind.len() + rest.len());
+            v.extend_from_slice(self.prefix.as_bytes());
+            v.push(b'/');
+            v.extend_from_slice(kind.as_bytes());
+            v.extend_from_slice(rest);
+            v
+        }
+        fn chunk(&self, key: Key, n: u16) -> Vec<u8> {
+            let mut r = key.to_be_bytes().to_vec();
+            r.extend_from_slice(&n.to_be_bytes());
+            self.k("e/", &r)
+        }
+        fn entry_range(&self, key: Key) -> (Vec<u8>, Vec<u8>) {
+            (self.chunk(key, 0), self.chunk(key, u16::MAX))
+        }
+        fn lease(&self, key: Key) -> Vec<u8> {
+            self.k("l/", &key.to_be_bytes())
+        }
+        fn lease_value(&self) -> [u8; 16] {
+            let mut v = [0; 16];
+            v[..8].copy_from_slice(&self.node.to_be_bytes());
+            v[8..].copy_from_slice(&(now_ms() + LEASE_MS).to_be_bytes());
+            v
+        }
+
+        async fn range(&self, tr: &Transaction, begin: Vec<u8>, end: Vec<u8>, limit: usize) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+            let mut o = RangeOption::from((begin, end));
+            o.limit = (limit > 0).then_some(limit);
+            o.mode = foundationdb::options::StreamingMode::WantAll;
+            tr.get_ranges_keyvalues(o, true).map_ok(|kv| (kv.key().to_vec(), kv.value().to_vec())).try_collect().await
+        }
+
+        /// Fetch the result, or become the one who produces it. Results created up to `newer_than` are ignored.
+        pub async fn acquire(&self, key: Key, newer_than: u64) -> Result<Got> {
+            let lease = self.lease(key);
+            enum Step {
+                Hit(Stored),
+                Taken,
+                Wait(Changed),
+            }
+            let step = retry!(self, tr, {
+                tr.set_option(O::CausalReadRisky)?;
+                let (b, e) = self.entry_range(key);
+                // The lease is read with conflict checking, so only one proxy can take it.
+                let (rows, held) = tokio::try_join!(self.range(&tr, b, e, 0), async { tr.get(&lease, false).await })?;
+                let now = now_ms();
+                match decode(rows).filter(|s| s.expires > now && s.created > newer_than) {
+                    Some(s) => Ok(Step::Hit(s)),
+                    None => {
+                        let live = held.as_deref().is_some_and(|v| {
+                            v.len() == 16
+                                && v[..8] != self.node.to_be_bytes()
+                                && u64::from_be_bytes(v[8..].try_into().unwrap()) > now
+                        });
+                        if live {
+                            let w = tr.watch(&lease);
+                            Ok(Step::Wait(Box::pin(async move {
+                                if w.await.is_err() {
+                                    // Do not let a failing watch turn the caller's loop into a busy loop.
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                }
+                            })))
+                        } else {
+                            tr.set(&lease, &self.lease_value());
+                            Ok(Step::Taken)
+                        }
+                    }
+                }
+            })?;
+            Ok(match step {
+                Step::Hit(s) => Got::Hit(s),
+                Step::Taken => Got::Lease,
+                Step::Wait(w) => Got::Wait(w),
+            })
+        }
+
+        pub async fn renew(&self, key: Key) -> Result<()> {
+            retry!(self, tr, {
+                tr.set(&self.lease(key), &self.lease_value());
+                Ok(())
+            })
+        }
+
+        /// Give up the lease without a result, so another proxy can try at once.
+        pub async fn release(&self, key: Key) -> Result<()> {
+            let l = self.lease(key);
+            retry!(self, tr, {
+                if tr.get(&l, false).await?.is_some_and(|v| v[..8.min(v.len())] == self.node.to_be_bytes()) {
+                    tr.clear(&l);
+                }
+                Ok(())
+            })
+        }
+
+        /// Store a result and release the lease in one step.
+        pub async fn put(&self, key: Key, s: &Stored) -> Result<()> {
+            let header = postcard::to_stdvec(s)?;
+            let body = lz4_flex::compress_prepend_size(&s.wire);
+            let lz = body.len() < s.wire.len();
+            let mut v = Vec::with_capacity(header.len() + body.len() + 5);
+            v.push(1 + lz as u8);
+            v.extend_from_slice(&(header.len() as u16).to_be_bytes());
+            v.extend_from_slice(&header);
+            v.extend_from_slice(if lz { &body } else { &s.wire });
+            anyhow::ensure!(v.len() < 9 << 20, "result too large for one transaction");
+            let mut x = (s.expires / BUCKET_MS + 1).to_be_bytes().to_vec();
+            x.extend_from_slice(&key.to_be_bytes());
+            let x = self.k("x/", &x);
+            retry!(self, tr, {
+                let (b, e) = self.entry_range(key);
+                tr.clear_range(&b, &e);
+                for (i, c) in v.chunks(CHUNK).enumerate() {
+                    tr.set(&self.chunk(key, i as u16), c);
+                }
+                tr.set(&x, b"");
+                tr.clear(&self.lease(key));
+                Ok(())
+            })
+        }
+
+        /// Approximate bytes used by cached results.
+        pub async fn size(&self) -> Result<u64> {
+            let tr = self.trx()?;
+            Ok(tr.get_estimated_range_size_bytes(&self.k("e/", b""), &self.k("e0", b"")).await? as u64)
+        }
+
+        /// Remove expired results. Returns the number of index entries handled.
+        pub async fn sweep(&self) -> Result<usize> {
+            let now = now_ms();
+            let (b, e) = (self.k("x/", b""), self.k("x/", &(now / BUCKET_MS).to_be_bytes()));
+            retry!(self, tr, {
+                let due = self.range(&tr, b.clone(), e.clone(), 500).await?;
+                let keys: Vec<Key> = due.iter().map(|(k, _)| Key::from_be_bytes(k[k.len() - 16..].try_into().unwrap())).collect();
+                let names: Vec<_> = keys.iter().map(|k| self.chunk(*k, 0)).collect();
+                // Read with conflict checking: a result stored meanwhile must not be removed.
+                let heads = futures_util::future::try_join_all(names.iter().map(|n| tr.get(n, false))).await?;
+                for (key, head) in keys.iter().zip(heads) {
+                    if head.is_some_and(|h| header(&h).is_none_or(|(s, _, _)| s.expires <= now)) {
+                        let (b, e) = self.entry_range(*key);
+                        tr.clear_range(&b, &e);
+                    }
+                }
+                for (k, _) in &due {
+                    tr.clear(k);
+                }
+                Ok(due.len())
+            })
+        }
+
+        /// Read all rules. The returned future resolves at the next change.
+        pub async fn load(&self) -> Result<(Rules, Flushes, u64, Changed)> {
+            let vkey = self.k("s/v", b"");
+            retry!(self, tr, {
+                let base = self.k("s/", b"");
+                let (rules, flushes, v) = tokio::try_join!(
+                    self.range(&tr, self.k("s/r/", b""), self.k("s/r0", b""), 0),
+                    self.range(&tr, self.k("s/f/", b""), self.k("s/f0", b""), 0),
+                    async { tr.get(&vkey, true).await }
+                )?;
+                let (mut r, mut f) = (Rules::default(), Flushes::default());
+                for (k, v) in rules {
+                    let k = String::from_utf8_lossy(&k[base.len()..]).into_owned();
+                    let ok = match k.split_at(4) {
+                        ("r/u/", n) => serde_json::from_slice::<UserRule>(&v).map(|x| drop(r.users.insert(n.into(), x))),
+                        ("r/t/", n) => serde_json::from_slice::<TableRule>(&v).map(|x| drop(r.tables.insert(n.into(), x))),
+                        (_, n) => serde_json::from_slice::<QueryRule>(&v).map(|x| drop(r.queries.insert(n.into(), x))),
+                    };
+                    if let Err(e) = ok {
+                        tracing::error!("ignoring unreadable rule {k}: {e}");
+                    }
+                }
+                for (k, v) in flushes {
+                    let k = String::from_utf8_lossy(&k[base.len()..]).into_owned();
+                    let at = u64::from_be_bytes(v[..].try_into().unwrap_or_default());
+                    match k.split_at(4.min(k.len())) {
+                        ("f/t/", n) => drop(f.tables.insert(n.into(), at)),
+                        ("f/q/", n) => drop(f.queries.insert(n.into(), at)),
+                        _ => f.all = at,
+                    }
+                }
+                let v = v.map(|v| u64::from_le_bytes(v[..].try_into().unwrap_or_default())).unwrap_or(0);
+                let w = tr.watch(&vkey);
+                let w: Changed = Box::pin(async move {
+                    if w.await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                });
+                Ok((r, f, v, w))
+            })
+        }
+
+        pub async fn change(&self, changes: &[Change]) -> Result<()> {
+            let now = now_ms();
+            retry!(self, tr, {
+                for c in changes {
+                    let (k, v) = match c {
+                        Change::User(n, v) => (format!("r/u/{n}"), v.as_ref().map(serde_json::to_vec)),
+                        Change::Table(n, v) => (format!("r/t/{n}"), v.as_ref().map(serde_json::to_vec)),
+                        Change::Query(n, v) => (format!("r/q/{n}"), v.as_ref().map(serde_json::to_vec)),
+                        Change::FlushAll => ("f/a".into(), Some(Ok(now.to_be_bytes().to_vec()))),
+                        Change::FlushTable(n) => (format!("f/t/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
+                        Change::FlushQuery(n) => (format!("f/q/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
+                    };
+                    let k = self.k("s/", k.as_bytes());
+                    match v {
+                        Some(Ok(v)) => tr.set(&k, &v),
+                        Some(Err(e)) => tracing::error!("cannot encode a rule: {e}"),
+                        None => tr.clear(&k),
+                    }
+                }
+                // Flush marks older than the longest TTL cannot matter any more.
+                for (k, v) in self.range(&tr, self.k("s/f/", b""), self.k("s/f0", b""), 200).await? {
+                    if u64::from_be_bytes(v[..].try_into().unwrap_or_default()) + MAX_TTL_MS < now {
+                        tr.clear(&k);
+                    }
+                }
+                tr.atomic_op(&self.k("s/v", b""), &1u64.to_le_bytes(), MutationType::Add);
+                Ok(())
+            })
+        }
+
+        pub async fn publish(&self, node: &str, info: Vec<u8>, stats: Vec<(String, Vec<u8>)>) -> Result<()> {
+            retry!(self, tr, {
+                tr.set(&self.k("s/n/", node.as_bytes()), &info);
+                for (id, row) in &stats {
+                    tr.set(&self.k("s/q/", format!("{node}/{id}").as_bytes()), row);
+                }
+                Ok(())
+            })
+        }
+        async fn values(&self, kind: &str) -> Result<Vec<Vec<u8>>> {
+            let (b, e) = (self.k(&format!("{kind}/"), b""), self.k(&format!("{kind}0"), b""));
+            retry!(self, tr, Ok(self.range(&tr, b.clone(), e.clone(), 0).await?.into_iter().map(|x| x.1).collect()))
+        }
+        pub async fn nodes(&self) -> Result<Vec<Vec<u8>>> {
+            self.values("s/n").await
+        }
+        pub async fn node_stats(&self) -> Result<Vec<Vec<u8>>> {
+            self.values("s/q").await
+        }
+        pub async fn forget_node(&self, node: &str) -> Result<()> {
+            retry!(self, tr, {
+                tr.clear(&self.k("s/n/", node.as_bytes()));
+                tr.clear_range(&self.k("s/q/", format!("{node}/").as_bytes()), &self.k("s/q/", format!("{node}0").as_bytes()));
+                Ok(())
+            })
+        }
+    }
+
+    /// (header, compressed, offset of the body)
+    fn header(v: &[u8]) -> Option<(Stored, bool, usize)> {
+        let lz = match v.first()? {
+            1 => false,
+            2 => true,
+            _ => return None,
+        };
+        let n = u16::from_be_bytes([*v.get(1)?, *v.get(2)?]) as usize;
+        Some((postcard::from_bytes(v.get(3..3 + n)?).ok()?, lz, 3 + n))
+    }
+
+    fn decode(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Option<Stored> {
+        let mut it = rows.into_iter().map(|r| r.1);
+        let mut v = it.next()?;
+        it.for_each(|c| v.extend_from_slice(&c));
+        let (mut s, lz, at) = header(&v)?;
+        s.wire = if lz {
+            lz4_flex::decompress_size_prepended(&v[at..]).ok()?.into()
+        } else {
+            Bytes::from(v).slice(at..)
+        };
+        s.status_at.iter().all(|&a| a as usize + 2 <= s.wire.len()).then_some(s)
+    }
+}

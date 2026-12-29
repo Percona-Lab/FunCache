@@ -1,0 +1,163 @@
+use anyhow::{Context, Result, anyhow, ensure};
+use serde::{Deserialize, Deserializer, de::Error};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ms(pub u64);
+impl<'d> Deserialize<'d> for Ms {
+    fn deserialize<D: Deserializer<'d>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        crate::sql::parse_duration_ms(&s).map(Ms).ok_or_else(|| D::Error::custom(format!("bad duration {s:?}")))
+    }
+}
+impl Ms {
+    pub fn get(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size(pub u64);
+impl<'d> Deserialize<'d> for Size {
+    fn deserialize<D: Deserializer<'d>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let n = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let unit = match s[n..].trim().trim_end_matches(['B', 'b']).to_uppercase().as_str() {
+            "" => 1u64,
+            "K" | "KI" => 1 << 10,
+            "M" | "MI" => 1 << 20,
+            "G" | "GI" => 1 << 30,
+            _ => return Err(D::Error::custom(format!("bad size {s:?}"))),
+        };
+        s[..n].parse::<u64>().map(|v| Size(v * unit)).map_err(|_| D::Error::custom(format!("bad size {s:?}")))
+    }
+}
+
+macro_rules! section {
+    ($name:ident { $($(#[$m:meta])* $f:ident : $t:ty = $d:expr,)* }) => {
+        #[derive(Clone, Debug, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name { $($(#[$m])* pub $f: $t,)* }
+        impl Default for $name { fn default() -> Self { $name { $($f: $d,)* } } }
+    };
+}
+
+section!(Config {
+    /// Name of the database behind the proxy. Proxies with the same name and prefix share cached results.
+    cluster: String = "default".into(),
+    listen: String = "127.0.0.1:3307".into(),
+    threads: usize = 0,
+    max_connections: usize = 10_000,
+    backend: Backend = Backend::default(),
+    tls: Tls = Tls::default(),
+    cache: Cache = Cache::default(),
+    prefetch: Prefetch = Prefetch::default(),
+    pool: Pool = Pool::default(),
+    fdb: Fdb = Fdb::default(),
+    policy: Policy = Policy::default(),
+    admin: Admin = Admin::default(),
+});
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendTls {
+    Disabled,
+    /// Encrypt when the server offers it, without checking its certificate (like the MySQL client default).
+    Preferred,
+    Required,
+    /// Check the certificate against `ca` and the host name.
+    Verify,
+}
+
+section!(Backend {
+    address: String = "127.0.0.1:3306".into(),
+    tls: BackendTls = BackendTls::Preferred,
+    ca: Option<String> = None,
+    connect_timeout: Ms = Ms(5_000),
+});
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsMode {
+    Off,
+    /// Offer TLS. Without `cert` and `key` a self-signed certificate is made at start.
+    On,
+}
+section!(Tls {
+    mode: TlsMode = TlsMode::On,
+    cert: Option<String> = None,
+    key: Option<String> = None,
+});
+
+section!(Cache {
+    local_size: Size = Size(256 << 20),
+    /// Larger results are passed through and never cached.
+    max_result: Size = Size(4 << 20),
+    /// How long a client waits for an identical query of another client before it runs its own.
+    coalesce_timeout: Ms = Ms(60_000),
+    /// A session never gets a cached result older than its own last write to one of the tables.
+    read_your_writes: bool = true,
+    in_transaction: crate::policy::InTransaction = crate::policy::InTransaction::Never,
+});
+
+section!(Prefetch {
+    enabled: bool = true,
+    /// A result is refreshed ahead of time if it was used at least this often since it was stored.
+    min_hits: u32 = 2,
+    /// After this long, let it expire once so a client runs the query with its own current privileges.
+    max_age: Ms = Ms(600_000),
+    concurrency: usize = 8,
+    /// An idle client connection may be borrowed for queries that took up to this long.
+    borrow_max: Ms = Ms(250),
+    /// Optional account used to run refreshes on dedicated connections.
+    user: Option<String> = None,
+    password: Option<String> = None,
+});
+
+section!(Pool {
+    enabled: bool = false,
+    max_idle: usize = 100,
+    idle_timeout: Ms = Ms(60_000),
+});
+
+section!(Fdb {
+    /// Set to enable FoundationDB for shared state (rules, flushes, statistics).
+    cluster_file: Option<String> = None,
+    prefix: String = "funcache".into(),
+    /// Also keep results there.
+    cache: bool = true,
+    /// Use a separate FoundationDB cluster for results.
+    cache_cluster_file: Option<String> = None,
+    max_size: Size = Size(1 << 30),
+    /// Results with a shorter TTL stay local.
+    min_ttl: Ms = Ms(1_000),
+    /// Give up on the shared cache and ask the server after this long.
+    timeout: Ms = Ms(500),
+});
+
+section!(Policy {
+    /// Without FoundationDB: where rules are kept. With it: imported once, when no rules exist yet.
+    file: Option<String> = None,
+});
+
+section!(Admin {
+    listen: String = "127.0.0.1:3380".into(),
+    token: Option<String> = None,
+});
+
+impl Config {
+    pub fn load(path: &str) -> Result<Self> {
+        let t = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+        let c: Config = toml::from_str(&t).map_err(|e| anyhow!("{path}: {e}"))?;
+        c.check()?;
+        Ok(c)
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(self.prefetch.user.is_some() == self.prefetch.password.is_some(), "prefetch: set both user and password");
+        ensure!(self.tls.cert.is_some() == self.tls.key.is_some(), "tls: set both cert and key");
+        ensure!(self.cache.max_result.0 <= 8 << 20, "cache.max_result: at most 8MB (one FoundationDB transaction)");
+        ensure!(!self.fdb.prefix.is_empty() && !self.fdb.prefix.contains('/'), "fdb.prefix: not empty, no '/'");
+        let local = self.admin.listen.starts_with("127.") || self.admin.listen.starts_with("[::1]") || self.admin.listen.starts_with("localhost");
+        ensure!(local || self.admin.token.is_some(), "admin.token is required when admin.listen is not a local address");
+        Ok(())
+    }
+}

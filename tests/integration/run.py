@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""Integration tests: real proxies in front of a real MySQL server, and FoundationDB if available.
+
+  run.py [name-filter]
+  MYSQL=127.0.0.1:3306  MYSQL_ROOT=root:password  server to test with (a throw-away one: users and a schema are created)
+  FDB_CLUSTER_FILE=...  enables the tests of shared state and shared cache
+  FUNCACHE=...          binary, default target/debug/funcache
+
+Every execution on the server is visible to the tests: they read views that contain UUID(), so two answers
+with the same id came from one execution.
+"""
+import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback
+import faulthandler; faulthandler.register(signal.SIGUSR1)
+import pymysql, mysql.connector
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BIN = os.environ.get("FUNCACHE", ROOT + "/target/debug/funcache")
+HOST, PORT = os.environ.get("MYSQL", "127.0.0.1:3306").split(":")
+PORT = int(PORT)
+RU, _, RP = os.environ.get("MYSQL_ROOT", "root:").partition(":")
+FDB = os.environ.get("FDB_CLUSTER_FILE")
+DB = "fctest"
+TMP = tempfile.mkdtemp(prefix="funcache-test-")
+RUN = "%08x" % random.getrandbits(32)
+procs = {}
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Proxy:
+    def __init__(self, name, extra="", rules=""):
+        self.name, self.port, self.admin = name, free_port(), free_port()
+        self.log = f"{TMP}/{name}.log"
+        with open(f"{TMP}/{name}.rules.toml", "w") as f:
+            f.write(rules)
+        self.conf = f"{TMP}/{name}.toml"
+        secs = {"": f'listen = "127.0.0.1:{self.port}"\nthreads = 2\n', "backend": f'address = "{HOST}:{PORT}"\n',
+                "admin": f'listen = "127.0.0.1:{self.admin}"\n', "policy": f'file = "{TMP}/{name}.rules.toml"\n'}
+        cur = ""
+        for line in extra.strip().splitlines():
+            m = re.match(r"\[(.+)\]", line.strip())
+            if m:
+                cur = m[1]
+                secs.setdefault(cur, "")
+            else:
+                secs[cur] = secs[cur] + line.strip() + "\n"
+        with open(self.conf, "w") as f:
+            f.write("".join((f"[{k}]\n" if k else "") + v for k, v in secs.items()))
+        self.start()
+
+    def start(self):
+        self.p = subprocess.Popen([BIN, "serve", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
+        procs[self.name] = self
+        for _ in range(200):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return
+            except OSError:
+                if self.p.poll() is not None:
+                    raise Exception(f"{self.name} did not start: " + open(self.log).read())
+                time.sleep(0.05)
+        raise Exception(f"{self.name} does not listen")
+
+    def ctl(self, *a, ok=True):
+        r = subprocess.run([BIN, "--admin", f"127.0.0.1:{self.admin}", *a], capture_output=True, text=True)
+        if ok and r.returncode:
+            raise Exception(f"{a}: {r.stderr}")
+        return r.stdout if ok else (r.returncode, r.stderr)
+
+    def totals(self):
+        return json.loads(self.ctl("status"))["totals"]
+
+    def connect(self, user="app", pw="app-pw", db=DB, **kw):
+        kw.setdefault("autocommit", True)
+        kw.setdefault("ssl_disabled", True)
+        return pymysql.connect(host="127.0.0.1", port=self.port, user=user, password=pw, database=db, read_timeout=15, **kw)
+
+    def connector(self, user="app", pw="app-pw", db=DB, **kw):
+        kw.setdefault("ssl_disabled", True)
+        kw.setdefault("use_pure", True)
+        return mysql.connector.connect(host="127.0.0.1", port=self.port, user=user, password=pw, database=db, autocommit=True, **kw)
+
+
+def direct(user=RU, pw=RP, db=None, **kw):
+    kw.setdefault("autocommit", True)
+    return pymysql.connect(host=HOST, port=PORT, user=user, password=pw, database=db, **kw)
+
+
+def q(c, sql, args=None):
+    with c.cursor() as k:
+        k.execute(sql, args)
+        return k.fetchall()
+
+
+def one(c, sql, args=None):
+    return q(c, sql, args)[0][0]
+
+
+def eq(a, b, msg=""):
+    if a != b:
+        raise AssertionError(f"{msg} expected {b!r:.300}, got {a!r:.300}")
+
+
+def ne(a, b, msg=""):
+    if a == b:
+        raise AssertionError(f"{msg} both are {a!r}")
+
+
+def raises(code, f):
+    try:
+        f()
+    except (pymysql.err.MySQLError, mysql.connector.Error) as e:
+        eq(e.args[0], code, str(e))
+        return e
+    raise AssertionError(f"no error, expected {code}")
+
+
+def table(name, rows=5, slow=0.0):
+    """Create table <name> and view v_<name>, whose column u differs for every execution."""
+    r = direct(db=DB)
+    q(r, f"create table {name} (id int primary key, a varchar(100))")
+    if rows:
+        q(r, f"insert into {name} values " + ",".join(f"({i},'row {i}')" for i in range(1, rows + 1)))
+    # The delay is in the WHERE clause: MySQL would drop an unused column with SLEEP(). Use one row.
+    w = f" where sleep({slow})=0" if slow else ""
+    q(r, f"create view v_{name} as select id, a, (select uuid()) u from {name}{w}")
+    if slow:
+        t = time.time(); q(r, f"select u from v_{name}"); assert time.time() - t >= slow * rows, "the view is not slow"
+    r.close()
+    return f"v_{name}"
+
+
+def user(name, plugin="caching_sha2_password", pw=None, warm=True):
+    r = direct()
+    q(r, f"create user '{name}'@'%' identified with {plugin} by '{pw or name + '-pw'}'")
+    q(r, f"grant all on {DB}.* to '{name}'@'%'")
+    r.close()
+    if warm:
+        # Connector/Python cannot do the first (full) SHA-2 login without TLS, with or without a proxy.
+        direct(name, pw or name + "-pw").close()
+
+
+def parallel(n, f):
+    b = threading.Barrier(n)
+
+    def go(i):
+        b.wait()
+        return f(i)
+
+    with cf.ThreadPoolExecutor(n) as ex:
+        return [x.result() for x in [ex.submit(go, i) for i in range(n)]]
+
+
+tests = []
+
+
+def test(*needs):
+    def deco(f):
+        tests.append((f, needs))
+        return f
+    return deco
+
+
+# ---------------------------------------------------------------- login
+
+def login_matrix(P):
+    for plugin in ("mysql_native_password", "caching_sha2_password"):
+        for tls in (False, True):
+            u = f"m_{P.name}_{plugin[:5]}_{int(tls)}"
+            user(u, plugin, warm=False)
+            kw = {} if tls else {"ssl_disabled": True}
+            if tls:
+                kw = {"ssl_disabled": False, "ssl": {"check_hostname": False, "verify_mode": "none"}}
+            for attempt in range(2):  # first full authentication, then the server's fast path
+                c = P.connect(u, u + "-pw", **kw)
+                eq(one(c, "select current_user()"), u + "@%")
+                c.close()
+            raises(1045, lambda: P.connect(u, "wrong", **kw))
+            raises(1045, lambda: P.connect(u, "", **kw))
+            # A new password works at once and the old one stops working.
+            r = direct()
+            q(r, f"alter user '{u}'@'%' identified with {plugin} by 'new-pw'")
+            r.close()
+            raises(1045, lambda: P.connect(u, u + "-pw", **kw))
+            P.connect(u, "new-pw", **kw).close()
+    raises(1045, lambda: P.connect("nobody_here", "x"))
+
+
+@test("local")
+def login_plain_backend(P):
+    login_matrix(P)
+
+
+@test("tlsback")
+def login_tls_backend(P):
+    login_matrix(P)
+
+
+@test("pool")
+def login_pooled(P):
+    login_matrix(P)
+
+
+@test("local")
+def login_details(P):
+    r = direct()
+    q(r, f"create user nopw@'%'"); q(r, "create user nodb@'%' identified by 'x'")
+    P.connect("nopw", "", None).close()
+    raises(1044, lambda: P.connect("nodb", "x", DB))
+    raises(1049, lambda: P.connect(db="fc_does_not_exist", user=RU, pw=RP))
+    c = P.connector()
+    user("cu2")
+    c.cmd_change_user("cu2", "cu2-pw", DB)
+    k = c.cursor(); k.execute("select current_user(), database()"); eq(k.fetchall(), [("cu2@%", DB)])
+    raises(1045, lambda: c.cmd_change_user("cu2", "bad", DB))
+    # Port checks must not disturb the server.
+    for _ in range(5):
+        socket.create_connection(("127.0.0.1", P.port)).close()
+
+
+# ---------------------------------------------------------------- transparency
+
+QUERIES = ["select 1", "select * from {t}", "select * from {t} where 0", "select null, '', 'é漢字😀', x'00ff', 1.5, 1e100, now() > '2020-01-01'",
+           "select a from {t} where id in (1,2) order by id desc", "select repeat('x', 300000)", "select repeat('y', 5000000)",
+           "select repeat('z', 16777300)", "selec bad syntax", "select * from no_such_table", "insert into {t} values (1,'dup')", "select 1/0",
+           "update {t} set a='n' where id=1", "select a from {t} where id=1", "delete from {t} where id=5", "show tables like 'zzz'",
+           "select cast('2024-02-03 04:05:06.789' as datetime(6)), cast('-12:34:56' as time), date '2024-01-01', json_object('a', 1)",
+           "select t1.id, t2.id from {t} t1, {t} t2, {t} t3 order by 1, 2", "set @x=5", "select @x", "select 1 + 1", "select 1+1", "do 1"]
+
+
+def transparent(P, open_proxy, open_direct, name):
+    for t in (name + "_p", name + "_d"):
+        table(t)
+    p, d = open_proxy(), open_direct()
+    for rnd in range(2):
+        for s in QUERIES:
+            for prefix in ("", "/* funcache: ttl=5s */ "):
+                res = []
+                for c, t in ((p, name + "_p"), (d, name + "_d")):
+                    k = c.cursor()
+                    try:
+                        k.execute(prefix + s.format(t=t))
+                        rows = k.fetchall() if k.description else None
+                        res.append((rows, k.rowcount, [x[:2] for x in k.description or []]))
+                    except (pymysql.err.MySQLError, mysql.connector.Error) as e:
+                        res.append(str(e).replace("_p'", "_d'").replace(name + "_p", name + "_d"))
+                    k.close()
+                eq(res[0], res[1], prefix + s)
+
+
+@test("local")
+def transparent_pymysql(P):
+    kw = dict(max_allowed_packet=1 << 26)
+    transparent(P, lambda: P.connect(**kw), lambda: direct("app", "app-pw", DB, ssl_disabled=True, **kw), "tr1")
+
+
+@test("fdb1")
+def transparent_connector(P):
+    dc = lambda: mysql.connector.connect(host=HOST, port=PORT, user="app", password="app-pw", database=DB, autocommit=True, use_pure=True)
+    transparent(P, P.connector, dc, "tr2")
+
+
+@test("local")
+def transparent_tls_c_driver(P):
+    kw = dict(use_pure=False, ssl_disabled=False)
+    if not mysql.connector.HAVE_CEXT:
+        return "no C extension"
+    dc = lambda: mysql.connector.connect(host=HOST, port=PORT, user="app", password="app-pw", database=DB, autocommit=True, use_pure=False)
+    transparent(P, lambda: P.connector(**kw), dc, "tr3")
+
+
+@test("local")
+def multi_results(P):
+    r = direct(db=DB)
+    q(r, "create procedure p_multi() begin select 1; select 2, 3; end")
+    c = P.connect(client_flag=pymysql.constants.CLIENT.MULTI_STATEMENTS)
+    with c.cursor() as k:
+        for s in ("call p_multi()", "select 1; select 2, 3; do 0"):
+            k.execute(s)
+            out = [k.fetchall()]
+            while k.nextset():
+                out.append(k.fetchall())
+            eq(out[:2], [((1,),), ((2, 3),)], s)
+    eq(one(c, "select 7"), 7)
+
+
+@test("local")
+def load_data_local(P):
+    r = direct(db=DB)
+    q(r, "set global local_infile=1"); q(r, "create table ld (id int, a varchar(20))")
+    with open(f"{TMP}/ld.txt", "w") as f:
+        f.writelines(f"{i}\tv{i}\n" for i in range(200000))
+    c = P.connect(local_infile=True)
+    q(c, f"load data local infile '{TMP}/ld.txt' into table ld")
+    eq(q(c, "select count(*), sum(id) from ld"), ((200000, sum(range(200000))),))
+
+
+@test("local")
+def big_statement(P):
+    c = P.connect(max_allowed_packet=1 << 26)
+    s = "x" * 17_000_000
+    eq(one(c, f"select length('{s}')"), len(s))
+    eq(one(c, f"/* funcache: ttl=5s */ select length('{s}')"), len(s))
+    eq(one(c, "select 5"), 5)
+
+
+@test("local")
+def kill_by_proxy_id(P):
+    a, b = P.connect(), P.connect()
+    assert a.thread_id() >= 0x80000000
+    t = threading.Thread(target=lambda: (time.sleep(0.4), q(b, f"kill query {a.thread_id()}")))
+    t.start()
+    t0 = time.time()
+    r = one(a, "select sleep(10)")
+    t.join()
+    assert r == 1 and time.time() - t0 < 5
+    q(b, f"kill {a.thread_id()}")
+    try:
+        q(a, "select 1")
+        raise AssertionError("still connected")
+    except pymysql.err.OperationalError:
+        pass
+
+
+# ---------------------------------------------------------------- caching rules
+
+@test("local")
+def comment_ttl(P):
+    v = table("c_ttl")
+    c = P.connect()
+    s = f"/* funcache: ttl=1s, prefetch=off */ select u from {v} where id=1"
+    a = one(c, s)
+    eq(one(c, s), a)
+    eq(one(P.connect(), s + " /* traceparent=77 */"), a, "comments do not matter")
+    ne(one(c, s.replace("id=1", "id=2")), a)
+    ne(one(c, f"select u from {v} where id=1"), a, "not cached without the comment")
+    time.sleep(1.1)
+    b = one(c, s)
+    ne(b, a, "expired")
+    ne(one(c, s.replace("ttl=1s", "ttl=1s, refresh")), b)
+    eq(one(c, "/*+ ;cache_ttl=3000 */ select u from %s where id=3" % v), one(c, "/*+ ;cache_ttl=3000 */ select u from %s where id=3" % v))
+
+
+@test("local")
+def never_cached(P):
+    v = table("c_never")
+    c = P.connect()
+    for s in (f"select u, @x from {v}", f"select u from {v} for update", f"select u, connection_id() from {v}", f"select sql_calc_found_rows u from {v}"):
+        s = "/* funcache: ttl=5s */ " + s
+        ne(one(c, s), one(c, s), s)
+    # A result with warnings is not stored, so SHOW WARNINGS stays right.
+    s = f"/* funcache: ttl=5s */ select u, 1/0 from {v}"
+    for _ in range(2):
+        a = one(c, s)
+        eq(len(q(c, "show warnings")) > 0, True)
+        ne(one(c, s), a)
+
+
+@test("local")
+def user_and_table_rules(P):
+    user("u_all"); user("u_none")
+    v, w = table("r_one"), table("r_two")
+    P.ctl("set", "user", "u_all", "--ttl", "30s")
+    c, n = P.connect("u_all", "u_all-pw"), P.connect("u_none", "u_none-pw")
+    q(c, "select 1"), q(n, "select 1")
+    same = lambda c, s: one(c, s) == one(c, s)
+    eq(same(c, f"select u from {v} where id=1"), True, "user rule")
+    eq(same(n, f"select u from {v} where id=1"), False, "no rule")
+    P.ctl("set", "table", f"{DB}.{v}", "--ttl", "20s")
+    q(n, "select 1")
+    eq(same(n, f"select u from {v} where id=2"), True, "table rule")
+    eq(same(n, f"select x.u from {v} x join {w} y on x.id=y.id"), False, "one table has no rule")
+    P.ctl("set", "table", f"{DB}.{w}", "--ttl", "300ms")
+    q(n, "select 1")
+    s = f"select x.u from {v} x join {w} y on x.id=y.id"
+    a = one(n, s)
+    eq(one(n, s), a, "both tables have rules")
+    time.sleep(0.8)
+    ne(one(n, s), a, "the shortest limit counts")
+    P.ctl("set", "table", f"{DB}.{w}", "--ttl", "0", "--hard")
+    q(c, "select 1")
+    eq(same(c, f"/* funcache: ttl=9s */ select u from {w}"), False, "hard limit")
+    P.ctl("unset", "user", "u_all"); P.ctl("unset", "table", f"{DB}.{v}")
+    q(c, "select 1")
+    eq(same(c, f"select u from {v} where id=1"), False, "rules removed")
+    code, err = P.ctl("set", "table", "nodb", "--ttl", "5s", ok=False)
+    assert code and "db.table" in err, err
+
+
+@test("local")
+def query_rule_and_statistics(P):
+    v = table("qr")
+    c = P.connect()
+    for i in range(1, 5):
+        one(c, f"select u from {v} where id = {i} and 'qr'='qr'")
+    rows = json.loads(P.ctl("queries", "--limit", "1000", "--json"))
+    r = [r for r in rows if v in r["text"] and "and ? = ?" in r["text"]]
+    eq(len(r), 1); r = r[0]
+    eq((r["calls"], r["text"], r["not_cached"]), (4, f"select u from {v} where id = ? and ? = ?", "no_rule"))
+    P.ctl("set", "query", r["id"], "--ttl", "20s")
+    one(c, "select 1")
+    a = one(c, f"select u from {v} where id = 1 and 'qr'='qr'")
+    eq(one(P.connect(), f"SELECT  u FROM {v} where id = 1 and 'qr'='qr'") == a, False, "different text is a different key")
+    eq(one(P.connect(), f"select u from {v} where id = 1 and 'qr'='qr'"), a)
+    P.ctl("flush", "--query", r["id"])
+    b = one(c, f"select u from {v} where id = 1 and 'qr'='qr'")
+    ne(b, a, "flushed")
+    P.ctl("flush", "--table", f"{DB}.{v}")
+    ne(one(c, f"select u from {v} where id = 1 and 'qr'='qr'"), b, "flushed by table")
+    assert v in open(f"{TMP}/{P.name}.rules.toml").read(), "rules are kept in the file"
+    assert "funcache_queries_total" in __import__("urllib.request").request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+
+
+@test("local")
+def users_are_separate(P):
+    for u in ("s1", "s2", "g1", "g2"):
+        user(u)
+    v = table("sep")
+    P.ctl("set", "user", "g1", "--group", "web"); P.ctl("set", "user", "g2", "--group", "web")
+    s = f"/* funcache: ttl=20s */ select u from {v} where id=1"
+    a, b, x, y = (one(P.connect(u, u + "-pw"), s) for u in ("s1", "s2", "g1", "g2"))
+    eq(len({a, b, x}), 3, "private caches")
+    eq(x, y, "group shares")
+
+
+# ---------------------------------------------------------------- session state
+
+@test("local")
+def session_state(P):
+    v = table("st")
+    s = f"/* funcache: ttl=30s */ select u, @@time_zone is not null from {v}".replace(", @@time_zone is not null", "")
+    c = lambda: P.connect()
+    a = one(c(), s)
+    x = c(); q(x, "set time_zone='+05:00'"); b = one(x, s)
+    ne(a, b, "other time zone, other result")
+    y = c(); q(y, "set session time_zone = '+05:00'")
+    z = c(); q(z, "set time_zone='+05:00'"); eq(one(z, s), b, "same settings share")
+    q(z, "set @z='+01:00'"); eq(one(z, s), b, "user variables do not matter")
+    q(z, "set time_zone=@z"); ne(one(z, s), one(z, s), "unknown value: not cached")
+    w = c(); q(w, "create temporary table tmpx (a int)"); eq(one(w, s), a)
+    s2 = "/* funcache: ttl=30s */ select count(*) from tmpx"
+    eq(one(w, s2), 0); q(w, "insert into tmpx values (1)"); eq(one(w, s2), 1)
+    # The same statement in another database is another query.
+    r = direct(); q(r, f"create database {DB}_2"); q(r, f"grant all on {DB}_2.* to app@'%'"); q(r, f"create table {DB}_2.st as select 99 id")
+    s3 = "/* funcache: ttl=30s */ select max(id) from st"
+    d = c(); eq(one(d, s3), 5); q(d, f"use {DB}_2"); eq(one(d, s3), 99); d.select_db(DB); eq(one(d, s3), 5)
+    q(d, "lock tables st read, v_st read"); ne(one(d, s), one(d, s)); q(d, "unlock tables"); eq(one(d, s), a)
+    k = P.connector(); cur = k.cursor(); cur.execute(s); cur.fetchall(); k.cmd_reset_connection(); cur.execute(s); u1 = cur.fetchall(); cur.execute(s); eq(cur.fetchall(), u1)
+
+
+@test("local")
+def read_your_writes(P):
+    table("ryw")
+    s = "/* funcache: ttl=30s, prefetch=off */ select a from ryw where id=1"
+    c, o = P.connect(), P.connect()
+    eq(one(c, s), "row 1"); eq(one(o, s), "row 1")
+    q(c, "update ryw set a='new' where id=1")
+    eq(one(o, s), "row 1", "others may see the old value within the TTL")
+    eq(one(c, s), "new", "the writer sees its write")
+    eq(one(o, s), "new", "and refreshed it for all")
+    # In a transaction, other sessions must not get a result from before the commit once it is committed.
+    q(c, "begin"); q(c, "update ryw set a='trx' where id=1")
+    eq(one(c, s), "trx"); eq(one(o, s), "new")
+    time.sleep(0.01)
+    q(o, f"{s.replace('ttl=30s', 'ttl=30s, refresh')}")
+    q(c, "commit")
+    eq(one(c, s), "trx", "the stored result was made after the write but before the commit")
+    p = P.connector(); k = p.cursor(prepared=True)
+    k.execute("update ryw set a=? where id=?", ("prep", 1))
+    k = p.cursor(); k.execute(s); eq(k.fetchall(), [("prep",)])
+
+
+@test("local", "untilwrite")
+def transactions(P, W):
+    v = table("trx")
+    s = f"/* funcache: ttl=30s */ select u from {v} where id=1"
+    for X, cached in ((P, False), (W, True)):
+        a = one(X.connect(), s)
+        c = X.connect()
+        q(c, "begin")
+        eq(one(c, s) == a, cached, X.name)
+        eq(bool(c.server_status & 1), True, "still in a transaction")
+        q(c, "update trx set a='x' where id=2")
+        ne(one(c, s), a, "after a write")
+        q(c, "rollback")
+        c = X.connect(autocommit=False)
+        eq(one(c, s) == a, cached, "autocommit=0 " + X.name)
+    # Results read from an old snapshot must not reach others.
+    c = W.connect(); q(c, "start transaction with consistent snapshot")
+    q(direct(db=DB), "update trx set a='later' where id=3")
+    s = "/* funcache: ttl=30s */ select a from trx where id=3"
+    eq(one(c, s), "row 3"); eq(one(W.connect(), s), "later")
+
+
+@test("local")
+def prepared_statements(P):
+    v = table("ps")
+    c = P.connector()
+    k = c.cursor(prepared=True)
+    s = f"/* funcache: ttl=30s */ select u, a from {v} where id=? and a=?"
+    def run(k, *a):
+        k.execute(s, a); return k.fetchall()
+    a = run(k, 1, "row 1")
+    c2 = P.connector()
+    eq(run(k, 1, "row 1"), a); eq(run(c2.cursor(prepared=True), 1, "row 1"), a)
+    b = run(k, 2, "row 2")
+    ne(a, b); eq(run(k, 2, "row 2"), b); eq(run(k, 3, "nope"), []); eq(run(k, 1, "row 1"), a)
+    q(direct(db=DB), "create table ps_t (i int, d decimal(10,3), f double, dt datetime(3), s text, b blob, n int)")
+    k = c.cursor(prepared=True)
+    row = (1, "2.500", 1.25, "2024-01-02 03:04:05.678", "é😀", b"\x00\xff", None)
+    k.execute("insert into ps_t values (?,?,?,?,?,?,?)", row)
+    k.execute("/* funcache: ttl=5s */ select * from ps_t where i=? or n is null", (1,)); x = k.fetchall()
+    k.execute("/* funcache: ttl=5s */ select * from ps_t where i=? or n is null", (1,)); eq(k.fetchall(), x)
+
+
+# ---------------------------------------------------------------- load control
+
+@test("local")
+def coalescing(P):
+    v = table("co", rows=1, slow=0.7)
+    s = f"/* funcache: ttl=5s, prefetch=off */ select u from {v}"
+    cs = [P.connect() for _ in range(25)]
+    t0 = time.time()
+    r = parallel(25, lambda i: one(cs[i], s))
+    eq(len(set(r)), 1, "one execution")
+    assert time.time() - t0 < 1.3, time.time() - t0
+    # An error goes to all waiters.
+    q(direct(db=DB), "create view v_err as select (select id from co union select 2) x from co where sleep(0.3)=0")
+    def err(i):
+        return raises(1242, lambda: q(cs[i], "/* funcache: ttl=5s */ select * from v_err"))
+    parallel(10, err)
+    # If the first client goes away, the others still get the answer from the same execution.
+    v = table("co2", rows=1, slow=0.8)
+    s = f"/* funcache: ttl=5s, prefetch=off */ select u from {v}"
+    first = P.connect()
+    first._execute_command(3, s)
+    time.sleep(0.2)
+    threading.Timer(0.2, lambda: first._force_close()).start()
+    eq(len(set(parallel(10, lambda i: one(cs[i], s)))), 1)
+    # A result that is too large is not shared, but everybody gets one.
+    s = f"/* funcache: ttl=5s */ select repeat('a', 5000000), {random.random()}"
+    big = [P.connect(max_allowed_packet=1 << 26) for _ in range(4)]
+    eq(set(parallel(4, lambda i: len(one(big[i], s)))), {5000000})
+
+
+def hot(P, name, sessions, seconds=5, slow=0.25, idle=0):
+    """Read one slow query in a loop. Returns (executions seen, latencies after the first)."""
+    v = table(name, rows=1, slow=slow)
+    s = f"/* funcache: ttl=1s */ select u from {v}"
+    cs = [P.connect() for _ in range(sessions + idle)]
+    for c in cs:
+        q(c, "select 1")
+    one(cs[0], s)
+    for c in cs:
+        one(c, s)  # idle sessions become candidates for borrowing
+    ids, lat = set(), []
+    def go(i):
+        end = time.time() + seconds
+        while time.time() < end:
+            t = time.time(); u = one(cs[i], s); lat.append(time.time() - t); ids.add(u); time.sleep(0.01)
+    parallel(sessions, go)
+    lat.sort()
+    return ids, lat
+
+
+@test("local")
+def prefetch_borrows_idle_session(P):
+    ids, lat = hot(P, "pf1", 2, slow=0.12, idle=3)
+    assert 4 <= len(ids) <= 14, f"{len(ids)} executions"
+    assert lat[int(len(lat) * 0.99)] < 0.08, f"99% latency {lat[int(len(lat) * 0.99)]:.3f}"
+    assert sum(l > 0.1 for l in lat) <= 1, f"slow answers: {[round(l, 3) for l in lat[-5:]]}"
+
+
+@test("prefetchuser")
+def prefetch_with_account(P):
+    ids, lat = hot(P, "pf2", 3, slow=0.3)
+    assert 4 <= len(ids) <= 20, f"{len(ids)} executions"
+    assert sum(l > 0.2 for l in lat) == 0, f"slow answers: {[round(l, 3) for l in lat[-5:]]}"
+
+
+@test("local")
+def prefetch_stops_when_unused(P):
+    v = table("pf3", rows=1)
+    s = f"/* funcache: ttl=400ms */ select u from {v}"
+    c = P.connect(); [one(c, s) for _ in range(5)]
+    d = lambda: [r for r in json.loads(P.ctl("queries", "--limit", "10000", "--json")) if v in r["text"]][0]["prefetch"]
+    time.sleep(1.5); n = d(); time.sleep(1); eq(d(), n)
+    assert n <= 2, n
+
+
+@test("pool")
+def pool_reuses_connections(P):
+    for u in ("po1", "po2"):
+        user(u)
+    ids = set()
+    for i in range(20):
+        u = f"po{i % 2 + 1}"
+        c = P.connect(u, u + "-pw")
+        eq(q(c, "select current_user(), database(), @x, @@session.sort_buffer_size > 1000000"), ((u + "@%", DB, None, 0),), "clean session")
+        ids.add(one(c, "select connection_id()"))
+        q(c, "set @x=1, sort_buffer_size=2000000"); q(c, "create temporary table tt (a int)"); q(c, "begin")
+        c.close(); time.sleep(0.03)
+    assert len(ids) <= 12, f"{len(ids)} server connections for 20 logins"
+    assert P.totals()["pool_reused"] >= 8
+
+
+# ---------------------------------------------------------------- several proxies
+
+@test("fdb1", "fdb2")
+def shared_cache(A, B):
+    v = table("sh")
+    s = f"/* funcache: ttl=20s */ select u from {v} where id=1"
+    a = one(A.connect(), s)
+    time.sleep(0.3)
+    eq(one(B.connect(), s), a, "second proxy uses the stored result")
+    assert B.totals()["hit_shared"] >= 1
+    # Larger than one FoundationDB value.
+    s = f"/* funcache: ttl=20s */ select u, repeat(uuid(), 20000) from {v} where id=1"
+    a = q(A.connect(), s); time.sleep(0.5); eq(q(B.connect(), s), a)
+
+
+@test("fdb1", "fdb2")
+def shared_coalescing(A, B):
+    v = table("shc", rows=1, slow=1.5)
+    s = f"/* funcache: ttl=10s, prefetch=off */ select u from {v}"
+    cs = [(A, B)[i % 2].connect() for i in range(16)]
+    eq(len(set(parallel(16, lambda i: one(cs[i], s)))), 1, "one execution for two proxies")
+
+
+@test("fdb1", "fdb2")
+def shared_rules_and_flush(A, B):
+    v = table("shr")
+    a, b = A.connect(), B.connect()
+    s = f"select u from {v} where id=1"
+    A.ctl("set", "table", f"{DB}.{v}", "--ttl", "60s")
+    time.sleep(1); q(a, "select 1"); q(b, "select 1")
+    x = one(a, s); eq(one(a, s), x)
+    time.sleep(0.3); eq(one(b, s), x)
+    B.ctl("flush", "--table", f"{DB}.{v}")
+    time.sleep(1); q(a, "select 1"); q(b, "select 1")
+    y = one(a, s); ne(y, x); time.sleep(0.3); eq(one(b, s), y)
+    assert len(json.loads(A.ctl("status"))["nodes"]) >= 2
+
+
+@test("fdb1", "victim")
+def proxy_crash_releases_lease(A, V):
+    v = table("cr", rows=1, slow=6)
+    s = f"/* funcache: ttl=20s, prefetch=off */ select u from {v}"
+    V.connect()._execute_command(3, s)
+    time.sleep(1)
+    r = {}
+    t0 = time.time()
+    t = threading.Thread(target=lambda: r.update(u=one(A.connect(), s)))
+    t.start(); time.sleep(0.5); V.p.send_signal(signal.SIGKILL); t.join()
+    dt = time.time() - t0
+    assert r.get("u") and 6 < dt < 11.5, f"took {dt:.1f} s"
+
+
+@test("fdb1", "fdb2")
+def shared_prefetch(A, B):
+    v = table("shp", rows=1, slow=0.12)
+    s = f"/* funcache: ttl=1s */ select u from {v}"
+    cs = [(A, B)[i % 2].connect() for i in range(8)]
+    for c in cs:
+        one(c, s)
+    ids, lat = set(), []
+    def go(i):
+        end = time.time() + 5
+        while time.time() < end:
+            t = time.time(); ids.add(one(cs[i], s)); lat.append(time.time() - t); time.sleep(0.02)
+    parallel(4, go)
+    assert 4 <= len(ids) <= 14, f"{len(ids)} executions"
+    assert sum(l > 0.1 for l in lat) <= 4, sorted(lat)[-8:]
+
+
+# ----------------------------------------------------------------
+
+FD = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "fctest-{RUN}"\n'
+PLAIN = '[backend]\ntls = "disabled"\n'
+CONFIGS = {
+    "local": PLAIN,
+    "tlsback": '[backend]\ntls = "required"\n',
+    "pool": PLAIN + "[pool]\nenabled = true\n",
+    "untilwrite": PLAIN + '[cache]\nin_transaction = "until_write"\n',
+    "prefetchuser": PLAIN + '[prefetch]\nuser = "prefetcher"\npassword = "prefetcher-pw"\n',
+    "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
+}
+
+
+def main():
+    pat = sys.argv[1] if len(sys.argv) > 1 else ""
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim")) for n in t[1]))]
+    r = direct()
+    q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
+    for (d,) in q(r, f"show databases like '{DB}%'"):
+        q(r, f"drop database {d}")
+    q(r, f"create database {DB}")
+    for (u,) in q(r, "select distinct user from mysql.user where host='%' and user not in ('root')"):
+        q(r, f"drop user '{u}'@'%'")
+    user("app"); user("prefetcher")
+    need = {n for _, ns in todo for n in ns}
+    list(cf.ThreadPoolExecutor(4).map(lambda n: Proxy(n, CONFIGS[n]), need))
+    bad = []
+
+    def go(t):
+        f, ns = t
+        t0 = time.time()
+        try:
+            note = f(*(procs[n] for n in ns))
+            print(f"ok    {f.__name__} {time.time() - t0:.1f}s {note or ''}", flush=True)
+        except BaseException:
+            bad.append(f.__name__)
+            print(f"FAIL  {f.__name__}\n" + "".join(traceback.format_exc().splitlines(True)[-7:]), flush=True)
+
+    # Tests that measure time run by themselves; the rest use separate tables and users, so they can overlap.
+    timed = [t for t in todo if re.search("prefetch|coalesc|crash", t[0].__name__)]
+    with cf.ThreadPoolExecutor(6) as ex:
+        list(ex.map(go, [t for t in todo if t not in timed]))
+    with cf.ThreadPoolExecutor(2) as ex:
+        list(ex.map(go, timed))
+    for p in procs.values():
+        p.p.terminate()
+        p.p.wait()
+        if "panicked" in open(p.log).read():
+            bad.append(f"panic in {p.name}")
+    print(f"{len(todo) - len(bad)} of {len(todo)} passed" + (f"; failed: {bad}; logs in {TMP}" if bad else ""))
+    if not bad:
+        shutil.rmtree(TMP)
+    sys.exit(bool(bad))
+
+
+main()
