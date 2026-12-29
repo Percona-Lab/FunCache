@@ -9,7 +9,8 @@ use super::wire::{Conn, get_lenenc, get_nul, parse_error, put_lenenc, put_nul};
 use anyhow::{Context, Result, anyhow, bail};
 use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
 use aws_lc_rs::rsa::{
-    KeySize, OAEP_SHA1_MGF1SHA1, OaepPrivateDecryptingKey, OaepPublicEncryptingKey, PrivateDecryptingKey, PublicEncryptingKey,
+    KeySize, OAEP_SHA1_MGF1SHA1, OaepPrivateDecryptingKey, OaepPublicEncryptingKey, PrivateDecryptingKey,
+    PublicEncryptingKey,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -36,7 +37,10 @@ impl Rsa {
     }
     fn decrypt(&self, c: &[u8], salt: &[u8]) -> Result<Vec<u8>> {
         let mut out = vec![0; self.key.min_output_size()];
-        let p = self.key.decrypt(&OAEP_SHA1_MGF1SHA1, c, &mut out, None).map_err(|_| anyhow!("cannot decrypt the password"))?;
+        let p = self
+            .key
+            .decrypt(&OAEP_SHA1_MGF1SHA1, c, &mut out, None)
+            .map_err(|_| anyhow!("cannot decrypt the password"))?;
         Ok(xor(p, salt))
     }
 }
@@ -48,7 +52,11 @@ fn xor(p: &[u8], salt: &[u8]) -> Vec<u8> {
 /// Encrypt a nul-terminated password with the server's public key.
 fn encrypt(pem: &[u8], pw: &[u8], salt: &[u8]) -> Result<Vec<u8>> {
     let t = std::str::from_utf8(pem)?;
-    let b: String = t.lines().filter(|l| !l.starts_with("-----")).map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\0')).collect();
+    let b: String = t
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+        .collect();
     let der = B64.decode(b).context("server public key")?;
     let k = PublicEncryptingKey::from_der(&der).map_err(|_| anyhow!("server public key"))?;
     let k = OaepPublicEncryptingKey::new(k).map_err(|_| anyhow!("server public key"))?;
@@ -76,7 +84,12 @@ impl Login {
             return None;
         }
         let caps = u32::from_le_bytes(p[..4].try_into().ok()?);
-        let mut l = Login { caps, max_packet: u32::from_le_bytes(p[4..8].try_into().ok()?), charset: p[8] as u16, ..Default::default() };
+        let mut l = Login {
+            caps,
+            max_packet: u32::from_le_bytes(p[4..8].try_into().ok()?),
+            charset: p[8] as u16,
+            ..Default::default()
+        };
         let mut r = &p[32..];
         l.user = String::from_utf8_lossy(get_nul(&mut r)?).into_owned();
         let n = if caps & cap::PLUGIN_AUTH_LENENC != 0 {
@@ -86,7 +99,8 @@ impl Login {
             r = &r[1..];
             n
         } else {
-            get_nul(&mut r)?.len() * 0
+            get_nul(&mut r)?;
+            0
         };
         r = r.get(n..)?;
         if caps & cap::CONNECT_WITH_DB != 0 && !r.is_empty() {
@@ -137,7 +151,8 @@ impl Login {
     pub fn handshake_response(&self, auth: &[u8], plugin: &str, client: &str) -> BytesMut {
         use super::wire::cap;
         let mut b = BytesMut::new();
-        let caps = if self.db.is_empty() { self.caps & !cap::CONNECT_WITH_DB } else { self.caps | cap::CONNECT_WITH_DB };
+        let caps =
+            if self.db.is_empty() { self.caps & !cap::CONNECT_WITH_DB } else { self.caps | cap::CONNECT_WITH_DB };
         b.put_u32_le(caps);
         b.put_u32_le(self.max_packet);
         b.put_u8(self.charset as u8);
@@ -178,7 +193,13 @@ pub enum Verdict {
 
 /// Pass the authentication dialogue between client and server until the server decides.
 /// `reply` is the server's first answer; `cseq` is the last sequence number used with the client.
-pub async fn relay(client: &mut Conn, cseq: &mut u8, back: &mut Conn, mut reply: (u8, Bytes), rsa: &Rsa) -> Result<Verdict> {
+pub async fn relay(
+    client: &mut Conn,
+    cseq: &mut u8,
+    back: &mut Conn,
+    mut reply: (u8, Bytes),
+    rsa: &Rsa,
+) -> Result<Verdict> {
     let mut sha2 = false;
     let mut salt = Bytes::new();
     loop {
@@ -310,7 +331,14 @@ mod tests {
     #[test]
     fn login_round_trip() {
         use super::super::wire::cap;
-        let l = Login { caps: cap::OFFERED, max_packet: 1 << 24, charset: 45, user: "u".into(), db: "d".into(), attrs: Bytes::from_static(b"\x01a\x01b") };
+        let l = Login {
+            caps: cap::OFFERED,
+            max_packet: 1 << 24,
+            charset: 45,
+            user: "u".into(),
+            db: "d".into(),
+            attrs: Bytes::from_static(b"\x01a\x01b"),
+        };
         let p = Login::parse(&l.handshake_response(b"xyz", "p", "")).unwrap();
         assert_eq!((p.user, p.db, p.charset, p.attrs), (l.user.clone(), l.db.clone(), 45, l.attrs.clone()));
         let p = Login::parse_change_user(&l.change_user(""), cap::OFFERED).unwrap();

@@ -1,0 +1,76 @@
+# Design
+
+## What we took from other proxies
+
+From their documentation, December 2026. "?" means the documentation does not say.
+
+| | ProxySQL | MaxScale 24.02 | ReadySet (shallow) | FunCache |
+|---|---|---|---|---|
+| Choose by | query rules, comment | rules on table, column, query, user | cache per query, hint, automatic | comment, query, user, table age |
+| Shared between proxies | no built-in option documented | Redis, Memcached | ? | FoundationDB |
+| Many clients, one miss | ? | only at soft TTL | yes | yes, also across proxies |
+| Refresh before expiry | next client triggers it | next client triggers it | on a hit, or on a schedule | by the proxy, if the result is popular |
+| Prepared statements | yes, recent versions | no | ? | yes |
+| Private results per user | ? | optional | no | default, groups can share |
+| Passwords | stored in the proxy | see note | stored in the proxy | not stored |
+
+Note: how MaxScale learns about users was not on the pages we read.
+
+Ideas adopted: query patterns with statistics and comments (ProxySQL), storage shared by proxies and
+"cache until the first write of a transaction" (MaxScale), coalescing and finding candidates among live queries
+(ReadySet).
+
+## Life of a query
+
+1. `sql.rs` scans the text once: pattern id, tables, reasons not to cache, cache comment. Table names and reasons
+   are the same for all queries of a pattern and are computed only the first time.
+2. `policy.rs` decides: how long, and because of which rule.
+3. The key is a BLAKE3 hash of the cluster name, user or group, database, character set, session settings, protocol
+   flags that change the response, the text without comments, and the parameters of a prepared statement.
+4. Local tier. A hit is the server's original response, sent as it is. Only the transaction flags are adapted.
+5. On a miss, one session becomes the leader for that key and the others wait.
+6. The leader asks FoundationDB. If the result is there, done. If another proxy holds the lease for the key, it waits
+   for that proxy. Otherwise it takes the lease.
+7. The leader runs the query on its own server connection. Rows go to its client as they arrive and are
+   collected at the same time. A slow client does not hold up the others.
+8. The result goes to the waiting clients and the local tier, then in the background to FoundationDB, which also
+   releases the lease.
+
+If the leader fails, one of the waiting clients takes over. If a whole proxy fails, its lease ends after 3 s. SQL
+errors are given to all waiting clients, but not stored.
+
+## When in doubt, do not cache
+
+The scanner is not a full parser. When it cannot tell which tables are used, or what a statement does to the
+session, the query goes to the server. Session settings are followed by reading `SET` statements. A value
+the proxy cannot know, such as `SET sql_mode = @old`, turns caching off for that session.
+
+A result read inside a transaction may come from an old snapshot, so it is never stored for others.
+
+## Prefetching
+
+Every stored result gets a refresh time: 10% of the TTL before expiry, earlier for slow queries, at most half the TTL.
+At that time the proxy refreshes it if it was used at least `min_hits` times. A miss costs one query per TTL as well,
+so refreshing popular results adds little load. A result nobody uses is not refreshed again.
+
+## FoundationDB
+
+Rules, flush times, the list of proxies and their statistics live under `s/`; a version key is watched, so changes
+reach all proxies at once. Results live under `e/`, compressed with LZ4 and split into 90 kB values.
+`l/` holds leases and `x/` an index by expiry time that every proxy helps to sweep.
+
+FoundationDB does not evict by itself. When results exceed `fdb.max_size`, no new ones are stored until
+expired ones have been removed. Results do not need to be durable, so a separate cluster with the memory engine
+(`cache_cluster_file`) is a good choice; rules should be on a durable one.
+
+If FoundationDB does not answer within `fdb.timeout`, the proxy continues with its local tier and checks in the
+background until it is back. Proxies that start during an outage fail, because they cannot know the rules.
+
+Times are compared between proxies, so their clocks must be synchronized. A difference shifts the age of shared
+results by the same amount.
+
+## PostgreSQL later
+
+`cache/`, `policy.rs`, `prefetch.rs` and `app.rs` work with opaque responses. The parts to add are the wire protocol
+with its response scanner, relaying of SCRAM logins, and the SQL differences in `sql.rs` (dollar quoting, `::`
+casts, `search_path` as part of the session state).

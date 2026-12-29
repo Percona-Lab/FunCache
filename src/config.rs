@@ -33,7 +33,7 @@ impl<'d> Deserialize<'d> for Size {
 }
 
 macro_rules! section {
-    ($name:ident { $($(#[$m:meta])* $f:ident : $t:ty = $d:expr,)* }) => {
+    ($name:ident { $($(#[$m:meta])* $f:ident : $t:ty = $d:expr),* $(,)? }) => {
         #[derive(Clone, Debug, Deserialize)]
         #[serde(default, deny_unknown_fields)]
         pub struct $name { $($(#[$m])* pub $f: $t,)* }
@@ -113,11 +113,7 @@ section!(Prefetch {
     password: Option<String> = None,
 });
 
-section!(Pool {
-    enabled: bool = false,
-    max_idle: usize = 100,
-    idle_timeout: Ms = Ms(60_000),
-});
+section!(Pool { enabled: bool = false, max_idle: usize = 100, idle_timeout: Ms = Ms(60_000) });
 
 section!(Fdb {
     /// Set to enable FoundationDB for shared state (rules, flushes, statistics).
@@ -152,12 +148,37 @@ impl Config {
         Ok(c)
     }
     fn check(&self) -> Result<()> {
-        ensure!(self.prefetch.user.is_some() == self.prefetch.password.is_some(), "prefetch: set both user and password");
+        ensure!(
+            self.prefetch.user.is_some() == self.prefetch.password.is_some(),
+            "prefetch: set both user and password"
+        );
         ensure!(self.tls.cert.is_some() == self.tls.key.is_some(), "tls: set both cert and key");
         ensure!(self.cache.max_result.0 <= 8 << 20, "cache.max_result: at most 8MB (one FoundationDB transaction)");
         ensure!(!self.fdb.prefix.is_empty() && !self.fdb.prefix.contains('/'), "fdb.prefix: not empty, no '/'");
-        let local = self.admin.listen.starts_with("127.") || self.admin.listen.starts_with("[::1]") || self.admin.listen.starts_with("localhost");
-        ensure!(local || self.admin.token.is_some(), "admin.token is required when admin.listen is not a local address");
+        let local = self.admin.listen.starts_with("127.")
+            || self.admin.listen.starts_with("[::1]")
+            || self.admin.listen.starts_with("localhost");
+        ensure!(
+            local || self.admin.token.is_some(),
+            "admin.token is required when admin.listen is not a local address"
+        );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn example_shows_the_defaults() {
+        let c: Config = toml::from_str(include_str!("../funcache.example.toml")).unwrap();
+        c.check().unwrap();
+        assert_eq!(format!("{c:?}"), format!("{:?}", Config::default()));
+    }
+    #[test]
+    fn unsafe_settings_are_refused() {
+        let c: Config = toml::from_str("[admin]\nlisten = \"0.0.0.0:3380\"").unwrap();
+        assert!(c.check().is_err());
+        assert!(toml::from_str::<Config>("[cache]\nlocal_sise = \"1GB\"").is_err());
     }
 }

@@ -98,9 +98,10 @@ fn parse_directive(body: &str) -> Option<Directive> {
     if !rest.trim_start().starts_with(';') {
         return None;
     }
-    rest.split(';').find_map(|p| p.trim().strip_prefix("cache_ttl=")).and_then(|v| v.trim().parse().ok()).map(|v| {
-        Directive { ttl_ms: Some(v), ..Default::default() }
-    })
+    rest.split(';')
+        .find_map(|p| p.trim().strip_prefix("cache_ttl="))
+        .and_then(|v| v.trim().parse().ok())
+        .map(|v| Directive { ttl_ms: Some(v), ..Default::default() })
 }
 
 /// Split a statement into tokens. `nobs` is the NO_BACKSLASH_ESCAPES state of the session.
@@ -272,7 +273,7 @@ impl Scan {
     pub fn digest(&self, sql: &[u8]) -> u64 {
         struct H(Xxh3);
         impl Sink for H {
-            fn put(&mut self, b: &[u8]) {
+            fn put(&mut self, b: &[u8], _: bool) {
                 self.0.write(b);
                 self.0.write(b" ");
             }
@@ -285,8 +286,10 @@ impl Scan {
     pub fn digest_text(&self, sql: &[u8]) -> String {
         struct S(Vec<u8>);
         impl Sink for S {
-            fn put(&mut self, b: &[u8]) {
-                let tight = matches!(b, b"," | b")" | b"." | b";") || matches!(self.0.last(), Some(b'(' | b'.') | None);
+            fn put(&mut self, b: &[u8], glued: bool) {
+                let tight = (glued && b == b"(")
+                    || matches!(b, b"," | b")" | b"." | b";")
+                    || matches!(self.0.last(), Some(b'(' | b'.') | None);
                 if !tight {
                     self.0.push(b' ');
                 }
@@ -303,20 +306,20 @@ impl Scan {
         let mut buf = [0u8; 64];
         let mut lit = false; // the last thing written was a literal
         let mut comma = false; // a comma after a literal is pending
+        let mut end = 0;
         for t in &self.toks {
+            let glued = std::mem::replace(&mut end, t.e) == t.s;
             let is_lit = matches!(t.t, T::Str | T::DStr | T::Num | T::Param);
             if is_lit {
-                if comma || !lit {
-                    if !comma {
-                        out.put(b"?");
-                    }
+                if !lit {
+                    out.put(b"?", false);
                 }
                 comma = false;
                 lit = true;
                 continue;
             }
             if comma {
-                out.put(b",");
+                out.put(b",", false);
                 comma = false;
             }
             if lit && t.t == T::P(b',') {
@@ -329,16 +332,17 @@ impl Scan {
                 let b = &mut buf[..x.len()];
                 b.copy_from_slice(x);
                 b.make_ascii_lowercase();
-                out.put(b);
+                out.put(b, false);
             } else {
-                out.put(x);
+                out.put(x, glued);
             }
         }
     }
 }
 
 trait Sink {
-    fn put(&mut self, b: &[u8]);
+    /// `glued`: directly follows the token before it.
+    fn put(&mut self, b: &[u8], glued: bool);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -370,7 +374,10 @@ pub enum Effect {
     #[default]
     None,
     /// Assignments (variable, statement text to replay). `opaque` = the value cannot be known.
-    Set { vars: Vec<SetVar>, opaque: bool },
+    Set {
+        vars: Vec<SetVar>,
+        opaque: bool,
+    },
     Use(String),
     /// Tables written; None = unknown, treat as all.
     Write(Option<Vec<String>>),
@@ -414,20 +421,67 @@ fn lower(sql: &[u8], t: &Tok) -> String {
 }
 
 const NONDET: &[&str] = &[
-    "now", "sysdate", "curdate", "curtime", "current_timestamp", "current_date", "current_time", "localtime",
-    "localtimestamp", "utc_timestamp", "utc_date", "utc_time", "unix_timestamp", "rand", "uuid", "uuid_short",
-    "random_bytes", "uuid_v4", "uuid_v7", "sys_guid",
+    "now",
+    "sysdate",
+    "curdate",
+    "curtime",
+    "current_timestamp",
+    "current_date",
+    "current_time",
+    "localtime",
+    "localtimestamp",
+    "utc_timestamp",
+    "utc_date",
+    "utc_time",
+    "unix_timestamp",
+    "rand",
+    "uuid",
+    "uuid_short",
+    "random_bytes",
+    "uuid_v4",
+    "uuid_v7",
+    "sys_guid",
 ];
 /// These work without parentheses.
 const NONDET_BARE: &[&str] = &[
-    "current_timestamp", "current_date", "current_time", "localtime", "localtimestamp", "utc_timestamp", "utc_date",
-    "utc_time", "sysdate",
+    "current_timestamp",
+    "current_date",
+    "current_time",
+    "localtime",
+    "localtimestamp",
+    "utc_timestamp",
+    "utc_date",
+    "utc_time",
+    "sysdate",
 ];
 const SESSION_FN: &[&str] = &[
-    "connection_id", "last_insert_id", "found_rows", "row_count", "get_lock", "release_lock", "release_all_locks",
-    "is_free_lock", "is_used_lock", "sleep", "benchmark", "user", "current_user", "session_user", "system_user",
-    "current_role", "load_file", "master_pos_wait", "source_pos_wait", "wait_for_executed_gtid_set", "master_gtid_wait",
-    "nextval", "lastval", "setval", "ps_current_thread_id", "roles_graphml", "icu_version",
+    "connection_id",
+    "last_insert_id",
+    "found_rows",
+    "row_count",
+    "get_lock",
+    "release_lock",
+    "release_all_locks",
+    "is_free_lock",
+    "is_used_lock",
+    "sleep",
+    "benchmark",
+    "user",
+    "current_user",
+    "session_user",
+    "system_user",
+    "current_role",
+    "load_file",
+    "master_pos_wait",
+    "source_pos_wait",
+    "wait_for_executed_gtid_set",
+    "master_gtid_wait",
+    "nextval",
+    "lastval",
+    "setval",
+    "ps_current_thread_id",
+    "roles_graphml",
+    "icu_version",
 ];
 
 /// Analyse the statement pattern. Called once per digest.
@@ -578,7 +632,9 @@ fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
                             i += 2;
                         }
                         // Table functions such as JSON_TABLE( are not tables.
-                        let call = kw_call(toks, i) && t.t == T::Word && !matches!(prev_word(sql, toks, start).as_str(), "into" | "insert" | "replace");
+                        let call = kw_call(toks, i)
+                            && t.t == T::Word
+                            && !matches!(prev_word(sql, toks, start).as_str(), "into" | "insert" | "replace");
                         if !call {
                             found.push((name, start));
                         }
@@ -678,7 +734,11 @@ fn effect(sql: &[u8], toks: &[Tok]) -> Effect {
         "set" => set_effect(sql, toks),
         "use" => Effect::Use(toks.get(1).map(|t| original(sql, t)).unwrap_or_default()),
         "call" | "execute" | "prepare" => {
-            if first == "prepare" { Effect::None } else { Effect::Opaque }
+            if first == "prepare" {
+                Effect::None
+            } else {
+                Effect::Opaque
+            }
         }
         "lock" => Effect::LockTables,
         "unlock" => Effect::UnlockTables,
@@ -720,9 +780,7 @@ fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
     if matches!(head.as_str(), "password" | "transaction" | "default" | "resource") {
         return Effect::None;
     }
-    let raw = |p: &[Tok]| {
-        String::from_utf8_lossy(&sql[p[0].s as usize..p[p.len() - 1].e as usize]).into_owned()
-    };
+    let raw = |p: &[Tok]| String::from_utf8_lossy(&sql[p[0].s as usize..p[p.len() - 1].e as usize]).into_owned();
     if head == "role" {
         return Effect::Set {
             vars: vec![SetVar { name: "role".into(), sql: format!("SET {}", raw(body)), chained: false }],
@@ -845,8 +903,15 @@ mod tests {
         assert_eq!(dg("SELECT a FROM t WHERE id = 5"), dg("select a  from t where id='x' -- hi"));
         assert_eq!(dg("select 1 from t where id in (1,2,3)"), dg("select 1 from t where id in (?)"));
         assert_ne!(dg("select a from t"), dg("select b from t"));
-        assert_eq!(txt("select a.b, 'x' from t where id in (1, 2) and c = -1.5e-3"), "select a.b, ? from t where id in (?) and c = - ?");
+        assert_eq!(
+            txt("select a.b, 'x' from t where id in (1, 2) and c = -1.5e-3"),
+            "select a.b, ? from t where id in (?) and c = - ?"
+        );
         assert_eq!(txt("select ?, a from t"), "select ?, a from t");
+        assert_eq!(
+            txt("select count(*) from t where a in(1) and b in (2)"),
+            "select count(*) from t where a in(?) and b in (?)"
+        );
         assert_eq!(txt("select 'it''s \\' ok', x from t1.t2"), "select ?, x from t1.t2");
     }
 
@@ -903,13 +968,20 @@ mod tests {
     #[test]
     fn session_effects() {
         let v = |q: &str| match &ef(q)[0] {
-            Effect::Set { vars, opaque } => {
-                (vars.iter().map(|v| format!("{}{}", v.name, if v.chained { "+" } else { "" })).collect::<Vec<_>>().join(","), *opaque)
-            }
+            Effect::Set { vars, opaque } => (
+                vars.iter()
+                    .map(|v| format!("{}{}", v.name, if v.chained { "+" } else { "" }))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                *opaque,
+            ),
             e => panic!("{e:?}"),
         };
         assert_eq!(v("SET NAMES utf8mb4 COLLATE utf8mb4_bin"), ("names".into(), false));
-        assert_eq!(v("set session sql_mode='A,B', @@session.time_zone = '+00:00', autocommit=1, @x=1"), ("sql_mode,time_zone".into(), false));
+        assert_eq!(
+            v("set session sql_mode='A,B', @@session.time_zone = '+00:00', autocommit=1, @x=1"),
+            ("sql_mode,time_zone".into(), false)
+        );
         assert_eq!(v("set sql_mode=(select concat(@@sql_mode, ',X')), a=1"), ("sql_mode+,a".into(), false));
         assert_eq!(v("SET SQL_MODE=@OLD_SQL_MODE"), ("sql_mode".into(), true));
         assert_eq!(v("set global x=1"), ("".into(), false));

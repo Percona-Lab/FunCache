@@ -156,7 +156,9 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result
     }
     let login = Login::parse(&p).context("bad login packet")?;
     if login.caps & cap::PLUGIN_AUTH == 0 || login.caps & cap::PROTOCOL_41 == 0 {
-        client.send(&error(seq + 1, 1251, "08004", "FunCache needs a client that supports authentication plugins")).await?;
+        client
+            .send(&error(seq + 1, 1251, "08004", "FunCache needs a client that supports authentication plugins"))
+            .await?;
         return Ok(None);
     }
     let (mut back, reply, pooled) = match app.backend.begin_login(&login, peer).await {
@@ -262,6 +264,10 @@ impl Session {
             let Some(f) = f else { return Ok(()) };
             let p = payload(&f);
             let Some(&c) = p.first() else { bail!("empty command") };
+            // Before a key is computed: rules decide who shares results, which is part of the key.
+            if self.app.policy.load().generation != self.generation {
+                self.rekey();
+            }
             let r = match c {
                 0x01 => return Ok(()),
                 0x02 => self.init_db(&f, &p).await,
@@ -379,7 +385,8 @@ impl Session {
                     for v in vars {
                         self.opaque |= unsafe_charset_name(&v.sql);
                         if v.name == "names" {
-                            self.set_log.retain(|o| !o.name.starts_with("character_set_") && o.name != "collation_connection");
+                            self.set_log
+                                .retain(|o| !o.name.starts_with("character_set_") && o.name != "collation_connection");
                         }
                         if !v.chained {
                             self.set_log.retain(|o| o.name != v.name);
@@ -550,7 +557,10 @@ impl Session {
         let mut f = f;
         if let [Effect::Kill(n)] = fx[..] {
             // Clients know the proxy's connection id, the server its own.
-            let real = u32::try_from(n).ok().filter(|n| *n >= FIRST_CONN_ID).and_then(|n| self.app.conn_ids.get(&n).map(|r| *r));
+            let real = u32::try_from(n)
+                .ok()
+                .filter(|n| *n >= FIRST_CONN_ID)
+                .and_then(|n| self.app.conn_ids.get(&n).map(|r| *r));
             if let Some(real) = real {
                 let s = String::from_utf8_lossy(&p).replace(&n.to_string(), &real.to_string());
                 f = frame(0, s.as_bytes());
@@ -572,7 +582,13 @@ impl Session {
             canon(&mut h, &sql, &sc);
             let effects = if digest.shape.kind == Kind::Select { vec![] } else { sql::effects(&sql, &sc) };
             let st = Stmt {
-                sql, digest, directive: sc.directive, canon: *h.finalize().as_bytes(), effects, params, types: Bytes::new(),
+                sql,
+                digest,
+                directive: sc.directive,
+                canon: *h.finalize().as_bytes(),
+                effects,
+                params,
+                types: Bytes::new(),
                 long_data: false,
             };
             self.stmts.insert(id, st);
@@ -589,7 +605,7 @@ impl Session {
         let Some(st) = self.stmts.get_mut(&id) else { return self.pass(&f, Expect::Result).await.map(drop) };
         // Bring the parameters into one form: with types, which clients send only the first time.
         let n = st.params as usize;
-        let mut exec = Some(p.slice(5..)).filter(|_| !st.long_data && p.len() >= 10);
+        let mut exec = (!st.long_data && p.len() >= 10).then(|| p.slice(5..));
         if n > 0 {
             let nulls = 10 + n.div_ceil(8);
             match p.get(nulls) {
@@ -635,9 +651,6 @@ impl Session {
     }
 
     fn plan(&mut self, d: &Digest, dir: Option<Directive>) -> Plan {
-        if self.app.policy.load().generation != self.generation {
-            self.rekey();
-        }
         if dir.is_none() {
             if let Some(p) = self.plans.get(&d.id) {
                 return p.clone();
@@ -661,7 +674,8 @@ impl Session {
         if self.opaque
             || self.locked
             || unsafe_charset(self.charset)
-            || (!self.temp.is_empty() && d.shape.tables.iter().any(|t| self.temp.contains(t.rsplit('.').next().unwrap_or(t))))
+            || (!self.temp.is_empty()
+                && d.shape.tables.iter().any(|t| self.temp.contains(t.rsplit('.').next().unwrap_or(t))))
         {
             return Err(No::SessionState);
         }
@@ -690,13 +704,15 @@ impl Session {
         t
     }
 
-    async fn select(&mut self, f: &Bytes, key: Key, d: &Arc<Digest>, directive: Option<Directive>, cmd: Cmd) -> Result<()> {
-        let gen0 = self.generation;
+    async fn select(
+        &mut self,
+        f: &Bytes,
+        key: Key,
+        d: &Arc<Digest>,
+        directive: Option<Directive>,
+        cmd: Cmd,
+    ) -> Result<()> {
         let plan = self.plan(d, directive);
-        if self.generation != gen0 {
-            // The rules changed under us and may have changed the scope of the key; do not cache this one.
-            return self.direct(f, key, d).await;
-        }
         let ok = plan.grant.map(drop).and_then(|_| self.allowed(d));
         self.count(d, ok);
         if ok.is_err() || len3(f) == 0xff_ffff {
@@ -707,7 +723,7 @@ impl Session {
 
     /// Run on the server without storing the result.
     async fn direct(&mut self, f: &Bytes, key: Key, d: &Digest) -> Result<()> {
-        let hash = d.shape.block.is_none() && Registry::sampled(key);
+        let hash = d.shape.block.is_none() && Registry::sampled(d, key);
         let x = self.pass_with(f, Expect::Result, Want { hash, ..Default::default() }).await?;
         d.backend(x.us, x.bytes);
         if hash && x.error.is_none() {
@@ -722,7 +738,7 @@ impl Session {
         let t = &self.app.reg.totals;
         how(&d.c, t);
         t.bytes_from_cache.fetch_add(e.s.wire.len() as u64, Relaxed);
-        if Registry::sampled(e.key) {
+        if Registry::sampled(d, e.key) {
             self.app.reg.sample(d, e.key, None);
         }
         self.client.send(&e.wire_for(self.status)).await?;
@@ -733,7 +749,8 @@ impl Session {
         let app = self.app.clone();
         let Ok(grant) = r.plan.grant else { return self.direct(r.frame, r.key, r.digest).await };
         self.register();
-        let floor = if r.directive.is_some_and(|d| d.refresh) { now_ms() } else { self.floor(r.digest, &r.plan.tables) };
+        let floor =
+            if r.directive.is_some_and(|d| d.refresh) { now_ms() } else { self.floor(r.digest, &r.plan.tables) };
         let deadline = Instant::now() + app.cfg.cache.coalesce_timeout.get();
         // Inside a transaction the result may come from an old snapshot, which must not be given to others.
         let may_fill = self.status & status::IN_TRANS == 0;
@@ -819,9 +836,10 @@ impl Session {
                     f.finish(Outcome::NotShareable);
                 }
             };
-            let hash = Registry::sampled(r.key);
+            let hash = Registry::sampled(r.digest, r.key);
             let want = Want { keep: app.cfg.cache.max_result.0 as usize, hash, too_large: Some(&mut too_large) };
-            let x = exchange(&mut self.back.c, Some(&mut self.client), r.frame, Expect::Result, self.back.caps, want).await?;
+            let x = exchange(&mut self.back.c, Some(&mut self.client), r.frame, Expect::Result, self.back.caps, want)
+                .await?;
             self.after(&x);
             r.digest.backend(x.us, x.bytes);
             if hash && x.error.is_none() {

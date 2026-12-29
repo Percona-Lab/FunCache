@@ -2,7 +2,7 @@
 
 use crate::app::{Acquired, App, Job};
 use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
-use crate::mysql::backend::{Exec, rerun, replay, reset};
+use crate::mysql::backend::{Exec, replay, rerun, reset};
 use crate::stats::{Registry, now_ms};
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -129,7 +129,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     t.prefetch_ok.fetch_add(1, Relaxed);
     spec.digest.c.prefetch.fetch_add(1, Relaxed);
     spec.digest.backend(x.us, x.bytes);
-    if Registry::sampled(e.key) {
+    if Registry::sampled(&spec.digest, e.key) {
         app.reg.sample(&spec.digest, e.key, Some(x.hash));
     }
     let new = Entry::new(e.key, stored, spec.clone());

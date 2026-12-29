@@ -16,6 +16,7 @@ use std::pin::Pin;
 
 pub type Changed = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+#[cfg_attr(not(feature = "fdb"), allow(dead_code))]
 pub enum Got {
     Hit(Stored),
     /// Nobody has the result; the caller now holds the lease to produce it.
@@ -35,18 +36,42 @@ mod stub {
         pub fn open(_: &str, _: &str, _: u64, _: u64) -> Result<Self> {
             anyhow::bail!("this binary was built without FoundationDB support")
         }
-        pub async fn acquire(&self, _: Key, _: u64) -> Result<Got> { match *self {} }
-        pub async fn renew(&self, _: Key) -> Result<()> { match *self {} }
-        pub async fn release(&self, _: Key) -> Result<()> { match *self {} }
-        pub async fn put(&self, _: Key, _: &Stored) -> Result<()> { match *self {} }
-        pub async fn size(&self) -> Result<u64> { match *self {} }
-        pub async fn sweep(&self) -> Result<usize> { match *self {} }
-        pub async fn load(&self) -> Result<(Rules, Flushes, u64, Changed)> { match *self {} }
-        pub async fn change(&self, _: &[Change]) -> Result<()> { match *self {} }
-        pub async fn publish(&self, _: &str, _: Vec<u8>, _: Vec<(String, Vec<u8>)>) -> Result<()> { match *self {} }
-        pub async fn nodes(&self) -> Result<Vec<Vec<u8>>> { match *self {} }
-        pub async fn node_stats(&self) -> Result<Vec<Vec<u8>>> { match *self {} }
-        pub async fn forget_node(&self, _: &str) -> Result<()> { match *self {} }
+        pub async fn acquire(&self, _: Key, _: u64) -> Result<Got> {
+            match *self {}
+        }
+        pub async fn renew(&self, _: Key) -> Result<()> {
+            match *self {}
+        }
+        pub async fn release(&self, _: Key) -> Result<()> {
+            match *self {}
+        }
+        pub async fn put(&self, _: Key, _: &Stored) -> Result<()> {
+            match *self {}
+        }
+        pub async fn size(&self) -> Result<u64> {
+            match *self {}
+        }
+        pub async fn sweep(&self) -> Result<usize> {
+            match *self {}
+        }
+        pub async fn load(&self) -> Result<(Rules, Flushes, u64, Changed)> {
+            match *self {}
+        }
+        pub async fn change(&self, _: &[Change]) -> Result<()> {
+            match *self {}
+        }
+        pub async fn publish(&self, _: &str, _: Vec<u8>, _: Vec<(String, Vec<u8>)>) -> Result<()> {
+            match *self {}
+        }
+        pub async fn nodes(&self) -> Result<Vec<Vec<u8>>> {
+            match *self {}
+        }
+        pub async fn node_stats(&self) -> Result<Vec<Vec<u8>>> {
+            match *self {}
+        }
+        pub async fn forget_node(&self, _: &str) -> Result<()> {
+            match *self {}
+        }
     }
 }
 
@@ -140,7 +165,13 @@ mod real {
             v
         }
 
-        async fn range(&self, tr: &Transaction, begin: Vec<u8>, end: Vec<u8>, limit: usize) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        async fn range(
+            &self,
+            tr: &Transaction,
+            begin: Vec<u8>,
+            end: Vec<u8>,
+            limit: usize,
+        ) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
             let mut o = RangeOption::from((begin, end));
             o.limit = (limit > 0).then_some(limit);
             o.mode = foundationdb::options::StreamingMode::WantAll;
@@ -247,7 +278,8 @@ mod real {
             let (b, e) = (self.k("x/", b""), self.k("x/", &(now / BUCKET_MS).to_be_bytes()));
             retry!(self, tr, {
                 let due = self.range(&tr, b.clone(), e.clone(), 500).await?;
-                let keys: Vec<Key> = due.iter().map(|(k, _)| Key::from_be_bytes(k[k.len() - 16..].try_into().unwrap())).collect();
+                let keys: Vec<Key> =
+                    due.iter().map(|(k, _)| Key::from_be_bytes(k[k.len() - 16..].try_into().unwrap())).collect();
                 let names: Vec<_> = keys.iter().map(|k| self.chunk(*k, 0)).collect();
                 // Read with conflict checking: a result stored meanwhile must not be removed.
                 let heads = futures_util::future::try_join_all(names.iter().map(|n| tr.get(n, false))).await?;
@@ -278,8 +310,12 @@ mod real {
                 for (k, v) in rules {
                     let k = String::from_utf8_lossy(&k[base.len()..]).into_owned();
                     let ok = match k.split_at(4) {
-                        ("r/u/", n) => serde_json::from_slice::<UserRule>(&v).map(|x| drop(r.users.insert(n.into(), x))),
-                        ("r/t/", n) => serde_json::from_slice::<TableRule>(&v).map(|x| drop(r.tables.insert(n.into(), x))),
+                        ("r/u/", n) => {
+                            serde_json::from_slice::<UserRule>(&v).map(|x| drop(r.users.insert(n.into(), x)))
+                        }
+                        ("r/t/", n) => {
+                            serde_json::from_slice::<TableRule>(&v).map(|x| drop(r.tables.insert(n.into(), x)))
+                        }
                         (_, n) => serde_json::from_slice::<QueryRule>(&v).map(|x| drop(r.queries.insert(n.into(), x))),
                     };
                     if let Err(e) = ok {
@@ -358,7 +394,10 @@ mod real {
         pub async fn forget_node(&self, node: &str) -> Result<()> {
             retry!(self, tr, {
                 tr.clear(&self.k("s/n/", node.as_bytes()));
-                tr.clear_range(&self.k("s/q/", format!("{node}/").as_bytes()), &self.k("s/q/", format!("{node}0").as_bytes()));
+                tr.clear_range(
+                    &self.k("s/q/", format!("{node}/").as_bytes()),
+                    &self.k("s/q/", format!("{node}0").as_bytes()),
+                );
                 Ok(())
             })
         }
@@ -380,11 +419,8 @@ mod real {
         let mut v = it.next()?;
         it.for_each(|c| v.extend_from_slice(&c));
         let (mut s, lz, at) = header(&v)?;
-        s.wire = if lz {
-            lz4_flex::decompress_size_prepended(&v[at..]).ok()?.into()
-        } else {
-            Bytes::from(v).slice(at..)
-        };
+        s.wire =
+            if lz { lz4_flex::decompress_size_prepended(&v[at..]).ok()?.into() } else { Bytes::from(v).slice(at..) };
         s.status_at.iter().all(|&a| a as usize + 2 <= s.wire.len()).then_some(s)
     }
 }

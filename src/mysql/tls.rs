@@ -13,12 +13,17 @@ pub fn acceptor(c: &config::Tls) -> Result<Option<tokio_rustls::TlsAcceptor>> {
     }
     let (certs, key) = match (&c.cert, &c.key) {
         (Some(cert), Some(key)) => (
-            CertificateDer::pem_file_iter(cert).with_context(|| format!("reading {cert}"))?.collect::<Result<Vec<_>, _>>()?,
+            CertificateDer::pem_file_iter(cert)
+                .with_context(|| format!("reading {cert}"))?
+                .collect::<Result<Vec<_>, _>>()?,
             PrivateKeyDer::from_pem_file(key).with_context(|| format!("reading {key}"))?,
         ),
         _ => {
             let k = rcgen::generate_simple_self_signed(vec!["funcache".to_string()])?;
-            (vec![k.cert.der().clone()], PrivateKeyDer::try_from(k.key_pair.serialize_der()).map_err(anyhow::Error::msg)?)
+            (
+                vec![k.cert.der().clone()],
+                PrivateKeyDer::try_from(k.key_pair.serialize_der()).map_err(anyhow::Error::msg)?,
+            )
         }
     };
     let cfg = ServerConfig::builder_with_provider(Arc::new(default_provider()))
@@ -47,13 +52,30 @@ pub fn connector(c: &config::Backend) -> Result<tokio_rustls::TlsConnector> {
 #[derive(Debug)]
 struct NoCheck(CryptoProvider);
 impl ServerCertVerifier for NoCheck {
-    fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
         verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
     }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
         verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

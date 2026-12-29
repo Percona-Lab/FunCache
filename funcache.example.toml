@@ -1,0 +1,77 @@
+# FunCache configuration. Every value shown is the default unless the comment says otherwise.
+
+# Name of the database behind the proxy. Proxies with the same name and the same fdb.prefix share results.
+cluster = "default"
+listen = "127.0.0.1:3307"
+# Worker threads; 0 = one per CPU.
+threads = 0
+max_connections = 10000
+
+[backend]
+address = "127.0.0.1:3306"
+# disabled, preferred, required (both encrypt without checking the certificate), or verify (needs ca).
+tls = "preferred"
+# ca = "/etc/funcache/ca.pem"
+connect_timeout = "5s"
+
+[tls]
+# TLS towards clients: on or off. Without cert and key a self-signed certificate is made at start.
+mode = "on"
+# cert = "/etc/funcache/server-cert.pem"
+# key = "/etc/funcache/server-key.pem"
+
+[cache]
+local_size = "256MB"
+# Larger results are passed through and never cached. At most 8MB.
+max_result = "4MB"
+# How long a client waits for an identical query of another client before it runs its own.
+coalesce_timeout = "60s"
+# A session never gets a cached result older than its own last write to one of the tables.
+read_your_writes = true
+# never: statements in a transaction (or with autocommit=0) always go to the server.
+# until_write: use the cache until the first write of the transaction. Can also be set per user.
+in_transaction = "never"
+
+[prefetch]
+enabled = true
+# Refresh a result ahead of time if it was used at least this often since it was stored.
+min_hits = 2
+# After this long without a client running the query, let it expire once, so that a client runs it with its
+# current privileges.
+max_age = "10m"
+concurrency = 8
+# Queries that took up to this long may be refreshed on an idle client connection of the same user.
+borrow_max = "250ms"
+# For slower queries: an account with SELECT rights that refreshes on its own connections. Do not set it if
+# views or stored functions return different rows depending on CURRENT_USER().
+# user = "funcache"
+# password = "..."
+
+[pool]
+# Keep server connections of clients that disconnected and reuse them for new logins.
+enabled = false
+max_idle = 100
+idle_timeout = "1m"
+
+[fdb]
+# Not set by default: rules live in the policy file and results only in local memory.
+# cluster_file = "/etc/foundationdb/fdb.cluster"
+prefix = "funcache"
+# false: use FoundationDB for rules and statistics only.
+cache = true
+# A separate cluster for results, for example one with the memory storage engine.
+# cache_cluster_file = "/etc/foundationdb/cache.cluster"
+max_size = "1GB"
+# Results with a shorter TTL stay local.
+min_ttl = "1s"
+timeout = "500ms"
+
+[policy]
+# Without FoundationDB: where rules are kept; the admin commands update it.
+# With FoundationDB: imported once, when no rules exist there yet.
+# file = "/var/lib/funcache/rules.toml"
+
+[admin]
+listen = "127.0.0.1:3380"
+# Required if listen is not a local address.
+# token = "..."

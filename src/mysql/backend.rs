@@ -1,7 +1,7 @@
 //! Connections to the MySQL server: connecting, idle pool, running queries.
 
 use super::auth::{self, Login, NO_PLUGIN};
-use super::wire::{Conn, Expect, Io, Scanner, cap, get_nul, frame, parse_error};
+use super::wire::{Conn, Expect, Io, Scanner, cap, frame, get_nul, parse_error};
 use crate::cache::{Cmd, Spec};
 use crate::config::{self, BackendTls};
 use anyhow::{Context, Result, anyhow, bail};
@@ -58,7 +58,11 @@ impl Backend {
             None => None,
         };
         Ok(Backend {
-            cfg: cfg.clone(), pool_cfg: pool.clone(), tls, info: ArcSwapOption::empty(), idle: Mutex::new(vec![]),
+            cfg: cfg.clone(),
+            pool_cfg: pool.clone(),
+            tls,
+            info: ArcSwapOption::empty(),
+            idle: Mutex::new(vec![]),
             connects: AtomicU64::new(0),
         })
     }
@@ -153,7 +157,9 @@ impl Backend {
             // A healthy idle connection has nothing to read.
             let quiet = match &mut i.b.c.io {
                 Io::Tcp(s) => matches!(s.try_read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-                Io::Client(s) => matches!(s.get_mut().0.try_read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                Io::Client(s) => {
+                    matches!(s.get_mut().0.try_read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                }
                 _ => false,
             };
             if quiet {
@@ -188,7 +194,13 @@ impl Backend {
     }
 
     pub async fn login(&self, user: &str, pw: &str, caps: u32) -> Result<BackConn> {
-        let l = Login { caps: caps | cap::PLUGIN_AUTH | cap::PROTOCOL_41, max_packet: 1 << 30, charset: 45, user: user.into(), ..Default::default() };
+        let l = Login {
+            caps: caps | cap::PLUGIN_AUTH | cap::PROTOCOL_41,
+            max_packet: 1 << 30,
+            charset: 45,
+            user: user.into(),
+            ..Default::default()
+        };
         let (mut b, r) = self.open(&l, "").await?;
         auth::login(&mut b.c, r, pw).await?;
         Ok(b)
@@ -197,7 +209,9 @@ impl Backend {
 
 pub async fn reset(b: &mut BackConn) -> Result<()> {
     let t = std::time::Duration::from_secs(5);
-    let e = tokio::time::timeout(t, exchange(&mut b.c, None, &frame(0, &[0x1f]), Expect::Result, b.caps, Want::default())).await??;
+    let e =
+        tokio::time::timeout(t, exchange(&mut b.c, None, &frame(0, &[0x1f]), Expect::Result, b.caps, Want::default()))
+            .await??;
     anyhow::ensure!(e.error.is_none(), "connection reset refused");
     Ok(())
 }
@@ -261,7 +275,12 @@ pub struct Exec {
 /// When a copy is kept, reading from the server does not wait for a slow client: other clients may be
 /// waiting for the same result.
 pub async fn exchange(
-    back: &mut Conn, mut client: Option<&mut Conn>, cmd: &[u8], expect: Expect, caps: u32, mut want: Want<'_>,
+    back: &mut Conn,
+    mut client: Option<&mut Conn>,
+    cmd: &[u8],
+    expect: Expect,
+    caps: u32,
+    mut want: Want<'_>,
 ) -> Result<Exec> {
     let t0 = Instant::now();
     let mut us = 0;
@@ -285,7 +304,11 @@ pub async fn exchange(
                 hash.update(&chunk);
             }
             if keep {
-                if out.is_empty() { out = chunk } else { out.extend_from_slice(&chunk) }
+                if out.is_empty() {
+                    out = chunk
+                } else {
+                    out.extend_from_slice(&chunk)
+                }
                 if out.len() > want.keep {
                     keep = false;
                     if let Some(f) = want.too_large.take() {
@@ -352,8 +375,16 @@ pub async fn exchange(
         }
     }
     Ok(Exec {
-        status: sc.status, warnings: sc.warnings, result_sets: sc.result_sets, error: sc.error, stmt: sc.stmt,
-        status_at: sc.status_at, wire: keep.then(|| out.freeze()), hash: if want.hash { hash.digest() } else { 0 }, bytes, us,
+        status: sc.status,
+        warnings: sc.warnings,
+        result_sets: sc.result_sets,
+        error: sc.error,
+        stmt: sc.stmt,
+        status_at: sc.status_at,
+        wire: keep.then(|| out.freeze()),
+        hash: if want.hash { hash.digest() } else { 0 },
+        bytes,
+        us,
         client_lost: lost,
     })
 }

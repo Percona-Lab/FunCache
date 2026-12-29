@@ -77,7 +77,12 @@ impl App {
             reg: Default::default(),
             local: Local::new(cfg.cache.local_size.0),
             shared: shared.map(|fdb| {
-                Arc::new(Shared { fdb, down_until: AtomicU64::new(0), full: AtomicBool::new(false), bytes: AtomicU64::new(0) })
+                Arc::new(Shared {
+                    fdb,
+                    down: AtomicBool::new(false),
+                    full: AtomicBool::new(false),
+                    bytes: AtomicU64::new(0),
+                })
             }),
             state,
             backend: Backend::new(&cfg.backend, &cfg.pool)?,
@@ -103,7 +108,10 @@ impl App {
         if p.rules != old.rules || p.flushes != old.flushes {
             p.generation = old.generation + 1;
             tracing::info!(
-                "rules: {} users, {} tables, {} queries", p.rules.users.len(), p.rules.tables.len(), p.rules.queries.len()
+                "rules: {} users, {} tables, {} queries",
+                p.rules.users.len(),
+                p.rules.tables.len(),
+                p.rules.queries.len()
             );
             self.policy.store(Arc::new(p));
         }
@@ -112,7 +120,9 @@ impl App {
     /// Rules at start: from FoundationDB, or from the file.
     pub async fn load_rules(&self) -> Result<()> {
         let from_file = || -> Result<Option<Rules>> {
-            let Some(f) = self.cfg.policy.file.as_deref().filter(|f| std::path::Path::new(f).exists()) else { return Ok(None) };
+            let Some(f) = self.cfg.policy.file.as_deref().filter(|f| std::path::Path::new(f).exists()) else {
+                return Ok(None);
+            };
             let r: Rules = toml::from_str(&std::fs::read_to_string(f)?).with_context(|| format!("reading {f}"))?;
             let (mut out, mut none) = (Rules::default(), Default::default());
             for c in r.changes() {
@@ -153,17 +163,27 @@ impl App {
         changes.iter().for_each(|c| c.apply(&mut p.rules, &mut p.flushes, now));
         if let Some(f) = self.cfg.policy.file.as_ref().filter(|_| p.rules != self.policy.load().rules) {
             let tmp = format!("{f}.tmp");
-            std::fs::write(&tmp, toml::to_string(&p.rules)?).and_then(|_| std::fs::rename(&tmp, f)).with_context(|| format!("writing {f}"))?;
+            std::fs::write(&tmp, toml::to_string(&p.rules)?)
+                .and_then(|_| std::fs::rename(&tmp, f))
+                .with_context(|| format!("writing {f}"))?;
         }
         self.set_policy(p);
         Ok(())
     }
 
     /// Ask the shared tier. `wait_until` = how long to wait for another proxy that runs the query now.
-    pub async fn acquire(self: &Arc<Self>, key: Key, newer_than: u64, ttl_ms: u64, wait_until: Option<Instant>) -> Acquired {
-        let Some(s) = self.shared.as_ref().filter(|_| ttl_ms >= self.cfg.fdb.min_ttl.0) else { return Acquired::Run(None) };
+    pub async fn acquire(
+        self: &Arc<Self>,
+        key: Key,
+        newer_than: u64,
+        ttl_ms: u64,
+        wait_until: Option<Instant>,
+    ) -> Acquired {
+        let Some(s) = self.shared.as_ref().filter(|_| ttl_ms >= self.cfg.fdb.min_ttl.0) else {
+            return Acquired::Run(None);
+        };
         loop {
-            if s.down_until.load(Relaxed) > now_ms() {
+            if s.down.load(Relaxed) {
                 return Acquired::Run(None);
             }
             match s.fdb.acquire(key, newer_than).await {
@@ -184,18 +204,31 @@ impl App {
         }
     }
 
-    fn shared_failed(&self, s: &Shared, e: &anyhow::Error) {
+    fn shared_failed(&self, s: &Arc<Shared>, e: &anyhow::Error) {
         self.reg.totals.shared_errors.fetch_add(1, Relaxed);
-        if s.down_until.swap(now_ms() + 2_000, Relaxed) < now_ms() {
-            tracing::warn!("shared cache unavailable, continuing with the local cache: {e:#}");
+        if s.down.swap(true, Relaxed) {
+            return;
         }
+        tracing::warn!("shared cache unavailable, continuing with the local cache: {e:#}");
+        // Check in the background, so that no client has to wait to find out that it is back.
+        let s = s.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if s.fdb.size().await.is_ok() {
+                    break;
+                }
+            }
+            s.down.store(false, Relaxed);
+            tracing::info!("shared cache is back");
+        });
     }
 }
 
 pub struct Shared {
     pub fdb: Arc<Fdb>,
-    /// After an error the tier is left alone for a moment.
-    pub down_until: AtomicU64,
+    /// Set after an error, cleared by a background check.
+    pub down: AtomicBool,
     pub full: AtomicBool,
     pub bytes: AtomicU64,
 }
@@ -303,7 +336,10 @@ pub fn start_tasks(app: &Arc<App>) {
                     s.bytes.store(n, Relaxed);
                     let full = n > a.cfg.fdb.max_size.0;
                     if full != s.full.swap(full, Relaxed) {
-                        tracing::warn!("shared cache is {} ({n} bytes)", if full { "full, storing nothing new" } else { "accepting results again" });
+                        tracing::warn!(
+                            "shared cache is {} ({n} bytes)",
+                            if full { "full, storing nothing new" } else { "accepting results again" }
+                        );
                     }
                 }
                 while matches!(s.fdb.sweep().await, Ok(500..)) {}
@@ -325,7 +361,13 @@ pub struct NodeInfo {
 }
 
 async fn publish(a: &App, s: &Fdb, last: &mut HashMap<String, u64>) -> Result<()> {
-    let info = NodeInfo { node: a.node.clone(), listen: a.cfg.listen.clone(), cluster: a.cfg.cluster.clone(), started: a.started, seen: now_ms() };
+    let info = NodeInfo {
+        node: a.node.clone(),
+        listen: a.cfg.listen.clone(),
+        cluster: a.cfg.cluster.clone(),
+        started: a.started,
+        seen: now_ms(),
+    };
     let info = serde_json::to_vec(&info)?;
     let rows: Vec<_> = a.reg.digests.iter().map(|d| d.row()).filter(|r| last.get(&r.id) != Some(&r.calls)).collect();
     if rows.is_empty() {

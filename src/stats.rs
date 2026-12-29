@@ -123,7 +123,20 @@ pub struct Row {
 impl Row {
     pub fn merge(&mut self, o: &Row) {
         macro_rules! add { ($($f:ident),*) => { $(self.$f += o.$f;)* } }
-        add!(calls, hit_local, hit_shared, coalesced, miss, prefetch, backend_calls, backend_us, bytes, sampled, compared, same);
+        add!(
+            calls,
+            hit_local,
+            hit_shared,
+            coalesced,
+            miss,
+            prefetch,
+            backend_calls,
+            backend_us,
+            bytes,
+            sampled,
+            compared,
+            same
+        );
         for i in 0..4 {
             self.repeat[i] += o.repeat[i];
         }
@@ -165,8 +178,9 @@ pub struct Registry {
 }
 
 const MAX_DIGESTS: usize = 20_000;
-/// One statement text in 8 is followed to see how often it repeats.
+/// All of the first calls of a pattern are followed to see how often they repeat, then one statement in 8.
 const SAMPLE: u128 = 8;
+const SAMPLE_ALL: u64 = 5_000;
 
 impl Default for Registry {
     fn default() -> Self {
@@ -190,8 +204,8 @@ impl Registry {
         self.digests.entry(id).or_insert_with(|| Arc::new(Digest::new(sql, sc))).clone()
     }
 
-    pub fn sampled(key: u128) -> bool {
-        key % SAMPLE == 0
+    pub fn sampled(d: &Digest, key: u128) -> bool {
+        key.is_multiple_of(SAMPLE) || d.c.sampled.load(Relaxed) < SAMPLE_ALL
     }
 
     /// Record that a statement was seen, with a hash of its result if the server ran it.

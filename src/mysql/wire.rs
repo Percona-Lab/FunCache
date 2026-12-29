@@ -308,8 +308,18 @@ impl Scanner {
             Expect::One => St::One,
         };
         Scanner {
-            st, deprecate_eof, skip: 0, cont: false, pos: 0, status: None, status_at: vec![], warnings: 0,
-            result_sets: 0, error: None, stmt: None, infile: false,
+            st,
+            deprecate_eof,
+            skip: 0,
+            cont: false,
+            pos: 0,
+            status: None,
+            status_at: vec![],
+            warnings: 0,
+            result_sets: 0,
+            error: None,
+            stmt: None,
+            infile: false,
         }
     }
     pub fn done(&self) -> bool {

@@ -35,7 +35,10 @@ pub struct Spec {
 pub enum Cmd {
     Query(Bytes),
     /// SQL text and the COM_STMT_EXECUTE payload after the statement id, with parameter types included.
-    Stmt { sql: Bytes, exec: Bytes },
+    Stmt {
+        sql: Bytes,
+        exec: Bytes,
+    },
 }
 
 /// What travels to the shared tier: a complete server response and its times.

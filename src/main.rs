@@ -1,5 +1,8 @@
 //! FunCache: a caching proxy for MySQL.
 
+// Nested conditions often read better here; `No::NoRule` is a reason, not a stutter.
+#![allow(clippy::collapsible_if, clippy::enum_variant_names, clippy::drop_non_drop)]
+
 mod admin;
 mod app;
 mod cache;
@@ -143,7 +146,9 @@ async fn serve(cfg: config::Config) -> Result<()> {
     let app = Arc::new(App::new(cfg)?);
     app.load_rules().await?;
     let sql = TcpListener::bind(&app.cfg.listen).await.with_context(|| format!("listening on {}", app.cfg.listen))?;
-    let adm = TcpListener::bind(&app.cfg.admin.listen).await.with_context(|| format!("listening on {}", app.cfg.admin.listen))?;
+    let adm = TcpListener::bind(&app.cfg.admin.listen)
+        .await
+        .with_context(|| format!("listening on {}", app.cfg.admin.listen))?;
     app::start_tasks(&app);
     if let Err(e) = app.backend.server().await {
         tracing::warn!("{e:#}; will keep trying");
@@ -190,7 +195,17 @@ async fn serve(cfg: config::Config) -> Result<()> {
 }
 
 fn ctl(cli: &Cli) -> Result<()> {
-    let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let enc = |s: &str| {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect::<String>()
+    };
     let call = |m: &str, p: &str, b: Option<Value>| http(&cli.admin, cli.token.as_deref(), m, p, b);
     let show = |v: Value| -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -206,14 +221,31 @@ fn ctl(cli: &Cli) -> Result<()> {
             if *json {
                 return show(v);
             }
-            println!("{:<16} {:>9} {:>6} {:>9} {:>20} {:>6}  {:<14} query", "id", "calls", "hit%", "avg ms", "repeat% 1s/10s/1m/10m", "same%", "cache");
+            println!(
+                "{:<16} {:>9} {:>6} {:>9} {:>20} {:>6}  {:<14} query",
+                "id", "calls", "hit%", "avg ms", "repeat% 1s/10s/1m/10m", "same%", "cache"
+            );
             for r in v.as_array().into_iter().flatten() {
-                let rep: Vec<String> = r["repeat_pct"].as_array().into_iter().flatten().map(|x| format!("{:.0}", x.as_f64().unwrap_or(0.0))).collect();
-                let rule = r["rule"]["ttl"].as_str().map(|t| format!("rule {t}")).or(r["not_cached"].as_str().map(String::from)).unwrap_or("yes".into());
+                let rep: Vec<String> = r["repeat_pct"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|x| format!("{:.0}", x.as_f64().unwrap_or(0.0)))
+                    .collect();
+                let rule = r["rule"]["ttl"]
+                    .as_str()
+                    .map(|t| format!("rule {t}"))
+                    .or(r["not_cached"].as_str().map(String::from))
+                    .unwrap_or("yes".into());
                 println!(
                     "{:<16} {:>9} {:>6} {:>9} {:>21} {:>6}  {:<14} {}",
-                    r["id"].as_str().unwrap_or(""), r["calls"], r["hit_pct"], r["avg_ms"], rep.join("/"),
-                    r["unchanged_pct"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()), rule,
+                    r["id"].as_str().unwrap_or(""),
+                    r["calls"],
+                    r["hit_pct"],
+                    r["avg_ms"],
+                    if rep.is_empty() { "-".into() } else { rep.join("/") },
+                    r["unchanged_pct"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()),
+                    rule,
                     r["text"].as_str().unwrap_or("").chars().take(100).collect::<String>()
                 );
             }
@@ -221,18 +253,29 @@ fn ctl(cli: &Cli) -> Result<()> {
         }
         Cmd::Set(s) => done(match s {
             Set::User { name, ttl, group, in_transaction, ignore_comments } => call(
-                "PUT", &format!("/v1/rules/users/{}", enc(name)),
-                Some(json!({ "ttl": ttl, "group": group, "in_transaction": in_transaction, "ignore_comments": ignore_comments })),
+                "PUT",
+                &format!("/v1/rules/users/{}", enc(name)),
+                Some(
+                    json!({ "ttl": ttl, "group": group, "in_transaction": in_transaction, "ignore_comments": ignore_comments }),
+                ),
             ),
-            Set::Table { name, ttl, hard } => call("PUT", &format!("/v1/rules/tables/{}", enc(name)), Some(json!({ "ttl": ttl, "hard": hard }))),
-            Set::Query { id, ttl, prefetch } => call("PUT", &format!("/v1/rules/queries/{}", enc(id)), Some(json!({ "ttl": ttl, "prefetch": prefetch }))),
+            Set::Table { name, ttl, hard } => {
+                call("PUT", &format!("/v1/rules/tables/{}", enc(name)), Some(json!({ "ttl": ttl, "hard": hard })))
+            }
+            Set::Query { id, ttl, prefetch } => call(
+                "PUT",
+                &format!("/v1/rules/queries/{}", enc(id)),
+                Some(json!({ "ttl": ttl, "prefetch": prefetch })),
+            ),
         }),
         Cmd::Unset(u) => done(match u {
             Unset::User { name } => call("DELETE", &format!("/v1/rules/users/{}", enc(name)), None),
             Unset::Table { name } => call("DELETE", &format!("/v1/rules/tables/{}", enc(name)), None),
             Unset::Query { id } => call("DELETE", &format!("/v1/rules/queries/{}", enc(id)), None),
         }),
-        Cmd::Flush(f) => done(call("POST", "/v1/flush", Some(json!({ "all": f.all, "table": f.table, "query": f.query })))),
+        Cmd::Flush(f) => {
+            done(call("POST", "/v1/flush", Some(json!({ "all": f.all, "table": f.table, "query": f.query }))))
+        }
     }
 }
 
@@ -241,7 +284,11 @@ fn http(addr: &str, token: Option<&str>, method: &str, path: &str, body: Option<
     let mut s = std::net::TcpStream::connect(addr).with_context(|| format!("connecting to the proxy at {addr}"))?;
     let b = body.map(|b| b.to_string()).unwrap_or_default();
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-    write!(s, "{method} {path} HTTP/1.0\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())?;
+    write!(
+        s,
+        "{method} {path} HTTP/1.0\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+        b.len()
+    )?;
     let mut r = String::new();
     s.read_to_string(&mut r)?;
     let (head, body) = r.split_once("\r\n\r\n").context("bad answer")?;

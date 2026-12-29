@@ -1,0 +1,127 @@
+# FunCache
+
+A caching proxy for MySQL and MariaDB, written in Rust. Applications connect to it as if it were the server.
+Results are kept in two tiers: local memory for the most requested ones, and FoundationDB for everything the
+proxies share. FoundationDB is optional.
+
+> **Status: early and experimental.** It was designed, written and tested with an AI assistant and has only been
+> spot-checked by a person. It may contain mistakes. Do not put it in front of a production database yet.
+> Please report what you find as an issue.
+
+## What it does
+
+- **Decides what to cache** by a comment in the query, by query pattern, by user, or by how old the data of each
+  table may be.
+- **Runs a query once** when many clients ask for the same missing result. The others wait for that one answer,
+  also across proxies.
+- **Refreshes popular results before they expire**, so nobody pays for the miss.
+- **Knows no passwords.** Logins are checked by the server itself, so new users and changed passwords need no
+  work on the proxy.
+- **Shows what is worth caching**: for every query pattern the load it causes, how often it repeats, and how
+  often the result was unchanged.
+- **Keeps rules in one place.** With FoundationDB a rule or flush made on one proxy applies to all of them.
+
+## Quick start
+
+Building needs Rust 1.89, a C compiler, libclang, and the
+[FoundationDB client library](https://github.com/apple/foundationdb/releases) 7.4. Without FoundationDB:
+`cargo build --release --no-default-features`.
+
+```sh
+cargo build --release
+cp funcache.example.toml funcache.toml      # set backend.address
+target/release/funcache serve -c funcache.toml
+mysql -h 127.0.0.1 -P 3307 -u app -p
+```
+
+Nothing is cached until a rule or a comment says so.
+
+## Choosing what to cache
+
+| Rule | Example | Meaning |
+|---|---|---|
+| Comment | `SELECT /* funcache: ttl=30s */ ...` | Cache this query. Also `off`, `refresh`, `prefetch=off`. |
+| Query | `funcache set query 2c0c9e3f7a514b7e --ttl 1m` | Cache every query of this pattern, whatever its values. |
+| User | `funcache set user reports --ttl 10s` | Results for this user may be up to 10 s old. |
+| Table | `funcache set table shop.products --ttl 5m` | Data of this table may be up to 5 min old. |
+
+- A comment wins over a query rule, and a query rule wins over user and table rules.
+- Table rules cache a query if **every** table in it has a rule. The shortest time counts.
+- With a user rule, the table rules act as limits: the shorter time counts.
+- `--ttl 0` means never. `--hard` makes a table's limit apply to query rules and comments too.
+- User and table rules skip queries with `NOW()`, `RAND()` and similar, queries without tables, and system
+  tables. A comment or query rule can still cache those.
+- Never cached: locking reads, anything using session or user variables, `LAST_INSERT_ID()` and similar, results
+  with warnings, and queries that the proxy cannot analyse.
+
+ProxySQL's `/*+ ;cache_ttl=5000 */` comments work too. Note that some `mysql` command line clients remove
+comments unless started with `--comments`.
+
+To find candidates:
+
+```
+$ funcache queries --sort repeat
+id                   calls   hit%    avg ms  repeat% 1s/10s/1m/10m  same%  cache          query
+2c0c9e3f7a514b7e     48211      0      12.4            61/93/99/99     98  no_rule        select ... from products where category = ?
+```
+
+`repeat%` is how often the identical query had been seen within that time, and `same%` how often it returned the same
+result as before. Both come from a sample.
+
+Other commands: `status`, `rules`, `unset`, `flush --all | --table db.t | --query id`. They use the HTTP interface
+on `admin.listen`, which also serves Prometheus metrics at `/metrics`.
+
+## What to expect from cached results
+
+- Age is counted from the start of the query that produced the result. It is at most the TTL, except that
+  clients waiting for a running query get its result even if it took longer than the TTL.
+- A session never sees a result older than its own last write to one of the tables. Other sessions may, within
+  the TTL. Writes made by triggers, or through a view to its base tables, are not noticed.
+- Every user has a private cache. Users in the same `--group` share results, so give a group only to users with the
+  same privileges: **the server is not asked again on a hit**. Revoked privileges take effect when results expire.
+- Sessions with different settings (time zone, character set, SQL mode, ...) do not share results. After `CALL` or
+  `EXECUTE` a session is not served from the cache until it is reset, since these can change anything.
+- A stored function called in a query is assumed to only read. Do not cache queries whose functions write.
+- After a hit, `FOUND_ROWS()` and `SHOW WARNINGS` still describe the last query the server ran.
+
+## Users and passwords
+
+The proxy greets the client, opens a server connection in the client's name, and passes the server's own challenge
+to the client. It never stores a password or a hash. Tested with `mysql_native_password`, `caching_sha2_password`,
+`ed25519` and `parsec`, with and without TLS on both sides. Two consequences:
+
+- The server sees the proxy's address. Accounts such as `'app'@'10.0.0.5'` must allow the proxy, and proxies that
+  share a cache should match the same accounts.
+- With TLS from the client and none to the server, the proxy handles the password in memory for a moment during
+  the first `caching_sha2_password` login, to encrypt it for the server.
+
+Prefetching needs a connection with the right privileges and no password. It uses, in this order: the account in
+`[prefetch]` if set, an idle pooled connection of the same user, or an idle client connection of the same user
+for queries up to `borrow_max`. A client that sends a query while its connection is borrowed waits for the
+refresh to finish.
+
+## Connection pooling
+
+By default every client connection has its own server connection. With `pool.enabled = true`, server connections of
+departed clients are reset and reused for new logins, and the server checks the password again. This helps
+applications that connect for every request. Sharing one server connection among several active clients is not
+implemented.
+
+## Not there yet
+
+PostgreSQL; several servers, failover and read/write splitting; multiplexing; removing results from the cache when
+any client writes; compression and query attributes in the client protocol.
+
+## Tests
+
+```sh
+cargo test
+# A throw-away server: the suite creates and drops users and schemas.
+MYSQL=127.0.0.1:3306 MYSQL_ROOT=root:pw FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster tests/integration/run.py
+```
+
+The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
+
+More: [design](docs/design.md), [all settings](funcache.example.toml).
+
+Licensed under [Apache 2.0](LICENSE).

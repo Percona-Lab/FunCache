@@ -134,14 +134,19 @@ def table(name, rows=5, slow=0.0):
     return f"v_{name}"
 
 
-def user(name, plugin="caching_sha2_password", pw=None, warm=True):
+def user(name, plugin=None, pw=None, warm=True):
     r = direct()
-    q(r, f"create user '{name}'@'%' identified with {plugin} by '{pw or name + '-pw'}'")
+    plugin = plugin or ("mysql_native_password" if MARIADB else "caching_sha2_password")
+    q(r, f"create user '{name}'@'%' {identified(plugin, pw or name + '-pw')}")
     q(r, f"grant all on {DB}.* to '{name}'@'%'")
     r.close()
     if warm:
         # Connector/Python cannot do the first (full) SHA-2 login without TLS, with or without a proxy.
         direct(name, pw or name + "-pw").close()
+
+
+def identified(plugin, pw):
+    return f"identified via {plugin} using password('{pw}')" if MARIADB else f"identified with {plugin} by '{pw}'"
 
 
 def parallel(n, f):
@@ -168,7 +173,10 @@ def test(*needs):
 # ---------------------------------------------------------------- login
 
 def login_matrix(P):
-    for plugin in ("mysql_native_password", "caching_sha2_password"):
+    plugins = ["ed25519" if MARIADB else "caching_sha2_password"]
+    if q(direct(), "select 1 from information_schema.plugins where plugin_name='mysql_native_password' and plugin_status='ACTIVE'"):
+        plugins.append("mysql_native_password")  # gone in MySQL 9
+    for plugin in plugins:
         for tls in (False, True):
             u = f"m_{P.name}_{plugin[:5]}_{int(tls)}"
             user(u, plugin, warm=False)
@@ -183,7 +191,7 @@ def login_matrix(P):
             raises(1045, lambda: P.connect(u, "", **kw))
             # A new password works at once and the old one stops working.
             r = direct()
-            q(r, f"alter user '{u}'@'%' identified with {plugin} by 'new-pw'")
+            q(r, f"alter user '{u}'@'%' {identified(plugin, 'new-pw')}")
             r.close()
             raises(1045, lambda: P.connect(u, u + "-pw", **kw))
             P.connect(u, "new-pw", **kw).close()
@@ -208,7 +216,7 @@ def login_pooled(P):
 @test("local")
 def login_details(P):
     r = direct()
-    q(r, f"create user nopw@'%'"); q(r, "create user nodb@'%' identified by 'x'")
+    q(r, "create user nopw@'%'"); q(r, "create user nodb@'%' identified by 'x'")
     P.connect("nopw", "", None).close()
     raises(1044, lambda: P.connect("nodb", "x", DB))
     raises(1049, lambda: P.connect(db="fc_does_not_exist", user=RU, pw=RP))
@@ -315,9 +323,12 @@ def kill_by_proxy_id(P):
     t = threading.Thread(target=lambda: (time.sleep(0.4), q(b, f"kill query {a.thread_id()}")))
     t.start()
     t0 = time.time()
-    r = one(a, "select sleep(10)")
+    try:
+        eq(one(a, "select sleep(10)"), 1)
+    except pymysql.err.OperationalError as e:  # MariaDB
+        eq(e.args[0], 1317)
     t.join()
-    assert r == 1 and time.time() - t0 < 5
+    assert time.time() - t0 < 5
     q(b, f"kill {a.thread_id()}")
     try:
         q(a, "select 1")
@@ -582,6 +593,37 @@ def prefetch_with_account(P):
     assert sum(l > 0.2 for l in lat) == 0, f"slow answers: {[round(l, 3) for l in lat[-5:]]}"
 
 
+@test("pool")
+def prefetch_on_pooled_connection(P):
+    # 0.4 s is too slow for borrowing, so only a pooled connection can do it.
+    for c in [P.connect() for _ in range(3)]:
+        c.close()
+    time.sleep(0.2)
+    ids, lat = hot(P, "pf4", 1, slow=0.4)
+    assert 4 <= len(ids) <= 10 and max(lat) < 0.2, (len(ids), sorted(lat)[-4:])
+
+
+@test("prefetchuser", "local")
+def prefetch_prepared_with_settings(P, L):
+    """The refreshed result must be made under the settings of the session that asked."""
+    v = table("pf5")
+    q(direct(db=DB), "create view v_tz as select id, from_unixtime(86400) t, (select uuid()) u from pf5")
+    for X in (P, L):
+        c, idle = X.connector(), X.connector()
+        for x in (c, idle):
+            k = x.cursor(); k.execute("set time_zone='+03:00'")
+        k, i = c.cursor(prepared=True), idle.cursor(prepared=True)
+        s = "/* funcache: ttl=1s */ select u, t from v_tz where id=?"
+        i.execute(s, (3,)); i.fetchall()
+        seen, end = set(), time.time() + 3
+        while time.time() < end:
+            k.execute(s, (3,)); seen.add(k.fetchall()[0]); time.sleep(0.02)
+        eq({t.hour for _, t in seen}, {3}, X.name)
+        assert 3 <= len(seen) <= 6, len(seen)
+        d = [r for r in json.loads(X.ctl("queries", "--limit", "10000", "--json")) if "v_tz" in r["text"] and "where" in r["text"]]
+        assert d[0]["prefetch"] >= 2, d
+
+
 @test("local")
 def prefetch_stops_when_unused(P):
     v = table("pf3", rows=1)
@@ -600,9 +642,9 @@ def pool_reuses_connections(P):
     for i in range(20):
         u = f"po{i % 2 + 1}"
         c = P.connect(u, u + "-pw")
-        eq(q(c, "select current_user(), database(), @x, @@session.sort_buffer_size > 1000000"), ((u + "@%", DB, None, 0),), "clean session")
+        eq(q(c, "select current_user(), database(), @x, @@session.sort_buffer_size = 3000000"), ((u + "@%", DB, None, 0),), "clean session")
         ids.add(one(c, "select connection_id()"))
-        q(c, "set @x=1, sort_buffer_size=2000000"); q(c, "create temporary table tt (a int)"); q(c, "begin")
+        q(c, "set @x=1, sort_buffer_size=3000000"); q(c, "create temporary table tt (a int)"); q(c, "begin")
         c.close(); time.sleep(0.03)
     assert len(ids) <= 12, f"{len(ids)} server connections for 20 logins"
     assert P.totals()["pool_reused"] >= 8
@@ -691,6 +733,9 @@ CONFIGS = {
 }
 
 
+MARIADB = "MariaDB" in one(direct(), "select version()")
+
+
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
     todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim")) for n in t[1]))]
@@ -699,7 +744,7 @@ def main():
     for (d,) in q(r, f"show databases like '{DB}%'"):
         q(r, f"drop database {d}")
     q(r, f"create database {DB}")
-    for (u,) in q(r, "select distinct user from mysql.user where host='%' and user not in ('root')"):
+    for (u,) in q(r, "select distinct user from mysql.user where host='%' and user not in ('root', '', 'PUBLIC')"):
         q(r, f"drop user '{u}'@'%'")
     user("app"); user("prefetcher")
     need = {n for _, ns in todo for n in ns}

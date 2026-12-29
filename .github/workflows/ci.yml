@@ -1,0 +1,44 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        db: ["mysql:8.4", "mysql:9.7", "mariadb:12.3"]
+    env:
+      FDB: "7.4.8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+      - name: FoundationDB
+        run: |
+          base=https://github.com/apple/foundationdb/releases/download/$FDB
+          curl -fsSLO $base/foundationdb-clients_$FDB-1_amd64.deb -O $base/foundationdb-server_$FDB-1_amd64.deb
+          sudo dpkg -i foundationdb-clients_*.deb foundationdb-server_*.deb
+          sudo chmod a+r /etc/foundationdb/fdb.cluster
+          fdbcli --exec "status minimal" --timeout 30
+      - name: Database
+        run: |
+          docker run -d --name db -p 3306:3306 -e MYSQL_ROOT_PASSWORD=pw -e MARIADB_ROOT_PASSWORD=pw ${{ matrix.db }} \
+            ${{ startsWith(matrix.db, 'mariadb') && '--plugin-load-add=auth_ed25519' || (matrix.db == 'mysql:8.4' && '--mysql-native-password=ON' || '') }}
+          pip install --break-system-packages pymysql mysql-connector-python cryptography pynacl
+          for i in $(seq 60); do python3 -c "import pymysql; pymysql.connect(host='127.0.0.1',user='root',password='pw')" 2>/dev/null && break; sleep 2; done
+      - run: cargo fmt --check
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: cargo check --locked --no-default-features
+      - name: Integration tests
+        run: tests/integration/run.py
+        env:
+          MYSQL: 127.0.0.1:3306
+          MYSQL_ROOT: root:pw
+          FDB_CLUSTER_FILE: /etc/foundationdb/fdb.cluster

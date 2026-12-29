@@ -277,7 +277,10 @@ impl Change {
             Change::User(n, _) => anyhow::ensure!(!n.is_empty(), "empty user name"),
             Change::Table(n, _) => {
                 *n = n.to_lowercase();
-                anyhow::ensure!(n == "*" || n.split('.').filter(|p| !p.is_empty()).count() == 2, "use db.table, db.* or *");
+                anyhow::ensure!(
+                    n == "*" || n.split('.').filter(|p| !p.is_empty()).count() == 2,
+                    "use db.table, db.* or *"
+                );
             }
             Change::FlushTable(n) => {
                 *n = n.to_lowercase();
@@ -285,7 +288,10 @@ impl Change {
             }
             Change::Query(n, _) | Change::FlushQuery(n) => {
                 *n = n.to_lowercase();
-                anyhow::ensure!(n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()), "a query id has 16 hex digits");
+                anyhow::ensure!(
+                    n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "a query id has 16 hex digits"
+                );
             }
             Change::FlushAll => {}
         }

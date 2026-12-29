@@ -46,7 +46,11 @@ pub fn router(app: Arc<App>) -> Router {
 
 async fn auth(State(app): S, req: Request, next: Next) -> Response {
     if let Some(t) = &app.cfg.admin.token {
-        let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        let given = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
         // Compare hashes, so timing says nothing about the token.
         if given.map(|g| blake3::hash(g.as_bytes())) != Some(blake3::hash(t.as_bytes())) {
             return Fail(StatusCode::UNAUTHORIZED, "missing or wrong token".into()).into_response();
@@ -65,7 +69,11 @@ async fn status(State(a): S) -> Out {
         match s.nodes().await {
             Ok(n) => {
                 state = "ok";
-                nodes = n.iter().filter_map(|n| serde_json::from_slice(n).ok()).filter(|n: &NodeInfo| n.seen + 30_000 > now_ms()).collect();
+                nodes = n
+                    .iter()
+                    .filter_map(|n| serde_json::from_slice(n).ok())
+                    .filter(|n: &NodeInfo| n.seen + 30_000 > now_ms())
+                    .collect();
             }
             Err(_) => state = "unavailable",
         }
@@ -78,7 +86,7 @@ async fn status(State(a): S) -> Out {
         "backend": { "address": a.cfg.backend.address, "version": info.as_ref().map(|i| i.version.clone()), "idle_pooled": a.backend.idle_len() },
         "local_cache": { "entries": a.local.map.len(), "bytes": a.local.map.weight(), "max_bytes": a.local.map.capacity() },
         "shared_cache": a.shared.as_ref().map(|s| json!({
-            "available": s.down_until.load(Relaxed) < now_ms(), "bytes": s.bytes.load(Relaxed),
+            "available": !s.down.load(Relaxed), "bytes": s.bytes.load(Relaxed),
             "max_bytes": a.cfg.fdb.max_size.0, "full": s.full.load(Relaxed) })),
         "shared_state": state,
         "running_queries_shared_by_clients": a.local.flights.len(),
@@ -114,7 +122,7 @@ struct Report {
     hit_pct: f64,
     avg_ms: f64,
     /// Share of calls whose identical statement was seen at most 1s / 10s / 60s / 10min earlier.
-    repeat_pct: [f64; 4],
+    repeat_pct: Option<[f64; 4]>,
     /// How often a repeated statement returned the same result.
     unchanged_pct: Option<f64>,
     /// Server time that a cache could have saved with a 10 s TTL, roughly.
@@ -133,7 +141,7 @@ fn report(r: Row, a: &App) -> Report {
     Report {
         hit_pct: pct(r.hit_local + r.hit_shared + r.coalesced, r.calls),
         avg_ms: (avg_ms * 1000.0).round() / 1000.0,
-        repeat_pct,
+        repeat_pct: (r.sampled > 0).then_some(repeat_pct),
         unchanged_pct: (r.compared > 0).then(|| pct(r.same, r.compared)),
         could_save_ms: (r.backend_us as f64 / 1000.0 * repeat_pct[1] / 100.0).round(),
         rule: a.policy.load().rules.queries.get(&r.id).and_then(|q| serde_json::to_value(q).ok()),
@@ -190,7 +198,9 @@ async fn del_table(State(a): S, Path(n): Path<String>) -> Out {
 }
 async fn put_query(State(a): S, Path(n): Path<String>, Json(mut r): Json<QueryRule>) -> Out {
     if r.note.is_none() {
-        r.note = u64::from_str_radix(&n, 16).ok().and_then(|i| a.reg.digests.get(&i).map(|d| d.text.chars().take(200).collect()));
+        r.note = u64::from_str_radix(&n, 16)
+            .ok()
+            .and_then(|i| a.reg.digests.get(&i).map(|d| d.text.chars().take(200).collect()));
     }
     change(&a, Change::Query(n, Some(r))).await
 }
@@ -220,11 +230,16 @@ async fn flush(State(a): S, Json(f): Json<FlushAsk>) -> Out {
 
 async fn metrics(State(a): S) -> String {
     let mut o = String::new();
-    let mut put = |name: &str, v: f64, kind: &str| o.push_str(&format!("# TYPE funcache_{name} {kind}\nfuncache_{name} {v}\n"));
+    let mut put =
+        |name: &str, v: f64, kind: &str| o.push_str(&format!("# TYPE funcache_{name} {kind}\nfuncache_{name} {v}\n"));
     if let Value::Object(t) = totals(&a) {
         for (k, v) in t {
             let gauge = k == "connections_open";
-            put(&if gauge { k } else { format!("{k}_total") }, v.as_f64().unwrap_or(0.0), if gauge { "gauge" } else { "counter" });
+            put(
+                &if gauge { k } else { format!("{k}_total") },
+                v.as_f64().unwrap_or(0.0),
+                if gauge { "gauge" } else { "counter" },
+            );
         }
     }
     put("local_cache_bytes", a.local.map.weight() as f64, "gauge");
@@ -233,7 +248,7 @@ async fn metrics(State(a): S) -> String {
     put("query_patterns", a.reg.digests.len() as f64, "gauge");
     if let Some(s) = &a.shared {
         put("shared_cache_bytes", s.bytes.load(Relaxed) as f64, "gauge");
-        put("shared_cache_available", (s.down_until.load(Relaxed) < now_ms()) as u8 as f64, "gauge");
+        put("shared_cache_available", (!s.down.load(Relaxed)) as u8 as f64, "gauge");
     }
     o
 }
