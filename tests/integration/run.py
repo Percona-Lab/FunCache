@@ -487,6 +487,55 @@ def session_state(P):
 
 
 @test("local")
+def settings_that_change_results(P):
+    """Session settings other than the obvious ones. Each query must give what the server itself gives with that setting."""
+    table("sv", rows=8)
+    cases = [
+        ("sql_select_limit", "3", "select id from sv"),
+        ("group_concat_max_len", "5", "select group_concat(id) from sv"),
+        ("lc_time_names", "'de_DE'", "select monthname('2026-03-01') from sv"),
+        ("div_precision_increment", "9", "select id / 7 from sv"),
+        ("default_week_format", "3", "select week('2026-01-01') from sv"),
+        ("block_encryption_mode", "'aes-256-ecb'", "select hex(aes_encrypt('a', repeat('k', 40))) from sv"),
+        ("windowing_use_high_precision", "off", "select sum(id / 3e0) over (order by id rows 2 preceding) from sv"),
+        ("sql_mode", "'PIPES_AS_CONCAT'", "select id || 'x' from sv"),
+        ("collation_connection", "utf8mb4_bin", "select 'a' = 'A' from sv"),
+        ("character_set_results", "latin1", "select convert(0xc3a9 using utf8mb4) from sv"),
+    ]
+    differ = 0
+    for name, value, sql in cases:
+        plain, d = P.connect(), direct(db=DB)
+        want = q(d, sql)
+        for _ in range(2):
+            eq(q(plain, "/* sqlcache: ttl=30s */ " + sql), want, name)
+        try:
+            q(d, f"set {name}={value}")
+        except pymysql.err.OperationalError as e:
+            if e.args[0] == 1193:
+                continue  # MariaDB does not have all of them
+            raise
+        if name == "character_set_results":
+            d.encoding = value
+        want2 = q(d, sql)
+        differ += want2 != want
+        c = P.connect(); q(c, f"set {name}={value}")
+        if name == "character_set_results":
+            c.encoding = value  # the client must be told as well
+        for _ in range(2):
+            eq(q(c, "/* sqlcache: ttl=30s */ " + sql), want2, name)
+        eq(q(plain, "/* sqlcache: ttl=30s */ " + sql), want, name + " afterwards")
+        # The same as part of a statement batch.
+        b = P.connect(client_flag=pymysql.constants.CLIENT.MULTI_STATEMENTS)
+        with b.cursor() as k:
+            k.execute(f"select 1; set {name}={value}")
+            while k.nextset():
+                pass
+        b.encoding = d.encoding
+        eq(q(b, "/* sqlcache: ttl=30s */ " + sql), want2, name + " in a batch")
+    assert differ >= 6, differ
+
+
+@test("local")
 def read_your_writes(P):
     table("ryw")
     s = "/* sqlcache: ttl=30s, prefetch=off */ select a from ryw where id=1"

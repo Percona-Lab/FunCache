@@ -6,25 +6,40 @@ use crate::mysql::backend::{Exec, replay, rerun, reset};
 use crate::stats::{Registry, now_ms};
 use anyhow::Result;
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 /// Time-ordered list of results to look at: at their refresh time or at expiry.
 #[derive(Default)]
-pub struct Scheduler(Mutex<BTreeMap<u64, Vec<(Key, u64)>>>);
+pub struct Scheduler(Mutex<BTreeSet<Item>>);
+
+/// (tick, when the result was created, key)
+type Item = (u64, u64, Key);
 
 const TICK_MS: u64 = 5;
 
 impl Scheduler {
     fn at(&self, when: u64, e: &Entry) {
-        self.0.lock().entry(when / TICK_MS + 1).or_default().push((e.key, e.s.created));
+        self.0.lock().insert((when / TICK_MS + 1, e.s.created, e.key));
     }
-    fn due(&self, now: u64) -> Vec<(Key, u64)> {
+    fn due(&self, now: u64) -> BTreeSet<Item> {
         let mut m = self.0.lock();
-        let later = m.split_off(&(now / TICK_MS + 1));
-        std::mem::replace(&mut *m, later).into_values().flatten().collect()
+        let later = m.split_off(&(now / TICK_MS + 1, 0, 0));
+        std::mem::replace(&mut *m, later)
+    }
+    pub fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+    /// Forget results that were evicted. Without this, those with a long TTL would pile up here.
+    fn clean(&self, keep: impl Fn(&Item) -> bool) {
+        // Not under the lock, which every new result needs.
+        let old = std::mem::take(&mut *self.0.lock());
+        let old: Vec<Item> = old.into_iter().filter(keep).collect();
+        for part in old.chunks(1000) {
+            self.0.lock().extend(part);
+        }
     }
 }
 
@@ -52,7 +67,10 @@ pub async fn run(app: Arc<App>) {
     loop {
         tick.tick().await;
         let now = now_ms();
-        for (key, created) in app.sched.due(now) {
+        if app.sched.len() > 2 * app.local.map.len() + 1000 {
+            app.sched.clean(|(_, created, key)| app.local.map.peek(key).is_some_and(|e| e.s.created == *created));
+        }
+        for (_, created, key) in app.sched.due(now) {
             // Not found: evicted, so not popular enough. Different: already replaced by a newer result.
             let Some(e) = app.local.map.peek(&key).filter(|e| e.s.created == created) else { continue };
             if e.s.expires <= now {
@@ -93,7 +111,9 @@ enum Next {
 async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     let (spec, t) = (&e.spec, &app.reg.totals);
     let policy = app.policy.load_full();
-    let Ok(grant) = policy.decide(&spec.user, &spec.db, &spec.digest, spec.directive) else { return Next::LetExpire };
+    let Ok(grant) = policy.decide(&spec.ctx.user, &spec.ctx.db, &spec.digest, spec.directive) else {
+        return Next::LetExpire;
+    };
     if grant.prefetch == Some(false) || e.flushed(&policy) {
         return Next::LetExpire;
     }
@@ -160,23 +180,23 @@ pub fn storable(x: &Exec, created: u64, ttl_ms: u64, client_run: u64) -> Option<
 /// idle client session of the same user in the same state. None = nothing free.
 async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Option<Exec>> {
     let max = app.cfg.cache.max_result.0 as usize;
-    if spec.replayable {
+    if spec.ctx.replayable {
         if let (Some(u), Some(p)) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password) {
-            let (mut b, state) = match app.dedicated.take(spec.caps, spec.ctx) {
+            let (mut b, state) = match app.dedicated.take(spec.ctx.caps, spec.ctx.id) {
                 Some(c) => c,
-                None => (app.backend.login(u, p, spec.caps).await?, 0),
+                None => (app.backend.login(u, p, spec.ctx.caps).await?, 0),
             };
-            if state != spec.ctx {
+            if state != spec.ctx.id {
                 if state != 0 {
                     reset(&mut b).await?;
                 }
                 replay(&mut b, spec).await?;
             }
             let x = rerun(&mut b, spec, max).await?;
-            app.dedicated.put(spec.caps, b, spec.ctx);
+            app.dedicated.put(spec.ctx.caps, b, spec.ctx.id);
             return Ok(Some(x));
         }
-        if let Some(mut b) = app.backend.take_for(&spec.user, spec.caps) {
+        if let Some(mut b) = app.backend.take_for(&spec.ctx.user, spec.ctx.caps) {
             replay(&mut b, spec).await?;
             let x = rerun(&mut b, spec, max).await?;
             app.backend.give_back(b).await;
@@ -187,7 +207,7 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
         return Ok(None);
     }
     // Longest idle first: the least likely to be needed in the next moment.
-    let pick = app.sessions.get(&spec.ctx).and_then(|m| {
+    let pick = app.sessions.get(&spec.ctx.id).and_then(|m| {
         let idle = |h: &Arc<crate::app::Handle>| Some(h.idle_since.load(Relaxed)).filter(|t| *t > 0);
         m.values().take(64).filter_map(|h| Some((idle(h)?, h.clone()))).min_by_key(|x| x.0).map(|x| x.1)
     });
@@ -197,4 +217,22 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
         return Ok(None);
     }
     Ok(rx.await.ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule() {
+        let s = Scheduler::default();
+        for k in 0..5000u128 {
+            s.0.lock().insert((k as u64 / 10, 7, k));
+        }
+        s.clean(|i| i.2 % 5 == 0);
+        assert_eq!(s.len(), 1000);
+        let due = s.due(99 * TICK_MS);
+        assert_eq!((due.len(), s.len()), (200, 800));
+        assert!(due.iter().all(|i| i.0 <= 99));
+    }
 }

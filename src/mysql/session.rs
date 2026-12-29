@@ -4,7 +4,7 @@ use super::auth::{Login, Verdict, relay};
 use super::backend::{BackConn, Exec, Want, can_replay, effective, exchange, rerun};
 use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Job};
-use crate::cache::{Cmd, Entry, Join, Key, Outcome, Spec, exact, wait};
+use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, exact, wait};
 use crate::policy::{Grant, InTransaction, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
@@ -61,6 +61,8 @@ struct Session {
     trx_wrote: bool,
 
     ctx: u128,
+    /// Description of this state; made when it is needed.
+    about: Option<Arc<Ctx>>,
     keyer: blake3::Hasher,
     generation: u64,
     policy: Arc<Policy>,
@@ -204,6 +206,7 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result
         pending: vec![],
         trx_wrote: false,
         ctx: 0,
+        about: None,
         keyer: blake3::Hasher::new(),
         generation: 0,
         policy: app.policy.load_full(),
@@ -252,7 +255,7 @@ impl Session {
                 }
                 Some(job) = self.jobs.recv() => {
                     self.handle.idle_since.store(0, Relaxed);
-                    if job.spec.ctx == self.ctx && idle {
+                    if job.spec.ctx.id == self.ctx && idle {
                         // On error the connection is in an unknown state, so the session ends.
                         let x = rerun(&mut self.back, &job.spec, self.app.cfg.cache.max_result.0 as usize).await?;
                         let _ = job.reply.send(x);
@@ -449,6 +452,7 @@ impl Session {
         let mut ctx = h.clone();
         ctx.update(self.login.user.as_bytes());
         self.ctx = first16(ctx);
+        self.about = None;
         let (tag, scope) = match self.policy.group(&self.login.user) {
             Some(g) => (b"g", g),
             None => (b"u", self.login.user.as_str()),
@@ -457,6 +461,21 @@ impl Session {
         h.update(&(scope.len() as u32).to_le_bytes());
         h.update(scope.as_bytes());
         self.keyer = h;
+    }
+
+    fn about(&mut self) -> Arc<Ctx> {
+        let new = || {
+            Arc::new(Ctx {
+                id: self.ctx,
+                user: self.login.user.clone(),
+                db: self.db.clone(),
+                charset: self.charset,
+                caps: self.back.caps,
+                set_log: self.set_log.iter().map(|s| s.sql.clone()).collect(),
+                replayable: can_replay(self.charset),
+            })
+        };
+        self.about.get_or_insert_with(new).clone()
     }
 
     /// Make this session available for refreshes. Done only once it uses cached queries.
@@ -811,15 +830,10 @@ impl Session {
                 return self.reply(&e, hit).await;
             }
             let spec = Arc::new(Spec {
-                user: self.login.user.clone(),
-                db: self.db.clone(),
-                charset: self.charset,
-                caps: self.back.caps,
-                set_log: self.set_log.iter().map(|s| s.sql.clone()).collect(),
-                replayable: can_replay(self.charset),
-                ctx: self.ctx,
+                ctx: self.about(),
                 cmd: r.cmd.exact(),
                 digest: r.digest.clone(),
+                tables: r.plan.tables.clone(),
                 directive: r.directive,
             });
             let min_created = floor.max(now_ms().saturating_sub(grant.ttl_ms));

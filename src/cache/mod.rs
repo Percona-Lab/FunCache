@@ -16,8 +16,10 @@ use tokio::sync::{Semaphore, watch};
 
 pub type Key = u128;
 
-/// How to run the query again, for refreshes.
-pub struct Spec {
+/// The state of a session, as far as results depend on it. Shared by all results the session stored.
+pub struct Ctx {
+    /// Identifies sessions in the same state, which can run each other's queries as they are.
+    pub id: u128,
     pub user: String,
     pub db: String,
     pub charset: u16,
@@ -26,10 +28,15 @@ pub struct Spec {
     pub set_log: Vec<String>,
     /// False if a fresh session cannot be brought into that state.
     pub replayable: bool,
-    /// Identifies sessions that can run the query as they are.
-    pub ctx: u128,
+}
+
+/// How to run the query again, for refreshes.
+pub struct Spec {
+    pub ctx: Arc<Ctx>,
     pub cmd: Cmd,
     pub digest: Arc<Digest>,
+    /// With their databases.
+    pub tables: Arc<[String]>,
     pub directive: Option<Directive>,
 }
 
@@ -76,7 +83,6 @@ pub struct Entry {
     pub key: Key,
     pub s: Stored,
     pub hits: AtomicU32,
-    pub tables: Vec<String>,
     pub spec: Arc<Spec>,
 }
 
@@ -89,12 +95,11 @@ impl Entry {
     pub fn new(key: Key, mut s: Stored, spec: Arc<Spec>) -> Arc<Self> {
         s.wire = exact(&s.wire);
         s.status_at.shrink_to_fit();
-        let tables = spec.digest.shape.tables.iter().map(|t| crate::policy::qualify(t, &spec.db)).collect();
-        Arc::new(Entry { key, s, hits: AtomicU32::new(0), tables, spec })
+        Arc::new(Entry { key, s, hits: AtomicU32::new(0), spec })
     }
 
     pub fn flushed(&self, p: &Policy) -> bool {
-        p.flushed_at(&self.spec.digest.id_text, &self.tables) >= self.s.created
+        p.flushed_at(&self.spec.digest.id_text, &self.spec.tables) >= self.s.created
     }
 
     /// The response with the transaction flags of the receiving session.

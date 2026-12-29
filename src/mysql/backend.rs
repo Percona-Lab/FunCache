@@ -442,11 +442,11 @@ pub fn can_replay(charset: u16) -> bool {
 /// Bring a freshly reset session into the state a query was cached under.
 pub async fn replay(b: &mut BackConn, spec: &Spec) -> Result<()> {
     let mut cmds: Vec<(u8, String)> = vec![];
-    if !spec.db.is_empty() {
-        cmds.push((2, spec.db.clone()));
+    if !spec.ctx.db.is_empty() {
+        cmds.push((2, spec.ctx.db.clone()));
     }
-    cmds.push((3, format!("SET NAMES {}", names(spec.charset).context("character set")?)));
-    cmds.extend(spec.set_log.iter().map(|s| (3, s.clone())));
+    cmds.push((3, format!("SET NAMES {}", names(spec.ctx.charset).context("character set")?)));
+    cmds.extend(spec.ctx.set_log.iter().map(|s| (3, s.clone())));
     for (c, s) in cmds {
         let mut p = vec![c];
         p.extend_from_slice(s.as_bytes());
