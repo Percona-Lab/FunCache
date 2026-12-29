@@ -38,7 +38,7 @@ impl Tok {
     }
 }
 
-/// Instruction given in a `/* funcache: ... */` comment.
+/// Instruction given in a `/* sqlcache: ... */` comment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Directive {
     /// 0 means "do not cache".
@@ -80,7 +80,7 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
 
 fn parse_directive(body: &str) -> Option<Directive> {
     let body = body.trim();
-    if let Some(rest) = body.strip_prefix("funcache:") {
+    if let Some(rest) = body.strip_prefix("sqlcache:") {
         let mut d = Directive::default();
         for part in rest.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
             match part.split_once('=').unwrap_or((part, "")) {
@@ -88,7 +88,7 @@ fn parse_directive(body: &str) -> Option<Directive> {
                 ("refresh", _) => d.refresh = true,
                 ("ttl", v) => d.ttl_ms = parse_duration_ms(v),
                 ("prefetch", v) => d.prefetch = Some(matches!(v, "" | "on" | "1" | "true")),
-                _ => tracing::debug!("unknown funcache directive: {part}"),
+                _ => tracing::debug!("unknown sqlcache directive: {part}"),
             }
         }
         return Some(d);
@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     fn comments_and_directives() {
-        let q = "select /* funcache: ttl=1.5s, prefetch=off */ a from t /* trace=1 */";
+        let q = "select /* sqlcache: ttl=1.5s, prefetch=off */ a from t /* trace=1 */";
         let s = scan(q.as_bytes(), false);
         assert_eq!(s.directive, Some(Directive { ttl_ms: Some(1500), prefetch: Some(false), refresh: false }));
         let c: String = s.canon.iter().map(|&(a, b)| &q[a as usize..b as usize]).collect();
@@ -962,7 +962,7 @@ mod tests {
         assert_eq!(s.directive.unwrap().ttl_ms, Some(250));
         let s = scan(b"select /*+ MAX_EXECUTION_TIME(5) */ 1", false);
         assert_eq!((s.directive, s.canon.len()), (None, 1));
-        assert_eq!(scan(b"/* funcache: off */ select 1", false).directive.unwrap().ttl_ms, Some(0));
+        assert_eq!(scan(b"/* sqlcache: off */ select 1", false).directive.unwrap().ttl_ms, Some(0));
     }
 
     #[test]

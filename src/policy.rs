@@ -59,7 +59,7 @@ pub struct UserRule {
     /// Users of one group share cached results. Without a group every user has a private cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Ignore `/* funcache: */` comments from this user.
+    /// Ignore `/* sqlcache: */` comments from this user.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_comments: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,12 +351,12 @@ mod tests {
         assert_eq!(ask(&p, "bob", "select * from items, ref.x"), Ok((60_000, Table)));
         assert_eq!(ask(&p, "bob", "select * from items, other"), Err(No::NoRule));
         assert_eq!(ask(&p, "app", "select * from cash"), Err(No::TableLimit));
-        assert_eq!(ask(&p, "app", "/* funcache: ttl=5s */ select * from cash"), Err(No::TableLimit));
-        assert_eq!(ask(&p, "app", "/* funcache: ttl=5s */ select * from stock"), Ok((5_000, Comment)));
-        assert_eq!(ask(&p, "app", "/* funcache: off */ select * from items"), Err(No::CommentOff));
+        assert_eq!(ask(&p, "app", "/* sqlcache: ttl=5s */ select * from cash"), Err(No::TableLimit));
+        assert_eq!(ask(&p, "app", "/* sqlcache: ttl=5s */ select * from stock"), Ok((5_000, Comment)));
+        assert_eq!(ask(&p, "app", "/* sqlcache: off */ select * from items"), Err(No::CommentOff));
         assert_eq!(ask(&p, "admin", "select * from items"), Err(No::RuleOff));
         assert_eq!(ask(&p, "app", "select now() from items"), Err(No::Nondeterministic));
-        assert_eq!(ask(&p, "app", "/* funcache: ttl=1s */ select now() from items"), Ok((1_000, Comment)));
+        assert_eq!(ask(&p, "app", "/* sqlcache: ttl=1s */ select now() from items"), Ok((1_000, Comment)));
         assert_eq!(ask(&p, "app", "select 1"), Err(No::NoTables));
         assert_eq!(ask(&p, "app", "select * from mysql.user"), Err(No::SystemTable));
         assert_eq!(ask(&p, "app", "select * from items for update"), Err(No::Block(Block::LockingRead)));

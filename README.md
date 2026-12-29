@@ -40,7 +40,7 @@ Nothing is cached until a rule or a comment says so.
 
 | Rule | Example | Meaning |
 |---|---|---|
-| Comment | `SELECT /* funcache: ttl=30s */ ...` | Cache this query. Also `off`, `refresh`, `prefetch=off`. |
+| Comment | `SELECT /* sqlcache: ttl=30s */ ...` | Cache this query. Also `off`, `refresh`, `prefetch=off`. |
 | Query | `funcache set query 2c0c9e3f7a514b7e --ttl 1m` | Cache every query of this pattern, whatever its values. |
 | User | `funcache set user reports --ttl 10s` | Results for this user may be up to 10 s old. |
 | Table | `funcache set table shop.products --ttl 5m` | Data of this table may be up to 5 min old. |
@@ -54,7 +54,8 @@ Nothing is cached until a rule or a comment says so.
 - Never cached: locking reads, anything using session or user variables, `LAST_INSERT_ID()` and similar, results
   with warnings, and queries that the proxy cannot analyse.
 
-ProxySQL's `/*+ ;cache_ttl=5000 */` comments work too. Note that some `mysql` command line clients remove
+There is no standard for such comments; `sqlcache:` is deliberately not tied to this product, and other tools are
+welcome to use it. ProxySQL's `/*+ ;cache_ttl=5000 */` (milliseconds) works too. Note that some `mysql` command line clients remove
 comments unless started with `--comments`.
 
 To find candidates:

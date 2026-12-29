@@ -20,6 +20,24 @@ Ideas adopted: query patterns with statistics and comments (ProxySQL), storage s
 "cache until the first write of a transaction" (MaxScale), coalescing and finding candidates among live queries
 (ReadySet).
 
+## Cache comments
+
+We found no standard for asking for caching in a comment (December 2026). Every product has its own form:
+
+| Product | Example |
+|---|---|
+| ProxySQL | `/*+ ;cache_ttl=5000 */` (ms) |
+| ReadySet | `/*rs+ CREATE SHALLOW CACHE POLICY TTL 300 SECONDS */` |
+| pgpool-II | `/*FORCE QUERY CACHE*/`, `/*NO QUERY CACHE*/` |
+| PHP mysqlnd_qc | `/*qc=on*//*qc_ttl=10*/` |
+| HeliosProxy | `/* helios:cache_ttl=60 */` |
+| AWS JDBC wrapper | `/* CACHE_PARAM(ttl=300s) */` |
+| Go sqlcache, slonik | `@cache-ttl` in a comment |
+| Teiid | `/*+ cache(ttl:n) */` |
+
+FunCache uses `/* sqlcache: ttl=30s */`: a neutral name, explicit units, and an ordinary comment rather than `/*+ */`, which
+MySQL parses as an optimizer hint. The ProxySQL form is accepted as well, to ease moving.
+
 ## Life of a query
 
 1. `sql.rs` scans the text once: pattern id, tables, reasons not to cache, cache comment. Table names and reasons

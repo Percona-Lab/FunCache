@@ -246,7 +246,7 @@ def transparent(P, open_proxy, open_direct, name):
     p, d = open_proxy(), open_direct()
     for rnd in range(2):
         for s in QUERIES:
-            for prefix in ("", "/* funcache: ttl=5s */ "):
+            for prefix in ("", "/* sqlcache: ttl=5s */ "):
                 res = []
                 for c, t in ((p, name + "_p"), (d, name + "_d")):
                     k = c.cursor()
@@ -312,7 +312,7 @@ def big_statement(P):
     c = P.connect(max_allowed_packet=1 << 26)
     s = "x" * 17_000_000
     eq(one(c, f"select length('{s}')"), len(s))
-    eq(one(c, f"/* funcache: ttl=5s */ select length('{s}')"), len(s))
+    eq(one(c, f"/* sqlcache: ttl=5s */ select length('{s}')"), len(s))
     eq(one(c, "select 5"), 5)
 
 
@@ -343,7 +343,7 @@ def kill_by_proxy_id(P):
 def comment_ttl(P):
     v = table("c_ttl")
     c = P.connect()
-    s = f"/* funcache: ttl=1s, prefetch=off */ select u from {v} where id=1"
+    s = f"/* sqlcache: ttl=1s, prefetch=off */ select u from {v} where id=1"
     a = one(c, s)
     eq(one(c, s), a)
     eq(one(P.connect(), s + " /* traceparent=77 */"), a, "comments do not matter")
@@ -361,10 +361,10 @@ def never_cached(P):
     v = table("c_never")
     c = P.connect()
     for s in (f"select u, @x from {v}", f"select u from {v} for update", f"select u, connection_id() from {v}", f"select sql_calc_found_rows u from {v}"):
-        s = "/* funcache: ttl=5s */ " + s
+        s = "/* sqlcache: ttl=5s */ " + s
         ne(one(c, s), one(c, s), s)
     # A result with warnings is not stored, so SHOW WARNINGS stays right.
-    s = f"/* funcache: ttl=5s */ select u, 1/0 from {v}"
+    s = f"/* sqlcache: ttl=5s */ select u, 1/0 from {v}"
     for _ in range(2):
         a = one(c, s)
         eq(len(q(c, "show warnings")) > 0, True)
@@ -394,7 +394,7 @@ def user_and_table_rules(P):
     ne(one(n, s), a, "the shortest limit counts")
     P.ctl("set", "table", f"{DB}.{w}", "--ttl", "0", "--hard")
     q(c, "select 1")
-    eq(same(c, f"/* funcache: ttl=9s */ select u from {w}"), False, "hard limit")
+    eq(same(c, f"/* sqlcache: ttl=9s */ select u from {w}"), False, "hard limit")
     P.ctl("unset", "user", "u_all"); P.ctl("unset", "table", f"{DB}.{v}")
     q(c, "select 1")
     eq(same(c, f"select u from {v} where id=1"), False, "rules removed")
@@ -432,7 +432,7 @@ def users_are_separate(P):
         user(u)
     v = table("sep")
     P.ctl("set", "user", "g1", "--group", "web"); P.ctl("set", "user", "g2", "--group", "web")
-    s = f"/* funcache: ttl=20s */ select u from {v} where id=1"
+    s = f"/* sqlcache: ttl=20s */ select u from {v} where id=1"
     a, b, x, y = (one(P.connect(u, u + "-pw"), s) for u in ("s1", "s2", "g1", "g2"))
     eq(len({a, b, x}), 3, "private caches")
     eq(x, y, "group shares")
@@ -443,7 +443,7 @@ def users_are_separate(P):
 @test("local")
 def session_state(P):
     v = table("st")
-    s = f"/* funcache: ttl=30s */ select u, @@time_zone is not null from {v}".replace(", @@time_zone is not null", "")
+    s = f"/* sqlcache: ttl=30s */ select u, @@time_zone is not null from {v}".replace(", @@time_zone is not null", "")
     c = lambda: P.connect()
     a = one(c(), s)
     x = c(); q(x, "set time_zone='+05:00'"); b = one(x, s)
@@ -453,11 +453,11 @@ def session_state(P):
     q(z, "set @z='+01:00'"); eq(one(z, s), b, "user variables do not matter")
     q(z, "set time_zone=@z"); ne(one(z, s), one(z, s), "unknown value: not cached")
     w = c(); q(w, "create temporary table tmpx (a int)"); eq(one(w, s), a)
-    s2 = "/* funcache: ttl=30s */ select count(*) from tmpx"
+    s2 = "/* sqlcache: ttl=30s */ select count(*) from tmpx"
     eq(one(w, s2), 0); q(w, "insert into tmpx values (1)"); eq(one(w, s2), 1)
     # The same statement in another database is another query.
     r = direct(); q(r, f"create database {DB}_2"); q(r, f"grant all on {DB}_2.* to app@'%'"); q(r, f"create table {DB}_2.st as select 99 id")
-    s3 = "/* funcache: ttl=30s */ select max(id) from st"
+    s3 = "/* sqlcache: ttl=30s */ select max(id) from st"
     d = c(); eq(one(d, s3), 5); q(d, f"use {DB}_2"); eq(one(d, s3), 99); d.select_db(DB); eq(one(d, s3), 5)
     q(d, "lock tables st read, v_st read"); ne(one(d, s), one(d, s)); q(d, "unlock tables"); eq(one(d, s), a)
     k = P.connector(); cur = k.cursor(); cur.execute(s); cur.fetchall(); k.cmd_reset_connection(); cur.execute(s); u1 = cur.fetchall(); cur.execute(s); eq(cur.fetchall(), u1)
@@ -466,7 +466,7 @@ def session_state(P):
 @test("local")
 def read_your_writes(P):
     table("ryw")
-    s = "/* funcache: ttl=30s, prefetch=off */ select a from ryw where id=1"
+    s = "/* sqlcache: ttl=30s, prefetch=off */ select a from ryw where id=1"
     c, o = P.connect(), P.connect()
     eq(one(c, s), "row 1"); eq(one(o, s), "row 1")
     q(c, "update ryw set a='new' where id=1")
@@ -488,7 +488,7 @@ def read_your_writes(P):
 @test("local", "untilwrite")
 def transactions(P, W):
     v = table("trx")
-    s = f"/* funcache: ttl=30s */ select u from {v} where id=1"
+    s = f"/* sqlcache: ttl=30s */ select u from {v} where id=1"
     for X, cached in ((P, False), (W, True)):
         a = one(X.connect(), s)
         c = X.connect()
@@ -503,7 +503,7 @@ def transactions(P, W):
     # Results read from an old snapshot must not reach others.
     c = W.connect(); q(c, "start transaction with consistent snapshot")
     q(direct(db=DB), "update trx set a='later' where id=3")
-    s = "/* funcache: ttl=30s */ select a from trx where id=3"
+    s = "/* sqlcache: ttl=30s */ select a from trx where id=3"
     eq(one(c, s), "row 3"); eq(one(W.connect(), s), "later")
 
 
@@ -512,7 +512,7 @@ def prepared_statements(P):
     v = table("ps")
     c = P.connector()
     k = c.cursor(prepared=True)
-    s = f"/* funcache: ttl=30s */ select u, a from {v} where id=? and a=?"
+    s = f"/* sqlcache: ttl=30s */ select u, a from {v} where id=? and a=?"
     def run(k, *a):
         k.execute(s, a); return k.fetchall()
     a = run(k, 1, "row 1")
@@ -524,8 +524,8 @@ def prepared_statements(P):
     k = c.cursor(prepared=True)
     row = (1, "2.500", 1.25, "2024-01-02 03:04:05.678", "é😀", b"\x00\xff", None)
     k.execute("insert into ps_t values (?,?,?,?,?,?,?)", row)
-    k.execute("/* funcache: ttl=5s */ select * from ps_t where i=? or n is null", (1,)); x = k.fetchall()
-    k.execute("/* funcache: ttl=5s */ select * from ps_t where i=? or n is null", (1,)); eq(k.fetchall(), x)
+    k.execute("/* sqlcache: ttl=5s */ select * from ps_t where i=? or n is null", (1,)); x = k.fetchall()
+    k.execute("/* sqlcache: ttl=5s */ select * from ps_t where i=? or n is null", (1,)); eq(k.fetchall(), x)
 
 
 # ---------------------------------------------------------------- load control
@@ -533,7 +533,7 @@ def prepared_statements(P):
 @test("local")
 def coalescing(P):
     v = table("co", rows=1, slow=0.7)
-    s = f"/* funcache: ttl=5s, prefetch=off */ select u from {v}"
+    s = f"/* sqlcache: ttl=5s, prefetch=off */ select u from {v}"
     cs = [P.connect() for _ in range(25)]
     t0 = time.time()
     r = parallel(25, lambda i: one(cs[i], s))
@@ -542,18 +542,18 @@ def coalescing(P):
     # An error goes to all waiters.
     q(direct(db=DB), "create view v_err as select (select id from co union select 2) x from co where sleep(0.3)=0")
     def err(i):
-        return raises(1242, lambda: q(cs[i], "/* funcache: ttl=5s */ select * from v_err"))
+        return raises(1242, lambda: q(cs[i], "/* sqlcache: ttl=5s */ select * from v_err"))
     parallel(10, err)
     # If the first client goes away, the others still get the answer from the same execution.
     v = table("co2", rows=1, slow=0.8)
-    s = f"/* funcache: ttl=5s, prefetch=off */ select u from {v}"
+    s = f"/* sqlcache: ttl=5s, prefetch=off */ select u from {v}"
     first = P.connect()
     first._execute_command(3, s)
     time.sleep(0.2)
     threading.Timer(0.2, lambda: first._force_close()).start()
     eq(len(set(parallel(10, lambda i: one(cs[i], s)))), 1)
     # A result that is too large is not shared, but everybody gets one.
-    s = f"/* funcache: ttl=5s */ select repeat('a', 5000000), {random.random()}"
+    s = f"/* sqlcache: ttl=5s */ select repeat('a', 5000000), {random.random()}"
     big = [P.connect(max_allowed_packet=1 << 26) for _ in range(4)]
     eq(set(parallel(4, lambda i: len(one(big[i], s)))), {5000000})
 
@@ -561,7 +561,7 @@ def coalescing(P):
 def hot(P, name, sessions, seconds=5, slow=0.25, idle=0):
     """Read one slow query in a loop. Returns (executions seen, latencies after the first)."""
     v = table(name, rows=1, slow=slow)
-    s = f"/* funcache: ttl=1s */ select u from {v}"
+    s = f"/* sqlcache: ttl=1s */ select u from {v}"
     cs = [P.connect() for _ in range(sessions + idle)]
     for c in cs:
         q(c, "select 1")
@@ -613,7 +613,7 @@ def prefetch_prepared_with_settings(P, L):
         for x in (c, idle):
             k = x.cursor(); k.execute("set time_zone='+03:00'")
         k, i = c.cursor(prepared=True), idle.cursor(prepared=True)
-        s = "/* funcache: ttl=1s */ select u, t from v_tz where id=?"
+        s = "/* sqlcache: ttl=1s */ select u, t from v_tz where id=?"
         i.execute(s, (3,)); i.fetchall()
         seen, end = set(), time.time() + 3
         while time.time() < end:
@@ -627,7 +627,7 @@ def prefetch_prepared_with_settings(P, L):
 @test("local")
 def prefetch_stops_when_unused(P):
     v = table("pf3", rows=1)
-    s = f"/* funcache: ttl=400ms */ select u from {v}"
+    s = f"/* sqlcache: ttl=400ms */ select u from {v}"
     c = P.connect(); [one(c, s) for _ in range(5)]
     d = lambda: [r for r in json.loads(P.ctl("queries", "--limit", "10000", "--json")) if v in r["text"]][0]["prefetch"]
     time.sleep(1.5); n = d(); time.sleep(1); eq(d(), n)
@@ -655,20 +655,20 @@ def pool_reuses_connections(P):
 @test("fdb1", "fdb2")
 def shared_cache(A, B):
     v = table("sh")
-    s = f"/* funcache: ttl=20s */ select u from {v} where id=1"
+    s = f"/* sqlcache: ttl=20s */ select u from {v} where id=1"
     a = one(A.connect(), s)
     time.sleep(0.3)
     eq(one(B.connect(), s), a, "second proxy uses the stored result")
     assert B.totals()["hit_shared"] >= 1
     # Larger than one FoundationDB value.
-    s = f"/* funcache: ttl=20s */ select u, repeat(uuid(), 20000) from {v} where id=1"
+    s = f"/* sqlcache: ttl=20s */ select u, repeat(uuid(), 20000) from {v} where id=1"
     a = q(A.connect(), s); time.sleep(0.5); eq(q(B.connect(), s), a)
 
 
 @test("fdb1", "fdb2")
 def shared_coalescing(A, B):
     v = table("shc", rows=1, slow=1.5)
-    s = f"/* funcache: ttl=10s, prefetch=off */ select u from {v}"
+    s = f"/* sqlcache: ttl=10s, prefetch=off */ select u from {v}"
     cs = [(A, B)[i % 2].connect() for i in range(16)]
     eq(len(set(parallel(16, lambda i: one(cs[i], s)))), 1, "one execution for two proxies")
 
@@ -691,7 +691,7 @@ def shared_rules_and_flush(A, B):
 @test("fdb1", "victim")
 def proxy_crash_releases_lease(A, V):
     v = table("cr", rows=1, slow=6)
-    s = f"/* funcache: ttl=20s, prefetch=off */ select u from {v}"
+    s = f"/* sqlcache: ttl=20s, prefetch=off */ select u from {v}"
     V.connect()._execute_command(3, s)
     time.sleep(1)
     r = {}
@@ -705,7 +705,7 @@ def proxy_crash_releases_lease(A, V):
 @test("fdb1", "fdb2")
 def shared_prefetch(A, B):
     v = table("shp", rows=1, slow=0.12)
-    s = f"/* funcache: ttl=1s */ select u from {v}"
+    s = f"/* sqlcache: ttl=1s */ select u from {v}"
     cs = [(A, B)[i % 2].connect() for i in range(8)]
     for c in cs:
         one(c, s)
