@@ -94,6 +94,8 @@ section!(Cache {
     max_result: Size = Size(4 << 20),
     /// How long a client waits for an identical query of another client before it runs its own.
     coalesce_timeout: Ms = Ms(60_000),
+    /// Waiting clients that have to run the query themselves after all: how many at the same time. 0 = no limit.
+    max_same_query: usize = 32,
     /// A session never gets a cached result older than its own last write to one of the tables.
     read_your_writes: bool = true,
     in_transaction: crate::policy::InTransaction = crate::policy::InTransaction::Never,

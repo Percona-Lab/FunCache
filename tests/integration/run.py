@@ -581,6 +581,30 @@ def coalescing(P):
     eq(set(parallel(4, lambda i: len(one(big[i], s)))), {5000000})
 
 
+@test("limit3")
+def not_cacheable_after_all(P):
+    """Clients that waited for a result nobody may share run the query themselves, but not all at once."""
+    v = table("co_w", slow=0.15)
+    cs = [P.connect() for _ in range(12)]
+    r, most, end = direct(), [0], [False]
+
+    def watch():
+        while not end[0]:
+            n = one(r, "select count(*) from information_schema.processlist where info like '%co_w%' and info not like '%processlist%'")
+            most.append(n); time.sleep(0.01)
+    w = threading.Thread(target=watch); w.start()
+    for i in range(1, 6):
+        s = f"/* sqlcache: ttl=9s */ select u, 1/0 from {v} where id={i}"
+        t = time.time()
+        us = parallel(12, lambda c: q(cs[c], s)[0][0])
+        took = time.time() - t
+        eq(len(set(us)), 12, "each runs its own")
+        # 1 + 11/3 rounds; one less when the pattern is known and nobody waits for the first.
+        assert took < 0.15 * (6 if i <= 3 else 5) + 0.25, (i, took)
+    end[0] = True; w.join()
+    assert 2 <= max(most) <= 4, max(most)  # the first client and up to 3 others
+
+
 def hot(P, name, sessions, seconds=5, slow=0.25, idle=0):
     """Read one slow query in a loop. Returns (executions seen, latencies after the first)."""
     v = table(name, rows=1, slow=slow)
@@ -750,6 +774,7 @@ CONFIGS = {
     "local": PLAIN,
     "tlsback": '[backend]\ntls = "required"\n',
     "pool": PLAIN + "[pool]\nenabled = true\n",
+    "limit3": PLAIN + '[cache]\nmax_same_query = 3\n',
     "untilwrite": PLAIN + '[cache]\nin_transaction = "until_write"\n',
     "prefetchuser": PLAIN + '[prefetch]\nuser = "prefetcher"\npassword = "prefetcher-pw"\n',
     "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
@@ -785,7 +810,7 @@ def main():
             print(f"FAIL  {f.__name__}\n" + "".join(traceback.format_exc().splitlines(True)[-7:]), flush=True)
 
     # Tests that measure time run by themselves; the rest use separate tables and users, so they can overlap.
-    timed = [t for t in todo if re.search("prefetch|coalesc|crash", t[0].__name__)]
+    timed = [t for t in todo if re.search("prefetch|coalesc|crash|not_cacheable", t[0].__name__)]
     with cf.ThreadPoolExecutor(6) as ex:
         list(ex.map(go, [t for t in todo if t not in timed]))
     with cf.ThreadPoolExecutor(2) as ex:

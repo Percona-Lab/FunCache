@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use quick_cache::sync::Cache;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -21,6 +21,8 @@ pub struct Digest {
     pub c: Counters,
     pub last_no: Mutex<Option<No>>,
     pub last_seen: AtomicU64,
+    /// How many results in a row could not be stored: too large, or with warnings.
+    pub not_cacheable: AtomicU32,
 }
 
 #[derive(Default)]
@@ -56,7 +58,11 @@ impl Digest {
             c: Default::default(),
             last_no: Mutex::new(None),
             last_seen: AtomicU64::new(now_ms()),
+            not_cacheable: AtomicU32::new(0),
         }
+    }
+    pub fn rarely_cacheable(&self) -> bool {
+        self.not_cacheable.load(Relaxed) >= 3
     }
 
     pub fn backend(&self, us: u64, bytes: u64) {

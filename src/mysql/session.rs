@@ -767,6 +767,7 @@ impl Session {
             c.hit_local.fetch_add(1, Relaxed);
             t.hit_local.fetch_add(1, Relaxed);
         };
+        let mut gate = None;
         for _ in 0..8 {
             if let Some(e) = app.local.map.get(&r.key).filter(|e| fresh(e)) {
                 return self.reply(&e, hit).await;
@@ -774,10 +775,14 @@ impl Session {
             if !may_fill || app.local.skipped(r.key, now_ms()) {
                 break;
             }
-            let flight = match app.local.flights.join(r.key) {
+            let flight = match app.local.flights.join(r.key, app.cfg.cache.max_same_query) {
                 Join::Leader(f) => f,
-                Join::Follower(rx) => {
-                    match tokio::time::timeout_at(deadline.into(), wait(rx)).await {
+                Join::Follower(w) => {
+                    gate = Some(w.gate);
+                    if r.digest.rarely_cacheable() {
+                        break; // waiting would most likely be for nothing
+                    }
+                    match tokio::time::timeout_at(deadline.into(), wait(w.rx)).await {
                         Ok(Outcome::Done(e)) if e.s.created > floor => {
                             return self
                                 .reply(&e, |c, t| {
@@ -839,6 +844,7 @@ impl Session {
             let mut too_large = || {
                 app.local.skip.insert(r.key, now_ms() + grant.ttl_ms.max(10_000));
                 app.reg.totals.too_large.fetch_add(1, Relaxed);
+                r.digest.not_cacheable.fetch_add(1, Relaxed);
                 if let Some((f, _)) = hold.take() {
                     f.finish(Outcome::NotShareable);
                 }
@@ -855,6 +861,7 @@ impl Session {
             if let Some((flight, lease)) = hold {
                 match (storable(&x, created, grant.ttl_ms, created), x.error, x.wire) {
                     (Some(s), ..) => {
+                        r.digest.not_cacheable.store(0, Relaxed);
                         let e = Entry::new(r.key, s, spec);
                         insert(&app, e.clone(), grant.prefetch);
                         flight.finish(Outcome::Done(e.clone()));
@@ -867,6 +874,7 @@ impl Session {
                     (None, Some(_), Some(w)) => flight.finish(Outcome::Error(w)),
                     _ => {
                         app.local.skip.insert(r.key, now_ms() + grant.ttl_ms);
+                        r.digest.not_cacheable.fetch_add(1, Relaxed);
                         flight.finish(Outcome::NotShareable);
                     }
                 }
@@ -878,6 +886,12 @@ impl Session {
         }
         r.digest.c.miss.fetch_add(1, Relaxed);
         app.reg.totals.miss.fetch_add(1, Relaxed);
+        // Clients that waited together must not all start at the same moment. The time limit is for the case that
+        // those before us are held up by slow readers.
+        let _turn = match gate {
+            Some(g) => tokio::time::timeout(Duration::from_secs(5), g.acquire_owned()).await.ok(),
+            None => None,
+        };
         self.direct(r.frame, r.key, r.digest).await
     }
 }

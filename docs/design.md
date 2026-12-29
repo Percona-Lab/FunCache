@@ -61,6 +61,11 @@ when it prepares or refreshes a statement. An ordinary comment is sent unchanged
 8. The result goes to the waiting clients and the local tier, then in the background to FoundationDB, which also
    releases the lease.
 
+If the result cannot be shared (too large, or with warnings), the waiting clients run the query themselves, at most
+`max_same_query` at a time, so that waiting does not turn into a stampede. After three such results in a row for a query
+pattern, clients no longer wait for each other but start at once, within the same limit, until a result of that pattern
+can be stored again.
+
 If the leader fails, one of the waiting clients takes over. If a whole proxy fails, its lease ends after 3 s. SQL
 errors are given to all waiting clients, but not stored.
 

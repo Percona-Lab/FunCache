@@ -26,6 +26,9 @@ local_size = "256MB"
 max_result = "4MB"
 # How long a client waits for an identical query of another client before it runs its own.
 coalesce_timeout = "60s"
+# Sometimes the clients that waited must run the query themselves after all, because its result is too large or has
+# warnings. At most this many of them do so at the same time. 0 = no limit.
+max_same_query = 32
 # A session never gets a cached result older than its own last write to one of the tables.
 read_your_writes = true
 # never: statements in a transaction (or with autocommit=0) always go to the server.

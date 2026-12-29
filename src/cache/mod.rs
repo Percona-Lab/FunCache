@@ -11,7 +11,7 @@ use quick_cache::sync::Cache;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 pub type Key = u128;
 
@@ -143,11 +143,18 @@ pub enum Outcome {
 }
 
 #[derive(Default)]
-pub struct Flights(DashMap<Key, watch::Receiver<Outcome>>);
+pub struct Flights(DashMap<Key, Waiting>);
+
+#[derive(Clone)]
+pub struct Waiting {
+    pub rx: watch::Receiver<Outcome>,
+    /// Limits how many clients run the query at the same time if they cannot share a result.
+    pub gate: Arc<Semaphore>,
+}
 
 pub enum Join<'a> {
     Leader(Flight<'a>),
-    Follower(watch::Receiver<Outcome>),
+    Follower(Waiting),
 }
 
 /// Held by whoever runs the query. Dropping it without a result wakes the waiters.
@@ -159,12 +166,14 @@ pub struct Flight<'a> {
 }
 
 impl Flights {
-    pub fn join(&self, key: Key) -> Join<'_> {
+    /// `limit`: see `Waiting::gate`, 0 = none.
+    pub fn join(&self, key: Key, limit: usize) -> Join<'_> {
         match self.0.entry(key) {
             dashmap::Entry::Occupied(e) => Join::Follower(e.get().clone()),
             dashmap::Entry::Vacant(v) => {
                 let (tx, rx) = watch::channel(Outcome::Pending);
-                v.insert(rx);
+                let n = if limit == 0 { Semaphore::MAX_PERMITS } else { limit };
+                v.insert(Waiting { rx, gate: Arc::new(Semaphore::new(n)) });
                 Join::Leader(Flight { flights: self, key, tx, finished: false })
             }
         }

@@ -97,7 +97,9 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     if grant.prefetch == Some(false) || e.flushed(&policy) {
         return Next::LetExpire;
     }
-    let Join::Leader(flight) = app.local.flights.join(e.key) else { return Next::LetExpire };
+    let Join::Leader(flight) = app.local.flights.join(e.key, app.cfg.cache.max_same_query) else {
+        return Next::LetExpire;
+    };
     let lease = match app.acquire(e.key, e.s.created, grant.ttl_ms, None).await {
         Acquired::Hit(s) => {
             t.prefetch_shared.fetch_add(1, Relaxed);
