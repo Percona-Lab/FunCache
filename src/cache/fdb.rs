@@ -45,7 +45,7 @@ mod stub {
         pub async fn release(&self, _: Key) -> Result<()> {
             match *self {}
         }
-        pub async fn put(&self, _: Key, _: &Stored) -> Result<()> {
+        pub async fn put(&self, _: Key, _: &Stored) -> Result<bool> {
             match *self {}
         }
         pub async fn size(&self) -> Result<u64> {
@@ -240,9 +240,13 @@ mod real {
             })
         }
 
+        /// Only if it is still ours: after a pause of this process another proxy may have taken over.
         pub async fn renew(&self, key: Key) -> Result<()> {
+            let l = self.lease(key);
             retry!(self, tr, {
-                tr.set(&self.lease(key), &self.lease_value());
+                if tr.get(&l, false).await?.is_some_and(|v| v[..8.min(v.len())] == self.node.to_be_bytes()) {
+                    tr.set(&l, &self.lease_value());
+                }
                 Ok(())
             })
         }
@@ -258,21 +262,27 @@ mod real {
             })
         }
 
-        /// Store a result and release the lease in one step.
-        pub async fn put(&self, key: Key, s: &Stored) -> Result<()> {
-            let header = postcard::to_stdvec(s)?;
+        /// Store a result and release the lease in one step. False if a newer result is there already, which happens
+        /// if this process stood still for so long that another proxy took over.
+        pub async fn put(&self, key: Key, s: &Stored) -> Result<bool> {
+            let head = postcard::to_stdvec(s)?;
             let body = lz4_flex::compress_prepend_size(&s.wire);
             let lz = body.len() < s.wire.len();
-            let mut v = Vec::with_capacity(header.len() + body.len() + 5);
+            let mut v = Vec::with_capacity(head.len() + body.len() + 5);
             v.push(1 + lz as u8);
-            v.extend_from_slice(&(header.len() as u16).to_be_bytes());
-            v.extend_from_slice(&header);
+            v.extend_from_slice(&(head.len() as u16).to_be_bytes());
+            v.extend_from_slice(&head);
             v.extend_from_slice(if lz { &body } else { &s.wire });
             anyhow::ensure!(v.len() < 9 << 20, "result too large for one transaction");
             let mut x = (s.expires / BUCKET_MS + 1).to_be_bytes().to_vec();
             x.extend_from_slice(&key.to_be_bytes());
             let x = self.k("x/", &x);
+            let first = self.chunk(key, 0);
             retry!(self, tr, {
+                let old = tr.get(&first, false).await?;
+                if old.and_then(|v| header(&v)).is_some_and(|(o, ..)| o.created > s.created && o.expires > now_ms()) {
+                    return Ok(false);
+                }
                 let (b, e) = self.entry_range(key);
                 tr.clear_range(&b, &e);
                 for (i, c) in v.chunks(CHUNK).enumerate() {
@@ -280,7 +290,7 @@ mod real {
                 }
                 tr.set(&x, b"");
                 tr.clear(&self.lease(key));
-                Ok(())
+                Ok(true)
             })
         }
 

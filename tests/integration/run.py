@@ -918,6 +918,22 @@ def proxy_crash_releases_lease(A, V):
     assert r.get("u") and 6 < dt < 11.5, f"took {dt:.1f} s"
 
 
+@test("fdb1", "fdb2", "stall")
+def stalled_proxy_does_not_replace_newer_result(A, B, S):
+    v = table("stalled", rows=1, slow=1)
+    s = f"/* sqlcache: ttl=60s, prefetch=off */ select u from {v}"
+    S.connect()._execute_command(3, s)
+    time.sleep(0.4)
+    S.p.send_signal(signal.SIGSTOP)
+    try:
+        new = one(A.connect(), s)
+        time.sleep(1)
+    finally:
+        S.p.send_signal(signal.SIGCONT)
+    time.sleep(1.5)
+    eq(one(B.connect(), s), new, "the newer result stays")
+
+
 @test("fdb1", "fdb2")
 def shared_prefetch(A, B):
     v = table("shp", rows=1, slow=0.12)
@@ -949,7 +965,7 @@ CONFIGS = {
     "statsonly": PLAIN,
     "quiet": PLAIN + "[stats]\ntiming = false\nsample = 0\nhistory = false\nmetrics_queries = 0\n",
     "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
-    "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
+    "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
 
 
@@ -958,7 +974,7 @@ MARIADB = "MariaDB" in one(direct(), "select version()")
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):
@@ -982,7 +998,7 @@ def main():
             print(f"FAIL  {f.__name__}\n" + "".join(traceback.format_exc().splitlines(True)[-7:]), flush=True)
 
     # Tests that measure time run by themselves; the rest use separate tables and users, so they can overlap.
-    timed = [t for t in todo if re.search("prefetch|coalesc|crash|not_cacheable", t[0].__name__)]
+    timed = [t for t in todo if re.search("prefetch|coalesc|crash|stalled|not_cacheable", t[0].__name__)]
     with cf.ThreadPoolExecutor(6) as ex:
         list(ex.map(go, [t for t in todo if t not in timed]))
     with cf.ThreadPoolExecutor(2) as ex:

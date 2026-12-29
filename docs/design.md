@@ -71,7 +71,8 @@ If the result cannot be shared (too large, or with warnings), the waiting client
 pattern, clients no longer wait for each other but start at once, within the same limit, until a result of that pattern
 can be stored again.
 
-If the leader fails, one of the waiting clients takes over. If a whole proxy fails, its lease ends after 3 s. SQL
+If the leader fails, one of the waiting clients takes over. If a whole proxy fails, its lease ends after 3 s. A proxy that
+only stood still and finishes later does not replace a newer result in FoundationDB with its older one. SQL
 errors are given to all waiting clients, but not stored.
 
 ## When in doubt, do not cache

@@ -291,7 +291,8 @@ impl Lease {
         let (app, shared, key) = (self.app.clone(), self.shared.clone(), self.key);
         tokio::spawn(async move {
             match shared.fdb.put(key, &s).await {
-                Ok(()) => {
+                Ok(false) => {}
+                Ok(true) => {
                     let t = app.reg.t();
                     inc(&t.shared_stored);
                     add(&t.shared_stored_bytes, s.wire.len() as u64);
