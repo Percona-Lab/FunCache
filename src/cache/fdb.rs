@@ -178,8 +178,26 @@ mod real {
             tr.get_ranges_keyvalues(o, true).map_ok(|kv| (kv.key().to_vec(), kv.value().to_vec())).try_collect().await
         }
 
+        /// Fetch the result with as little work as possible: most results fit into one value, and the lease does not
+        /// matter if there is one. May overlook a result stored in the last moment.
+        async fn look(&self, key: Key, newer_than: u64) -> R<Option<Stored>> {
+            let tr = self.trx()?;
+            tr.set_option(O::CausalReadRisky)?;
+            let Some(first) = tr.get(&self.chunk(key, 0), true).await? else { return Ok(None) };
+            let mut rows = vec![];
+            if first.len() == CHUNK {
+                rows = self.range(&tr, self.chunk(key, 1), self.chunk(key, u16::MAX), 0).await?;
+            }
+            let all = std::iter::once(first.to_vec()).chain(rows.into_iter().map(|r| r.1));
+            Ok(decode(all).filter(|s| s.expires > now_ms() && s.created > newer_than))
+        }
+
         /// Fetch the result, or become the one who produces it. Results created up to `newer_than` are ignored.
         pub async fn acquire(&self, key: Key, newer_than: u64) -> Result<Got> {
+            // Errors are handled by the full version below.
+            if let Ok(Some(s)) = self.look(key, newer_than).await {
+                return Ok(Got::Hit(s));
+            }
             let lease = self.lease(key);
             enum Step {
                 Hit(Stored),
@@ -192,7 +210,7 @@ mod real {
                 // The lease is read with conflict checking, so only one proxy can take it.
                 let (rows, held) = tokio::try_join!(self.range(&tr, b, e, 0), async { tr.get(&lease, false).await })?;
                 let now = now_ms();
-                match decode(rows).filter(|s| s.expires > now && s.created > newer_than) {
+                match decode(rows.into_iter().map(|r| r.1)).filter(|s| s.expires > now && s.created > newer_than) {
                     Some(s) => Ok(Step::Hit(s)),
                     None => {
                         let live = held.as_deref().is_some_and(|v| {
@@ -414,8 +432,7 @@ mod real {
         Some((postcard::from_bytes(v.get(3..3 + n)?).ok()?, lz, 3 + n))
     }
 
-    fn decode(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Option<Stored> {
-        let mut it = rows.into_iter().map(|r| r.1);
+    fn decode(mut it: impl Iterator<Item = Vec<u8>>) -> Option<Stored> {
         let mut v = it.next()?;
         it.for_each(|c| v.extend_from_slice(&c));
         let (mut s, lz, at) = header(&v)?;
