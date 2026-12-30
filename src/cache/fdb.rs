@@ -60,6 +60,9 @@ mod stub {
         pub async fn sweep(&self) -> Result<usize> {
             match *self {}
         }
+        pub async fn tenant_sizes(&self) -> Result<std::collections::HashMap<String, u64>> {
+            match *self {}
+        }
         pub async fn load(&self) -> Result<(Rules, Flushes, u64, Changed)> {
             match *self {}
         }
@@ -281,9 +284,33 @@ mod real {
             })
         }
 
+        /// The index entry of a result, by expiry. Its value says how much space it takes, and whose.
+        fn due(&self, key: Key, expires: u64) -> Vec<u8> {
+            let mut x = (expires / BUCKET_MS + 1).to_be_bytes().to_vec();
+            x.extend_from_slice(&key.to_be_bytes());
+            self.k("x/", &x)
+        }
+        /// Keep the sum for the owner of a result, in the same transaction that adds or removes it.
+        fn account(&self, tr: &Transaction, owner: &[u8], add: bool) {
+            let Some((size, name)) = owner.split_first_chunk::<4>() else { return };
+            let size = u32::from_le_bytes(*size) as i64;
+            let k = self.k("c/", name);
+            tr.atomic_op(&k, &(if add { size } else { -size }).to_le_bytes(), MutationType::Add);
+            tr.atomic_op(&k, &0i64.to_le_bytes(), MutationType::CompareAndClear);
+        }
+        /// Bytes of the results of each user, if users are tenants.
+        pub async fn tenant_sizes(&self) -> Result<std::collections::HashMap<String, u64>> {
+            let tr = self.trx()?;
+            let base = self.k("c/", b"");
+            let rows = self.range(&tr, base.clone(), self.k("c0", b""), 0).await?;
+            let size = |v: &[u8]| v.try_into().map_or(0, i64::from_le_bytes).max(0) as u64;
+            Ok(rows.iter().map(|(k, v)| (String::from_utf8_lossy(&k[base.len()..]).into_owned(), size(v))).collect())
+        }
+
         /// Store a result and release the lease in one step. False if a newer result is there already, which happens
         /// if this process stood still for so long that another proxy took over.
-        pub async fn put(&self, key: Key, s: &Stored) -> Result<bool> {
+        /// `tenant`: whose space it takes.
+        pub async fn put(&self, key: Key, s: &Stored, tenant: Option<&str>) -> Result<bool> {
             let head = postcard::to_stdvec(s)?;
             let body = lz4_flex::compress_prepend_size(&s.wire);
             let lz = body.len() < s.wire.len();
@@ -293,21 +320,28 @@ mod real {
             v.extend_from_slice(&head);
             v.extend_from_slice(if lz { &body } else { &s.wire });
             anyhow::ensure!(v.len() < 9 << 20, "result too large for one transaction");
-            let mut x = (s.expires / BUCKET_MS + 1).to_be_bytes().to_vec();
-            x.extend_from_slice(&key.to_be_bytes());
-            let x = self.k("x/", &x);
+            let x = self.due(key, s.expires);
+            let owner = tenant.map_or(vec![], |t| [&(v.len() as u32).to_le_bytes(), t.as_bytes()].concat());
             let first = self.chunk(key, 0);
             retry!(self, tr, {
                 let old = tr.get(&first, false).await?;
-                if old.and_then(|v| header(&v)).is_some_and(|(o, ..)| o.created > s.created && o.expires > now_ms()) {
-                    return Ok(false);
+                if let Some((o, ..)) = old.and_then(|v| header(&v)) {
+                    if o.created > s.created && o.expires > now_ms() {
+                        return Ok(false);
+                    }
+                    let due = self.due(key, o.expires);
+                    if let Some(owner) = tr.get(&due, false).await? {
+                        self.account(&tr, &owner, false);
+                        tr.clear(&due);
+                    }
                 }
                 let (b, e) = self.entry_range(key);
                 tr.clear_range(&b, &e);
                 for (i, c) in v.chunks(CHUNK).enumerate() {
                     tr.set(&self.chunk(key, i as u16), c);
                 }
-                tr.set(&x, b"");
+                tr.set(&x, &owner);
+                self.account(&tr, &owner, true);
                 tr.clear(&self.lease(key));
                 Ok(true)
             })
@@ -343,7 +377,8 @@ mod real {
                         tr.clear_range(&b, &e);
                     }
                 }
-                for (k, _) in &due {
+                for (k, owner) in &due {
+                    self.account(&tr, owner, false);
                     tr.clear(k);
                 }
                 Ok(due.len())

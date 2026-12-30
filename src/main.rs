@@ -13,6 +13,7 @@ mod prefetch;
 mod report;
 mod sql;
 mod stats;
+mod tenants;
 mod topology;
 
 use anyhow::{Context, Result, bail};
@@ -50,6 +51,11 @@ enum Cmd {
     Status,
     /// Compare the server groups: load, savings and what they use of memory, storage and connections
     Groups {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare the users in the same way, if they are tenants (tenants.by = "user")
+    Users {
         #[arg(long)]
         json: bool,
     },
@@ -277,13 +283,17 @@ fn ctl(cli: &Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Serve { .. } => unreachable!(),
         Cmd::Status => show(call("GET", "/v1/status", None)?),
-        Cmd::Groups { json } | Cmd::Servers { json } => {
-            let groups = matches!(cli.cmd, Cmd::Groups { .. });
-            let v = call("GET", if groups { "/v1/groups" } else { "/v1/servers" }, None)?;
+        Cmd::Groups { json } | Cmd::Users { json } | Cmd::Servers { json } => {
+            let (path, users) = match cli.cmd {
+                Cmd::Groups { .. } => ("/v1/groups", false),
+                Cmd::Users { .. } => ("/v1/users", true),
+                _ => ("/v1/servers", false),
+            };
+            let v = call("GET", path, None)?;
             if *json {
                 return show(v);
             }
-            print!("{}", if groups { report::groups_text(&v) } else { report::servers_text(&v) });
+            print!("{}", if path == "/v1/servers" { report::servers_text(&v) } else { report::usage_text(&v, users) });
             Ok(())
         }
         Cmd::Report { since, json } => {

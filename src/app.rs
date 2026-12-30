@@ -9,6 +9,7 @@ use crate::policy::{Change, Policy, Rules};
 use crate::prefetch::Scheduler;
 use crate::report::History;
 use crate::stats::{Registry, add, inc, now_ms};
+use crate::tenants::{Tenant, Tenants};
 use crate::topology::Server;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -116,6 +117,7 @@ pub struct App {
     pub started: u64,
     pub policy: ArcSwap<Policy>,
     pub reg: Registry,
+    pub tenants: Tenants,
     pub history: Option<History>,
     pub local: Arc<Local>,
     pub shared: Option<Arc<Shared>>,
@@ -155,6 +157,7 @@ impl App {
             started: common.started,
             policy: Default::default(),
             local,
+            tenants: Tenants::new(&cfg.tenants),
             history: cfg.stats.history.then(Default::default),
             reg,
             shared: shared.map(|fdb| {
@@ -420,15 +423,17 @@ impl Lease {
         Lease { app, shared, key, renew, stored: false }
     }
     /// Publish the result in the background.
-    pub fn store(mut self, s: Stored) {
-        if self.shared.full.load(Relaxed) {
+    pub fn store(mut self, s: Stored, tenant: Option<Arc<Tenant>>) {
+        let over = tenant.as_ref().filter(|t| t.shared_full.load(Relaxed));
+        if self.shared.full.load(Relaxed) || over.is_some() {
+            tenant.iter().for_each(|t| inc(&t.u().not_stored));
             inc(&self.app.reg.t().shared_full);
             return;
         }
         self.stored = true;
         let (app, shared, key) = (self.app.clone(), self.shared.clone(), self.key);
         tokio::spawn(async move {
-            match shared.fdb.put(key, &s).await {
+            match shared.fdb.put(key, &s, tenant.as_ref().map(|t| t.name.as_str())).await {
                 Ok(false) => {}
                 Ok(true) => {
                     let t = app.reg.t();
@@ -521,6 +526,11 @@ pub fn start_tasks(app: &Arc<App>) {
                             a.cfg.cluster,
                             if full { "full, storing nothing new" } else { "accepting results again" }
                         );
+                    }
+                }
+                if a.tenants.on() {
+                    if let Ok(sizes) = s.fdb.tenant_sizes().await {
+                        a.tenants.set_shared(&sizes);
                     }
                 }
                 while matches!(s.fdb.sweep().await, Ok(500..)) {}

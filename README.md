@@ -21,7 +21,8 @@ proxies share. FoundationDB is optional.
   which other queries are worth caching. With Prometheus metrics and a Grafana dashboard.
 - **Follows the primary and reads from replicas** with MySQL and MariaDB replication, Group Replication and Galera, after
   setting nothing but a monitoring account. The lag of a replica counts as part of a result's age.
-- **Serves many databases** with one set of proxies: a port, rules, optional quotas and usage figures for each server group.
+- **Serves many databases** with one set of proxies: a port, rules, optional quotas and usage figures for each server group,
+  or for each user of a shared server.
 - **Keeps rules in one place.** With FoundationDB a rule or flush made on one proxy applies to all of them.
 
 ## Quick start
@@ -94,7 +95,7 @@ Worth caching
 [Reports and monitoring](docs/monitoring.md) explains the numbers, the Prometheus metrics and the
 [Grafana dashboard](contrib/grafana/funcache.json).
 
-Other commands: `status`, `servers`, `groups`, `rules`, `unset`, `flush --all | --table db.t | --query id`. They use the HTTP interface
+Other commands: `status`, `servers`, `groups`, `users`, `rules`, `unset`, `flush --all | --table db.t | --query id`. They use the HTTP interface
 on `admin.listen`.
 
 ## What to expect from cached results
@@ -141,6 +142,8 @@ listen = "0.0.0.0:3308"       # sessions on this port read from replicas
 The normal port always leads to the primary. When another server becomes the primary, FunCache follows, and clients connect
 again. It does not do the failover itself, and it does not split one session between servers. `[[group]]` adds more databases to the
 same proxy. See [several servers, replicas and server groups](docs/server-groups.md).
+
+If customers share a server, `[tenants] by = "user"` counts and limits what each user takes of the cache and of the connections.
 
 ## Connection pooling
 

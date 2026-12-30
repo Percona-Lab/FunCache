@@ -102,6 +102,15 @@ with made-up servers. Rules we settled on:
   former primary with old data could take over as soon as the current one is out of sight.
 - Sessions move by ending. Moving them silently would lose their state, or need the clients' passwords.
 
+### Users as tenants
+
+A user with a quota has a list of its results in the local tier, oldest first. When it is over the limit, results are taken
+from the front; one that was used since the last look goes to the end once more. A separate cache for every user would need
+memory set aside for each, which does not work with thousands of accounts.
+
+In FoundationDB the index entry of a result says whose it is and how large, and a sum per user is changed in the same
+transaction that stores, replaces or removes it.
+
 ## FoundationDB
 
 Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies and their statistics live under `s/`; a version key is watched, so changes

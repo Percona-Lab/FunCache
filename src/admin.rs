@@ -4,6 +4,7 @@ use crate::app::{App, NodeInfo};
 use crate::policy::{Change, No, QueryRule, TableRule, UserRule};
 use crate::report::{self, pct};
 use crate::stats::{self, BUCKETS_US, HistCounts, Row, SOURCE_NAMES, now_ms};
+use crate::tenants::{Tenant, UsageCounts};
 use crate::topology::Server;
 use anyhow::Result;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
@@ -70,6 +71,7 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
         .route("/v1/groups", get(groups))
+        .route("/v1/users", get(users))
         .route("/v1/servers", get(servers))
         .route("/v1/queries", get(queries))
         .route("/v1/report", get(show_report))
@@ -136,6 +138,43 @@ async fn groups(State(all): S, uri: Uri) -> Out {
         })
     };
     Ok(Json(chosen(&all, &uri)?.iter().map(one).collect()))
+}
+
+/// What each user uses, if users are tenants.
+async fn users(State(all): S, uri: Uri) -> Out {
+    let groups = chosen(&all, &uri)?;
+    if !groups.iter().any(|a| a.tenants.on()) {
+        return Err(Fail(StatusCode::BAD_REQUEST, "usage is counted by user only with tenants.by = \"user\"".into()));
+    }
+    let mut out: Vec<(u64, Value)> = vec![];
+    for a in &groups {
+        for t in &a.tenants.all {
+            let u = t.usage();
+            let v = json!({
+                "server_group": a.cfg.cluster,
+                "user": t.name,
+                "queries": u.queries,
+                "from_cache": u.from_cache,
+                "database_ms": u.backend_us / 1000,
+                "saved_ms": u.saved_us / 1000,
+                "refresh_ms": u.refresh_us / 1000,
+                "sent_bytes": u.sent_bytes,
+                "local_bytes": u.local_bytes,
+                "local_entries": u.local_entries,
+                "local_quota_bytes": t.quota.local_size.map(|s| s.0),
+                "evicted": u.evicted,
+                "shared_bytes": a.shared.as_ref().map(|_| t.shared_bytes.load(Relaxed)),
+                "shared_quota_bytes": t.quota.shared_size.map(|s| s.0),
+                "shared_not_stored": u.not_stored,
+                "connections": t.open.load(Relaxed),
+                "connections_quota": t.quota.max_connections,
+                "connections_refused": u.refused,
+            });
+            out.push((u.backend_us, v));
+        }
+    }
+    out.sort_by_key(|x| std::cmp::Reverse(x.0));
+    Ok(Json(out.into_iter().map(|x| x.1).collect()))
 }
 
 async fn servers(State(all): S, uri: Uri) -> Out {
@@ -639,6 +678,44 @@ fn metrics_of(a: &App, p: &mut Page) {
     }
     p.count("pool_reused_total", "Logins that used a pooled connection.", t.pool_reused);
     p.one("query_patterns", "gauge", "Query patterns seen.", a.reg.digests.len() as f64);
+
+    let mut users: Vec<_> = a.tenants.all.iter().map(|t| (t.usage(), t.clone())).collect();
+    users.sort_by_key(|(u, _)| std::cmp::Reverse(u.backend_us + u.saved_us));
+    users.truncate(a.cfg.tenants.metrics);
+    if !users.is_empty() {
+        type Get = fn(&UsageCounts, &Tenant) -> f64;
+        let each: [(&str, &str, &str, Get); 11] = [
+            ("queries_total", "counter", "Queries.", |u, _| u.queries as f64),
+            ("from_cache_total", "counter", "Queries answered without the database.", |u, _| u.from_cache as f64),
+            ("database_seconds_total", "counter", "Database time, refreshes included.", |u, _| secs(u.backend_us)),
+            ("database_saved_seconds_total", "counter", "Database time that the cache avoided.", |u, _| {
+                secs(u.saved_us)
+            }),
+            ("sent_bytes_total", "counter", "Bytes sent to clients.", |u, _| u.sent_bytes as f64),
+            ("local_cache_bytes", "gauge", "Memory used by results.", |u, _| u.local_bytes as f64),
+            ("evicted_total", "counter", "Results removed before their time to make room.", |u, _| u.evicted as f64),
+            ("shared_cache_bytes", "gauge", "Size in the shared cache, compressed.", |_, t| {
+                t.shared_bytes.load(Relaxed) as f64
+            }),
+            (
+                "shared_not_stored_total",
+                "counter",
+                "Results kept out of the shared cache because it is full.",
+                |u, _| u.not_stored as f64,
+            ),
+            ("connections_open", "gauge", "Client connections.", |_, t| t.open.load(Relaxed) as f64),
+            ("connections_refused_total", "counter", "Refused because of the quota.", |u, _| u.refused as f64),
+        ];
+        for (name, kind, help, get) in each {
+            let name = format!("user_{name}");
+            p.head(
+                &name,
+                kind,
+                &format!("By user, for the {} with the most database time. {help}", a.cfg.tenants.metrics),
+            );
+            users.iter().for_each(|(u, t)| p.line(&name, &[("user", &t.name)], get(u, t)));
+        }
+    }
 
     let mut rows: Vec<Row> = match a.cfg.stats.metrics_queries {
         0 => vec![],

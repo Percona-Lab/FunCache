@@ -59,7 +59,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     let at = if want { (e.s.expires - lead(&e.s)).max(now) } else { e.s.expires };
     e.wanted.store(want, Relaxed);
     app.sched.at(at, &e);
-    app.local.insert(e);
+    app.local.insert(&e);
 }
 
 pub async fn run(app: Arc<App>) {
@@ -168,10 +168,14 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     inc(&c.refresh);
     add(&t.refresh_us, x.us);
     add(&c.refresh_us, x.us);
+    if let Some(u) = spec.ctx.tenant.as_ref().map(|t| t.u()) {
+        add(&u.backend_us, x.us);
+        add(&u.refresh_us, x.us);
+    }
     add(&t.refresh_same, same);
     add(&c.refresh_same, same);
     if let Some(l) = lease {
-        l.store(new.s.clone());
+        l.store(new.s.clone(), spec.ctx.tenant.clone());
     }
     insert(app, new.clone(), grant.prefetch);
     flight.finish(Outcome::Done(new));

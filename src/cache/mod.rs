@@ -5,6 +5,7 @@ pub mod fdb;
 use crate::policy::Policy;
 use crate::sql::Directive;
 use crate::stats::{Digest, Stripes, add, inc, now_ms};
+use crate::tenants::Tenant;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use quick_cache::OptionsBuilder;
@@ -30,6 +31,8 @@ pub struct Ctx {
     pub replayable: bool,
     /// Counters of the server group.
     pub stats: Arc<Stripes>,
+    /// If users are tenants: the one of this session.
+    pub tenant: Option<Arc<Tenant>>,
 }
 
 /// How to run the query again, for refreshes.
@@ -85,6 +88,8 @@ pub struct Entry {
     pub key: Key,
     pub s: Stored,
     pub hits: AtomicU32,
+    /// `hits` when the quota of the tenant was enforced last.
+    seen: AtomicU32,
     pub spec: Arc<Spec>,
     /// To be refreshed before it expires, if popular.
     pub wanted: AtomicBool,
@@ -103,6 +108,10 @@ impl Drop for Entry {
         if *self.kept.get_mut() {
             t.local_entries.fetch_sub(1, Relaxed);
             t.local_bytes.fetch_sub(self.weight(), Relaxed);
+            if let Some(u) = self.spec.ctx.tenant.as_ref().map(|t| t.u()) {
+                u.local_entries.fetch_sub(1, Relaxed);
+                u.local_bytes.fetch_sub(self.weight(), Relaxed);
+            }
         }
         if !self.refreshed {
             return;
@@ -143,6 +152,7 @@ impl Entry {
             key,
             s,
             hits: AtomicU32::new(0),
+            seen: AtomicU32::new(0),
             spec,
             wanted: AtomicBool::new(false),
             refreshed,
@@ -156,7 +166,15 @@ impl Entry {
             let t = self.spec.ctx.stats.mine();
             inc(&t.local_entries);
             add(&t.local_bytes, self.weight());
+            if let Some(u) = self.spec.ctx.tenant.as_ref().map(|t| t.u()) {
+                inc(&u.local_entries);
+                add(&u.local_bytes, self.weight());
+            }
         }
+    }
+    pub fn used_since_last_look(&self) -> bool {
+        let h = self.hits.load(Relaxed);
+        self.seen.swap(h, Relaxed) != h
     }
     pub fn weight(&self) -> u64 {
         // Measured: the entry, its spec, the refresh list and the allocator take about 1000 bytes besides the payload.
@@ -217,6 +235,7 @@ impl Evictions {
     fn note(&self, e: &Entry) {
         if e.s.expires > now_ms() && !e.replaced.load(Relaxed) {
             inc(&e.spec.ctx.stats.mine().evicted);
+            e.spec.ctx.tenant.iter().for_each(|t| inc(&t.u().evicted));
             self.slot(e.key).store(Self::tag(e.key) << 32 | (e.s.expires / 1000) & 0xffff_ffff, Relaxed);
         }
     }
@@ -274,13 +293,22 @@ impl Local {
             flights: Flights::default(),
         }
     }
-    pub fn insert(&self, e: Arc<Entry>) {
+    pub fn insert(&self, e: &Arc<Entry>) {
         e.keep();
         // The cache calls on_evict for replaced results too.
         if let Some(old) = self.map.peek(&e.key) {
             old.replaced.store(true, Relaxed);
         }
-        self.map.insert(e.key, e);
+        self.map.insert(e.key, e.clone());
+        if let Some(t) = e.spec.ctx.tenant.clone() {
+            t.trim(self, e);
+        }
+    }
+    /// Remove a result before its time.
+    pub fn make_room(&self, key: &Key, created: u64) {
+        if let Some((_, e)) = self.map.remove_if(key, |x| x.s.created == created) {
+            self.evictions.note(&e);
+        }
     }
     pub fn skipped(&self, key: Key, now: u64) -> bool {
         !self.skip.is_empty() && self.skip.get(&key).is_some_and(|t| t > now)
@@ -396,6 +424,7 @@ mod tests {
             set_log: vec![],
             replayable: true,
             stats: stats.clone(),
+            tenant: None,
         };
         let digest = reg.digest(&sql, &crate::sql::scan(&sql, false));
         let spec =
@@ -410,7 +439,7 @@ mod tests {
                 client_run: now_ms(),
                 status_at: vec![],
             };
-            l.insert(Entry::new(k, s, spec.clone()));
+            l.insert(&Entry::new(k, s, spec.clone()));
         };
         // A newer result in place of an older one is no lack of space.
         (0..5).for_each(|_| put(1));

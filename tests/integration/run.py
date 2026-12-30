@@ -1054,6 +1054,82 @@ def server_groups(_):
         assert x in m, x
 
 
+@test("users1", "users2")
+def users_as_tenants(P, Q):
+    for u in ("ten_a", "ten_b", "ten_big"):
+        user(u)
+    v = table("ten")
+    r = direct(db=DB)
+    q(r, "create table ten_big (id int primary key, b mediumblob)")
+    for i in range(1, 11):
+        q(r, f"insert into ten_big values ({i}, concat({','.join(['random_bytes(1000)'] * 100)}))")
+    at = lambda u, p=P: p.connect(u, u + "-pw")
+    use = lambda p=P: {x["user"]: x for x in json.loads(p.ctl("users", "--json"))}
+
+    def until(f, what):
+        t = time.time()
+        while not f():
+            assert time.time() - t < 20, f"{what}: {use()}"
+            time.sleep(0.3)
+
+    # Connections: 2 for everyone, 3 for ten_big.
+    a, a2 = at("ten_a"), at("ten_a")
+    raises(1203, lambda: at("ten_a"))
+    raises(1045, lambda: P.connect("ten_a", "wrong"))
+    b = at("ten_b")
+    big = [at("ten_big") for _ in range(3)]
+    raises(1203, lambda: at("ten_big"))
+    [c.close() for c in big]
+    a2.close()
+    until(lambda: use()["ten_a"]["connections"] == 1 and use()["ten_big"]["connections"] == 0, "connections closed")
+    # Changing the user takes the place of the new one.
+    c = P.connector("ten_b", "ten_b-pw")
+    c.cmd_change_user("ten_a", "ten_a-pw", DB)
+    eq((use()["ten_a"]["connections"], use()["ten_b"]["connections"]), (2, 1))
+    raises(1203, lambda: at("ten_a"))
+    d = at("ten_b")
+    c2 = P.connector("ten_big", "ten_big-pw")
+    raises(1203, lambda: c2.cmd_change_user("ten_a", "ten_a-pw", DB))
+    [x.close() for x in (c, d)]
+
+    # Memory: a may have 1 MB and pushes out only its own results, the least used ones first.
+    s = f"/* sqlcache: ttl=100s */ select u from {v} where id="
+    start = use()
+    ub, ua = one(b, s + "1"), one(a, s + "2")
+    for i in range(40):
+        q(a, f"/* sqlcache: ttl=100s */ select b, {i} from ten_big where id={i % 10 + 1}")
+        eq(one(a, s + "2"), ua, "a result in constant use stays")
+    x = use()
+    assert 700_000 < x["ten_a"]["local_bytes"] <= 1 << 20 and x["ten_a"]["evicted"] >= 25, x["ten_a"]
+    more = lambda u, k: x[u][k] - start[u][k]
+    eq((x["ten_b"]["local_entries"], x["ten_b"]["evicted"], more("ten_b", "queries")), (1, 0, 1))
+    eq((more("ten_a", "queries"), more("ten_a", "from_cache")), (81, 40))
+    assert x["ten_a"]["sent_bytes"] > 4_000_000 and x["ten_a"]["database_ms"] > 0
+    eq(one(b, s + "1"), ub, "still cached")
+
+    # Shared cache: the sum is exact, known to all proxies, and stops new results at 1 MB (after compression).
+    until(lambda: use()["ten_a"]["shared_bytes"] > 1 << 20, "size in the shared cache")
+    n = one(at("ten_a", Q), "select 1")
+    until(lambda: use(Q)["ten_a"]["shared_bytes"] == use()["ten_a"]["shared_bytes"], "same size on both proxies")
+    before = use()["ten_a"]["shared_bytes"]
+    for i in range(5):
+        q(a, f"/* sqlcache: ttl=100s */ select b, 100 + {i} from ten_big where id={i + 1}")
+    eq(use()["ten_a"]["shared_not_stored"], 5)
+    small = use()["ten_b"]["shared_bytes"]
+    assert 0 < small < 1000, small
+    # Replacing a result does not count it twice, and what expires is given back.
+    for _ in range(4):
+        q(b, "/* sqlcache: ttl=4s refresh */ select b from ten_big where id=1"); time.sleep(0.2)
+    until(lambda: use()["ten_b"]["shared_bytes"] > 100_000, "stored")
+    time.sleep(6)
+    assert use()["ten_b"]["shared_bytes"] < 102_000, use()["ten_b"]
+    until(lambda: use()["ten_b"]["shared_bytes"] == small, "expired results are given back")
+    eq(use()["ten_a"]["shared_bytes"], before, "of a")
+    m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+    assert re.search(r'funcache_user_queries_total{db_cluster="default",user="ten_b"} \d+', m), "metrics"
+    assert "ten_big" in P.ctl("users") and "of 1.0 MB" in P.ctl("users"), P.ctl("users")
+
+
 CONFIGS = {
     "local": PLAIN,
     "tlsback": '[backend]\ntls = "required"\n',
@@ -1064,6 +1140,7 @@ CONFIGS = {
     "statsonly": PLAIN,
     "quiet": PLAIN + "[stats]\ntiming = false\nsample = 0\nhistory = false\nmetrics_queries = 0\n",
     "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
+    **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[tenants]\nby = "user"\n[tenants.quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[tenants.users.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},
     "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
 
@@ -1073,7 +1150,7 @@ MARIADB = "MariaDB" in one(direct(), "select version()")
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):

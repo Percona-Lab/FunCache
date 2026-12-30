@@ -9,6 +9,7 @@ use crate::policy::{Grant, InTransaction, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
 use crate::stats::{Digest, Source, add, inc, now_ms};
+use crate::tenants::Seat;
 use crate::topology::Server;
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -77,6 +78,8 @@ struct Session {
     /// To be closed as soon as the client can be expected to cope with it.
     leaving: bool,
     _at: Placed,
+    /// If users are tenants.
+    seat: Option<Seat>,
     registered: bool,
     /// For statistics: where the current answer came from, and why it could not come from the cache.
     source: Option<Source>,
@@ -250,6 +253,11 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bo
     if pooled {
         inc(&app.reg.t().pool_reused);
     }
+    let Ok(seat) = app.tenants.seat(&login.user) else {
+        inc(&app.reg.t().too_many_connections);
+        client.send(&too_many(seq.wrapping_add(1), &login.user)).await?;
+        return Ok(None);
+    };
     let ok = strip_ok(&ok);
     client.send_packet(seq.wrapping_add(1), &ok).await?;
     let (tx, jobs) = mpsc::channel(1);
@@ -284,12 +292,17 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bo
         reads,
         leaving: false,
         _at: at,
+        seat,
         registered: false,
         source: None,
         why: None,
     };
     s.rekey();
     Ok(Some(s))
+}
+
+fn too_many(seq: u8, user: &str) -> Bytes {
+    error(seq, 1203, "42000", &format!("User {user} already has the allowed number of connections (FunCache)"))
 }
 
 /// The final OK of a login; anything after the warning count is not needed.
@@ -566,6 +579,7 @@ impl Session {
                 set_log: self.set_log.iter().map(|s| s.sql.clone()).collect(),
                 replayable: can_replay(self.charset),
                 stats: self.app.reg.stripes.clone(),
+                tenant: self.seat.as_ref().map(|s| s.0.clone()),
             })
         };
         self.about.get_or_insert_with(new).clone()
@@ -626,6 +640,13 @@ impl Session {
         let mut seq = f[3];
         match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.common.rsa).await? {
             Verdict::Ok(ok) => {
+                self.seat = None;
+                let Ok(seat) = self.app.tenants.seat(&l.user) else {
+                    inc(&self.app.reg.t().too_many_connections);
+                    self.client.send(&too_many(seq.wrapping_add(1), &l.user)).await?;
+                    bail!("too many connections");
+                };
+                self.seat = seat;
                 let ok = strip_ok(&ok);
                 self.client.send_packet(seq.wrapping_add(1), &ok).await?;
                 self.status = ok_status(&ok);
@@ -763,6 +784,7 @@ impl Session {
     fn count(&mut self, d: &Digest, r: Result<(), No>) {
         let t = self.app.reg.t();
         inc(&t.queries);
+        self.seat.iter().for_each(|s| inc(&s.0.u().queries));
         inc(&d.c.calls);
         let now = now_ms();
         if d.last_seen.load(Relaxed) != now {
@@ -793,6 +815,10 @@ impl Session {
             Source::Miss
         };
         add(&t.bytes[source as usize], x.bytes);
+        if let Some(s) = &self.seat {
+            add(&s.0.u().backend_us, x.us);
+            add(&s.0.u().sent_bytes, x.bytes);
+        }
     }
 
     /// Count an answer that did not need the server.
@@ -809,6 +835,11 @@ impl Session {
         inc(one);
         add(&t.bytes[source as usize], bytes as u64);
         add(&t.saved_us, saved_us);
+        if let Some(u) = self.seat.as_ref().map(|s| s.0.u()) {
+            inc(&u.from_cache);
+            add(&u.saved_us, saved_us);
+            add(&u.sent_bytes, bytes as u64);
+        }
         add(&d.c.saved_us, saved_us);
     }
 
@@ -1008,7 +1039,7 @@ impl Session {
                         insert(&app, e.clone(), grant.prefetch);
                         flight.finish(Outcome::Done(e.clone()));
                         if let Some(l) = lease {
-                            l.store(e.s.clone());
+                            l.store(e.s.clone(), e.spec.ctx.tenant.clone());
                         }
                     }
                     // Interrupted by KILL or a time limit: says nothing about the query itself.

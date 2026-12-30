@@ -80,6 +80,7 @@ section!(Config {
     monitor: Monitor = Monitor::default(),
     reads: Reads = Reads::default(),
     quota: Quota = Quota::default(),
+    tenants: Tenants = Tenants::default(),
     /// Several server groups in one process. Without any, the settings above describe the only one.
     group: Vec<Group> = vec![],
 });
@@ -112,6 +113,7 @@ section!(Group {
     prefetch: Option<Prefetch> = None,
     policy: Policy = Policy::default(),
     quota: Quota = Quota::default(),
+    tenants: Tenants = Tenants::default(),
 });
 
 section!(Account { user: String = String::new(), password: String = String::new() });
@@ -152,6 +154,35 @@ section!(Quota {
     shared_size: Option<Size> = None,
     max_connections: Option<usize> = None,
 });
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TenantBy {
+    Group,
+    User,
+}
+
+section!(Tenants {
+    /// user: count the usage of every user, and apply quotas to each.
+    by: TenantBy = TenantBy::Group,
+    /// For every user. local_size is a limit here; no memory is set aside.
+    quota: Quota = Quota::default(),
+    /// Different values for some users.
+    users: std::collections::BTreeMap<String, Quota> = Default::default(),
+    /// Show this many users one by one in /metrics.
+    metrics: usize = 50,
+});
+
+impl Tenants {
+    pub fn quota_of(&self, user: &str) -> Quota {
+        let (d, Some(u)) = (&self.quota, self.users.get(user)) else { return self.quota.clone() };
+        Quota {
+            local_size: u.local_size.or(d.local_size),
+            shared_size: u.shared_size.or(d.shared_size),
+            max_connections: u.max_connections.or(d.max_connections),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -252,6 +283,7 @@ impl Config {
             prefetch: g.prefetch.clone().unwrap_or(self.prefetch.clone()),
             policy: g.policy.clone(),
             quota: g.quota.clone(),
+            tenants: g.tenants.clone(),
             group: vec![],
             ..self.clone()
         };
@@ -276,8 +308,9 @@ impl Config {
                 self.listen == d.listen
                     && self.cluster == d.cluster
                     && self.backend.address == d.backend.address
-                    && self.reads.listen.is_none(),
-                "with groups, set listen, name, backend and reads in each group"
+                    && self.reads.listen.is_none()
+                    && self.tenants.by == d.tenants.by,
+                "with groups, set listen, name, backend, reads and tenants in each group"
             );
         }
         let common = groups.iter().any(|g| g.quota.local_size.is_none());
@@ -285,6 +318,7 @@ impl Config {
             reserved + if common { 1 << 20 } else { 0 } <= self.cache.local_size.0.max(1 << 20) || reserved == 0,
             "the groups' quota.local_size together must fit into cache.local_size, and leave something for groups without"
         );
+        ensure!(self.cache.local_size.0 >= 1 << 20, "cache.local_size: at least 1MB");
         ensure!(self.stats.sample < 1 << 32, "stats.sample is too large");
         ensure!(self.tls.cert.is_some() == self.tls.key.is_some(), "tls: set both cert and key");
         ensure!(self.cache.max_result.0 <= 8 << 20, "cache.max_result: at most 8MB (one FoundationDB transaction)");
@@ -304,6 +338,10 @@ impl Config {
             self.prefetch.user.is_some() == self.prefetch.password.is_some(),
             "prefetch: set both user and password"
         );
+        let t = &self.tenants;
+        let q = &t.quota;
+        let none = q.local_size.is_none() && q.shared_size.is_none() && q.max_connections.is_none();
+        ensure!(t.by == TenantBy::User || none && t.users.is_empty(), "tenants: quotas for users need by = \"user\"");
         let n = self.backend.address.0.len();
         ensure!(n > 0, "backend.address: no server");
         ensure!(self.monitor.interval.0 >= 100, "monitor.interval: at least 100ms");
@@ -333,6 +371,8 @@ mod tests {
         let c: Config = toml::from_str("[admin]\nlisten = \"0.0.0.0:3380\"").unwrap();
         assert!(c.check().is_err());
         assert!(toml::from_str::<Config>("[cache]\nlocal_sise = \"1GB\"").is_err());
+        let small = |s: &str| toml::from_str::<Config>(&format!("cache.local_size = \"{s}\"")).unwrap().check();
+        assert!(small("0").is_err() && small("1000KB").is_err() && small("1MB").is_ok());
     }
     #[test]
     fn groups() {
@@ -351,5 +391,11 @@ mod tests {
         assert!(ok(&two.replace("64MB", "256MB")).unwrap_err().contains("local_size"));
         assert!(ok(&format!("listen = \":3\"\n{two}")).unwrap_err().contains("in each group"));
         assert_eq!(ok("").unwrap().groups().len(), 1);
+        assert!(ok("[tenants.quota]\nmax_connections = 5").unwrap_err().contains("by ="));
+        let t = ok(
+            "[tenants]\nby = \"user\"\n[tenants.quota]\nmax_connections = 5\n[tenants.users.x]\nlocal_size = \"1MB\"",
+        );
+        let q = t.unwrap().tenants.quota_of("x");
+        assert_eq!((q.max_connections, q.local_size.unwrap().0), (Some(5), 1 << 20));
     }
 }

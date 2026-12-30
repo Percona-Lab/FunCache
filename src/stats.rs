@@ -64,24 +64,27 @@ macro_rules! counters {
         $(#[$d])*
         #[derive(Default)]
         pub struct $live { $($(#[$m])* pub $f: $t,)* }
-        #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+        #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
         #[serde(default)]
-        pub struct $plain { $(pub $f: <$t as Count>::V,)* }
+        pub struct $plain { $(pub $f: <$t as $crate::stats::Count>::V,)* }
         impl $live {
             pub fn get(&self) -> $plain {
-                $plain { $($f: self.$f.get(),)* }
+                $plain { $($f: $crate::stats::Count::get(&self.$f),)* }
             }
         }
         impl $plain {
             pub fn plus(&self, o: &Self) -> Self {
-                $plain { $($f: <$t as Count>::plus(self.$f, o.$f),)* }
+                $plain { $($f: <$t as $crate::stats::Count>::plus(self.$f, o.$f),)* }
             }
+            #[allow(dead_code)]
             pub fn minus(&self, o: &Self) -> Self {
-                $plain { $($f: <$t as Count>::minus(self.$f, o.$f),)* }
+                $plain { $($f: <$t as $crate::stats::Count>::minus(self.$f, o.$f),)* }
             }
         }
     };
 }
+
+pub(crate) use counters;
 
 counters!(
     /// Per query pattern.
@@ -300,11 +303,16 @@ const STRIPES: usize = 16;
 #[derive(Default)]
 pub struct Stripes([Stripe; STRIPES]);
 
+/// The one of `STRIPES` sets that this thread uses.
+pub fn stripe() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static ME: StdCell<usize> = StdCell::new(NEXT.fetch_add(1, Relaxed) % STRIPES));
+    ME.get()
+}
+
 impl Stripes {
     pub fn mine(&self) -> &Stripe {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        thread_local!(static ME: StdCell<usize> = StdCell::new(NEXT.fetch_add(1, Relaxed) % STRIPES));
-        &self.0[ME.get()]
+        &self.0[stripe()]
     }
     pub fn totals(&self) -> TotalCounts {
         self.0.iter().fold(Default::default(), |a: TotalCounts, s| a.plus(&s.totals.get()))

@@ -843,8 +843,8 @@ fn why(reason: &str) -> &str {
     }
 }
 
-/// The table of `funcache groups`.
-pub fn groups_text(v: &Value) -> String {
+/// The table of `funcache groups`, or `funcache users`.
+pub fn usage_text(v: &Value, users: bool) -> String {
     let list: Vec<&Value> = v.as_array().into_iter().flatten().collect();
     let num = |r: &Value, k: &str| r[k].as_u64().unwrap_or(0);
     let total = |k: &str| list.iter().map(|r| num(r, k)).sum::<u64>();
@@ -880,6 +880,11 @@ pub fn groups_text(v: &Value) -> String {
             of(n(num(r, "connections")), r["connections_quota"].as_u64().map(n)),
             n(num(r, "connections_refused")),
         ]);
+    }
+    if users {
+        t.iter_mut().zip(std::iter::once(None).chain(list.iter().map(Some))).for_each(|(row, r)| {
+            row.insert(0, r.map_or("user", |r| r["user"].as_str().unwrap_or("")).into());
+        });
     }
     let mut o = String::new();
     table(&mut o, &t, true);

@@ -9,6 +9,7 @@ Ways to look at the same numbers:
 | `/metrics` | Prometheus, with an [example dashboard](../contrib/grafana/funcache.json) for Grafana |
 | `funcache status` | All counters as JSON |
 | `funcache groups` | [Server groups](server-groups.md#who-uses-what) side by side: load, savings, memory, storage, connections |
+| `funcache users` | The same for each user, if [users are tenants](server-groups.md#users-as-tenants) |
 | `funcache servers` | The database servers with role, lag and sessions |
 
 `report` and `queries` have `--json`. `funcache report --since 1h` looks at the last hour only, up to `24h`.
@@ -80,6 +81,7 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_server_up{server}`, `funcache_server_lag_seconds{server}`, `funcache_server_sessions{server}` | with a monitoring user |
 | `funcache_local_cache_bytes`, `funcache_local_cache_max_bytes{cache}` | groups with the same `cache` use the same space, so add up the limit with `sum(max by (instance, cache) (...))` |
 | `funcache_connections_open`, `funcache_connections_max`, `funcache_connections_refused_total` | the limit is the quota of the group, if it has one |
+| `funcache_user_*{user}` | with `tenants.by = "user"`: load, savings, memory, storage and connections of the busiest users |
 | `funcache_query_*{query}` | the query patterns with the most database time; `funcache_query_info` has their text |
 
 Query texts contain no values: these are replaced by `?`.

@@ -48,6 +48,20 @@ share_results = true
 # shared_size = "200MB"
 # max_connections = 1000
 
+[tenants]
+# user: every MySQL user is a tenant. Their usage is counted one by one, see "funcache users", and can be limited.
+by = "group"
+# Show this many users one by one in /metrics.
+metrics = 50
+# Limits for every user; none is set by default. No memory is set aside for them.
+# [tenants.quota]
+# local_size = "16MB"
+# shared_size = "100MB"
+# max_connections = 50
+# Different values for one user; the others stay as above:
+# [tenants.users.big_customer]
+# local_size = "128MB"
+
 [tls]
 # TLS towards clients: on or off. Without cert and key a self-signed certificate is made at start.
 mode = "on"
@@ -55,6 +69,7 @@ mode = "on"
 # key = "/etc/funcache/server-key.pem"
 
 [cache]
+# At least 1MB. A result that is larger than this stays out of local memory; each takes about 1 KB more than its data.
 local_size = "256MB"
 # Larger results are passed through and never cached. At most 8MB.
 max_result = "4MB"
@@ -125,7 +140,7 @@ history = true
 metrics_queries = 20
 
 # Several server groups in one proxy, each with its own port, servers, rules, results and statistics. listen, backend,
-# reads, policy and quota are then set per group; monitor and prefetch can be. Everything else is common.
+# reads, policy, quota and tenants are then set per group; monitor and prefetch can be. Everything else is common.
 # [[group]]
 # name = "shop"
 # listen = "0.0.0.0:3307"

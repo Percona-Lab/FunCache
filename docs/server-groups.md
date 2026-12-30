@@ -2,6 +2,7 @@
 
 - [One primary with replicas](#one-primary-with-replicas): FunCache finds out which server is the primary and follows it.
 - [Reading from replicas](#reading-from-replicas): a second port whose sessions go to replicas.
+- [Users as tenants](#users-as-tenants): usage and quotas for every user of a shared server.
 - [Server groups](#server-groups): one proxy, or a set of proxies with a common cache, for many databases, with quotas and
   usage per group.
 
@@ -136,7 +137,7 @@ listen = "0.0.0.0:3317"
 address = "blog-db:3306"
 ```
 
-`listen`, `backend`, `reads`, `policy` and `quota` are set per group; `monitor` and `prefetch` can be. The name is part of
+`listen`, `backend`, `reads`, `policy`, `quota` and `tenants` are set per group; `monitor` and `prefetch` can be. The name is part of
 the key of every shared result, so proxies with the same `fdb.prefix` share results between groups of the same name.
 Changing a name starts with an empty cache and no rules.
 
@@ -167,3 +168,42 @@ $ funcache groups
 This is a test workload; `shop` has quotas, `blog` has none. All counters start with the proxy and cover one proxy, except for the shared cache. `funcache -g shop report --since 1h`
 gives the details of one group. In Prometheus every metric has the group in the label `db_cluster`, and the
 [dashboard](../contrib/grafana/funcache.json) compares the groups.
+
+## Users as tenants
+
+If many customers share one server, each with an account of its own, the user can be the tenant:
+
+```toml
+[tenants]                        # in a group: [group.tenants]
+by = "user"
+
+[tenants.quota]                  # for every user; all optional
+local_size = "16MB"
+shared_size = "100MB"
+max_connections = 50
+
+[tenants.users.big_customer]     # what is not given here stays as above
+local_size = "128MB"
+```
+
+`funcache users` shows the same columns as `funcache groups`, one line per user, those with the most database time first. The metrics
+`funcache_user_*{user}` cover the `tenants.metrics` busiest ones. Users appear after their first login; new accounts need no
+work on the proxy.
+
+This can be combined with server groups. The quota of the group then applies as well, to all its users together.
+
+| | When a user reaches the quota |
+|---|---|
+| `local_size` | the user's own oldest results that nobody used lately are removed; results of others stay |
+| `shared_size` | the user's new results are kept in local memory only, until some of the stored ones expire |
+| `max_connections` | the login fails with error 1203, after the server has checked the password. Failed logins of strangers cannot use up the quota |
+
+- `local_size` is a limit for each proxy, not a reservation: quotas may add up to more than `cache.local_size`. If memory runs
+  short before a user reaches the limit, the results used most stay, whoever they belong to. Only a server group can have
+  a part for itself.
+- `shared_size` counts for all proxies together, after compression. The sum is exact, but a proxy reads it every few seconds, so a
+  user can exceed it for a short time. Results stored before `by = "user"` was set are not counted.
+- Users do not see each other's results, as always. If some share results through a user group, a result counts for the
+  one whose query produced it.
+- A tenant is a user name; `'app'@'10.%'` and `'app'@'%'` are one tenant.
+- Refreshes count for the user whose result is refreshed, also if a different account runs them.
