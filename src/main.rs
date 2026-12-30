@@ -7,6 +7,7 @@ mod admin;
 mod app;
 mod cache;
 mod config;
+mod limiter;
 mod mysql;
 mod policy;
 mod prefetch;
@@ -15,11 +16,14 @@ mod sql;
 mod stats;
 mod tenants;
 mod topology;
+mod usage;
 
 use anyhow::{Context, Result, bail};
 use app::App;
 use clap::{Args, Parser, Subcommand};
+use mysql::session::Port;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -59,6 +63,24 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What was used by hour, of each server group, or of each user if users are tenants
+    Usage {
+        /// For example 6h, 7d, 30d
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// One line per hour
+        #[arg(long)]
+        hours: bool,
+        /// Only this user
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refuse a user, and end the sessions, on all proxies. Needs tenants.by = "user"
+    Suspend { user: String },
+    /// Let a suspended user in again
+    Resume { user: String },
     /// Show the database servers with their role, lag and sessions
     Servers {
         #[arg(long)]
@@ -125,6 +147,26 @@ enum Set {
         #[arg(long)]
         hard: bool,
     },
+    /// Change the limits of a user on all proxies, at once. What is not named stays; 0 = no limit, default = as configured
+    Tenant {
+        name: String,
+        /// Local memory for each proxy, for example 64MB
+        #[arg(long)]
+        local_size: Option<String>,
+        #[arg(long)]
+        shared_size: Option<String>,
+        #[arg(long)]
+        max_connections: Option<String>,
+        /// Database time per second, for example 500ms
+        #[arg(long)]
+        database_time: Option<String>,
+        /// Unused time can be saved for this many seconds
+        #[arg(long)]
+        burst_seconds: Option<String>,
+        /// The most per second while there are savings
+        #[arg(long)]
+        burst_database_time: Option<String>,
+    },
     /// Cache a query pattern
     Query {
         id: String,
@@ -137,9 +179,19 @@ enum Set {
 
 #[derive(Subcommand)]
 enum Unset {
-    User { name: String },
-    Table { name: String },
-    Query { id: String },
+    /// Back to the configured limits
+    Tenant {
+        name: String,
+    },
+    User {
+        name: String,
+    },
+    Table {
+        name: String,
+    },
+    Query {
+        id: String,
+    },
 }
 
 #[derive(Args)]
@@ -179,12 +231,17 @@ async fn serve(cfg: config::Config) -> Result<()> {
         let name = g.cluster.clone();
         let app = Arc::new(App::new(&common, g).with_context(|| format!("server group {name}"))?);
         app.load_rules().await?;
-        for (addr, reads) in [(Some(&app.cfg.listen), false), (app.cfg.reads.listen.as_ref(), true)] {
-            let Some(addr) = addr else { continue };
-            let l = TcpListener::bind(addr).await.with_context(|| format!("listening on {addr}"))?;
-            ports.push((l, app.clone(), reads));
-        }
         groups.push(app);
+    }
+    let mut on: BTreeMap<String, Port> = Default::default();
+    for app in &groups {
+        for (addr, reads) in app.cfg.ports() {
+            on.entry(addr.into()).or_insert(Port { groups: vec![], reads }).groups.push(app.clone());
+        }
+    }
+    for (addr, port) in on {
+        let l = TcpListener::bind(&addr).await.with_context(|| format!("listening on {addr}"))?;
+        ports.push((l, Arc::new(port)));
     }
     let admin = &common.cfg.admin.listen;
     let adm = TcpListener::bind(admin).await.with_context(|| format!("listening on {admin}"))?;
@@ -207,8 +264,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
         tracing::info!("server group {}: MySQL on {}{reads}", app.cfg.cluster, app.cfg.listen);
     }
     tracing::info!("node {}, admin on {admin}", common.node);
-    for (l, app, reads) in ports {
-        tokio::spawn(accept(l, app, reads));
+    for (l, port) in ports {
+        tokio::spawn(accept(l, port));
     }
     let r = admin::router(groups.clone());
     tokio::spawn(async move { axum::serve(adm, r).await });
@@ -219,6 +276,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
     }
     tracing::info!("stopping");
     for app in &groups {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), app.account()).await;
         if let Some(s) = &app.state {
             let _ = s.forget_node(&app.node).await;
         }
@@ -226,25 +284,23 @@ async fn serve(cfg: config::Config) -> Result<()> {
     Ok(())
 }
 
-async fn accept(l: TcpListener, app: Arc<App>, reads: bool) {
+async fn accept(l: TcpListener, port: Arc<Port>) {
     loop {
         match l.accept().await {
             Ok((s, _)) => {
-                let app = app.clone();
-                stats::inc(&app.reg.t().connections);
-                stats::inc(&app.reg.open);
-                stats::inc(&app.common.open);
+                let port = port.clone();
+                let common = port.groups[0].common.clone();
+                stats::inc(&common.open);
                 tokio::spawn(async move {
                     // Counts down even if the session panics.
-                    struct Open(Arc<App>);
+                    struct Open(Arc<app::Common>);
                     impl Drop for Open {
                         fn drop(&mut self) {
-                            self.0.reg.open.fetch_sub(1, Relaxed);
-                            self.0.common.open.fetch_sub(1, Relaxed);
+                            self.0.open.fetch_sub(1, Relaxed);
                         }
                     }
-                    let open = Open(app);
-                    mysql::session::serve(open.0.clone(), s, reads).await;
+                    let _open = Open(common);
+                    mysql::session::serve(port, s).await;
                 });
             }
             Err(e) => {
@@ -296,6 +352,19 @@ fn ctl(cli: &Cli) -> Result<()> {
             print!("{}", if path == "/v1/servers" { report::servers_text(&v) } else { report::usage_text(&v, users) });
             Ok(())
         }
+        Cmd::Usage { since, hours, user, json } => {
+            let user = user.as_ref().map(|u| format!("&user={}", enc(u))).unwrap_or_default();
+            let v = call("GET", &format!("/v1/usage?since={}&hours={hours}{user}", enc(since)), None)?;
+            if *json {
+                return show(v);
+            }
+            print!("{}", report::used_text(&v));
+            Ok(())
+        }
+        Cmd::Suspend { user } | Cmd::Resume { user } => {
+            let v = if matches!(cli.cmd, Cmd::Suspend { .. }) { json!(true) } else { Value::Null };
+            done(call("PATCH", &format!("/v1/rules/tenants/{}", enc(user)), Some(json!({ "suspended": v }))))
+        }
         Cmd::Report { since, json } => {
             let format = if *json { "json" } else { "text" };
             let since = since.as_ref().map(|s| format!("&since={}", enc(s))).unwrap_or_default();
@@ -325,6 +394,35 @@ fn ctl(cli: &Cli) -> Result<()> {
             Set::Table { name, ttl, hard } => {
                 call("PUT", &format!("/v1/rules/tables/{}", enc(name)), Some(json!({ "ttl": ttl, "hard": hard })))
             }
+            Set::Tenant {
+                name,
+                local_size,
+                shared_size,
+                max_connections,
+                database_time,
+                burst_seconds,
+                burst_database_time,
+            } => {
+                let mut b = serde_json::Map::new();
+                for (k, v, number) in [
+                    ("local_size", local_size, false),
+                    ("shared_size", shared_size, false),
+                    ("max_connections", max_connections, true),
+                    ("database_time", database_time, false),
+                    ("burst_seconds", burst_seconds, true),
+                    ("burst_database_time", burst_database_time, false),
+                ] {
+                    let Some(v) = v else { continue };
+                    let v = match v.as_str() {
+                        "default" => Value::Null,
+                        v if number => json!(v.parse::<u64>().with_context(|| format!("{k}: not a number: {v}"))?),
+                        v => json!(v),
+                    };
+                    b.insert(k.into(), v);
+                }
+                anyhow::ensure!(!b.is_empty(), "say which limit to change, see --help");
+                call("PATCH", &format!("/v1/rules/tenants/{}", enc(name)), Some(Value::Object(b)))
+            }
             Set::Query { id, ttl, prefetch } => call(
                 "PUT",
                 &format!("/v1/rules/queries/{}", enc(id)),
@@ -332,6 +430,7 @@ fn ctl(cli: &Cli) -> Result<()> {
             ),
         }),
         Cmd::Unset(u) => done(match u {
+            Unset::Tenant { name } => call("DELETE", &format!("/v1/rules/tenants/{}", enc(name)), None),
             Unset::User { name } => call("DELETE", &format!("/v1/rules/users/{}", enc(name)), None),
             Unset::Table { name } => call("DELETE", &format!("/v1/rules/tables/{}", enc(name)), None),
             Unset::Query { id } => call("DELETE", &format!("/v1/rules/queries/{}", enc(id)), None),

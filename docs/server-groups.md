@@ -143,18 +143,67 @@ Changing a name starts with an empty cache and no rules.
 
 Commands for one group take `--server-group shop` (`-g`), or the environment variable `FUNCACHE_SERVER_GROUP`.
 
+### Users instead of ports
+
+Groups can share a port. The name of the user then decides which group a session belongs to, so that there can be many databases
+behind one address:
+
+```toml
+[[group]]
+name = "shop"
+listen = "0.0.0.0:3307"          # for everyone who is not named below
+[group.backend]
+address = "shop-db:3306"
+
+[[group]]
+name = "blog"
+listen = "0.0.0.0:3307"          # the same port
+users = ["blog", "blog_admin"]
+[group.backend]
+address = "blog-db:3306"
+```
+
+- At most one group of a port can be without `users`. If all have them, other users are refused with error 1045.
+- A client learns the version of the server before it says who it is. It is that of the group without `users`. So put only
+  servers of the same kind on one port: not MySQL together with MariaDB.
+- `reads.listen` can be shared in the same way.
+- Changing the user on an open connection works within a group. For a user of another group, the client must connect again.
+
 ### Quotas
 
-All are optional.
+All are optional; 0 is the same as none.
 
 | | With | Without |
 |---|---|---|
 | `local_size` | a part of `cache.local_size` for this group alone. It cannot push out results of others, nor they its own | the groups share what is left. The results used most stay, whoever they belong to |
 | `shared_size` | when the group's results in FoundationDB reach it, no new ones are stored until some expire | only the limit for all, `fdb.max_size` |
 | `max_connections` | further clients get "Too many connections" | only the limit for all, `max_connections` |
+| `database_time` | queries wait when it is used up, see below | no limit |
 
-FoundationDB estimates sizes, and the proxies look every few seconds, so `shared_size` can be exceeded for a short time.
-There is no quota for CPU time or for the load on the database: `max_connections` is the closest.
+`shared_size`, `max_connections` and `database_time` are for all proxies together that use the same FoundationDB; without it, for each proxy. FoundationDB
+estimates sizes, and the proxies look at sizes and count connections every few seconds, so these two can be exceeded for a short time.
+
+### Database time
+
+`database_time` limits the load that a group or user puts on the database. **Answers from the cache cost nothing and never wait.** This is also the way to
+give customers a reason to cache.
+
+```toml
+[group.quota]
+database_time = "500ms"          # per second: on average, half a query is running all the time
+burst_database_time = "2s"       # the most per second while there are savings; default: 4 times database_time
+burst_seconds = 900              # time that is not used is saved, up to what is earned in 900 s
+```
+
+It works like the CPU credits of Amazon's T2 machines: the group earns 500 ms every second and saves what it does not use, here up to 7.5
+minutes. New ones start with full savings. With savings it can use up to 2 s per second, that is, two queries at a time; without, what it earns.
+
+- A query starts if there is any time left and is never stopped. If it takes more than there is, the next ones wait until that is earned.
+- Statements in a transaction or with locked tables do not wait, since others may be waiting for their locks. What they use counts.
+  `COMMIT`, `SET`, `SHOW` and the like do not wait either.
+- Refreshes count, and stop while there is nothing left.
+- The time is what the proxy measures, from sending the query to the end of the result. It includes waiting for locks and a slow client.
+- While FoundationDB is not available, each proxy applies the limit alone.
 
 ### Who uses what
 
@@ -166,7 +215,7 @@ $ funcache groups
 ```
 
 This is a test workload; `shop` has quotas, `blog` has none. All counters start with the proxy and cover one proxy, except for the shared cache. `funcache -g shop report --since 1h`
-gives the details of one group. In Prometheus every metric has the group in the label `db_cluster`, and the
+gives the details of one group. With a limit of database time there are three more columns: the limit, what is saved up, and how long queries have waited. In Prometheus every metric has the group in the label `db_cluster`, and the
 [dashboard](../contrib/grafana/funcache.json) compares the groups.
 
 ## Users as tenants
@@ -186,6 +235,18 @@ max_connections = 50
 local_size = "128MB"
 ```
 
+**Limits can be changed while running**, on all proxies at once:
+
+```bash
+funcache set tenant big_customer --max-connections 200 --database-time 1s   # the other limits stay
+funcache set tenant big_customer --max-connections default                  # as configured; 0 = no limit
+funcache unset tenant big_customer                                          # everything as configured
+funcache suspend big_customer                                               # ends the sessions, refuses logins
+funcache resume big_customer
+```
+
+These changes are kept with the rules: in FoundationDB, or in `policy.file`. `funcache rules` lists them.
+
 `funcache users` shows the same columns as `funcache groups`, one line per user, those with the most database time first. The metrics
 `funcache_user_*{user}` cover the `tenants.metrics` busiest ones. Users appear after their first login; new accounts need no
 work on the proxy.
@@ -196,6 +257,7 @@ This can be combined with server groups. The quota of the group then applies as 
 |---|---|
 | `local_size` | the user's own oldest results that nobody used lately are removed; results of others stay |
 | `shared_size` | the user's new results are kept in local memory only, until some of the stored ones expire |
+| `database_time` | queries that need the database wait, see [above](#database-time) |
 | `max_connections` | the login fails with error 1203, after the server has checked the password. Failed logins of strangers cannot use up the quota |
 
 - `local_size` is a limit for each proxy, not a reservation: quotas may add up to more than `cache.local_size`. If memory runs
@@ -207,3 +269,17 @@ This can be combined with server groups. The quota of the group then applies as 
   one whose query produced it.
 - A tenant is a user name; `'app'@'10.%'` and `'app'@'%'` are one tenant.
 - Refreshes count for the user whose result is refreshed, also if a different account runs them.
+- A user that shares results with others through a user group may have to wait for a query that another one of them is waiting to run.
+- To give users servers of their own, use [groups on one port](#users-instead-of-ports).
+
+## Usage by hour
+
+```
+$ funcache usage --since 30d
+$ funcache usage --since 24h --hours --user big_customer
+```
+
+This adds up all proxies and survives their restart. There is a line per server group, or per user if users are tenants: queries, share from the cache, database
+time, time saved, bytes sent, time that queries waited, and the highest size in the shared cache and number of connections. `--json` is for billing and
+the like; hours are in UTC. The records are kept for 400 days in FoundationDB. Without it, each proxy remembers its own last 48 hours.
+Proxies add to them every 10 seconds. If one is killed, its last seconds are missing.

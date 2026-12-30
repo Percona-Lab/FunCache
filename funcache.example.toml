@@ -53,11 +53,15 @@ share_results = true
 by = "group"
 # Show this many users one by one in /metrics.
 metrics = 50
-# Limits for every user; none is set by default. No memory is set aside for them.
+# Limits for every user; none is set by default. No memory is set aside for them. They can also be changed while
+# running: funcache set tenant NAME ...
 # [tenants.quota]
 # local_size = "16MB"
 # shared_size = "100MB"
 # max_connections = 50
+# database_time = "200ms"        # per second. Queries wait when it is used up; answers from the cache are free.
+# burst_seconds = 900            # unused time can be saved, up to what is earned in this time
+# burst_database_time = "800ms"  # the most per second while there are savings; default: 4 times database_time
 # Different values for one user; the others stay as above:
 # [tenants.users.big_customer]
 # local_size = "128MB"
@@ -150,9 +154,12 @@ metrics_queries = 20
 # listen = "0.0.0.0:3308"
 # [group.quota]
 # local_size = "128MB"
+# max_connections = 2000
+# database_time = "2s"
 #
 # [[group]]
 # name = "blog"
-# listen = "0.0.0.0:3317"
+# listen = "0.0.0.0:3317"        # or the port of another group, with
+# users = ["blog"]               # these users only
 # [group.backend]
 # address = "blog-db:3306"

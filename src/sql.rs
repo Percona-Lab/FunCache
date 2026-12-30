@@ -75,6 +75,7 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
         "" | "s" | "sec" => 1000.0,
         "m" | "min" => 60_000.0,
         "h" => 3_600_000.0,
+        "d" => 86_400_000.0,
         _ => return None,
     };
     Some((v * mult) as u64)

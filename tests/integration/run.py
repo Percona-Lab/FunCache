@@ -1005,8 +1005,12 @@ def server_groups(_):
     P.ctl("-g", "a", "flush", "--all")
     ne(one(a, s), ua, "flushed"); eq(one(b, s), ub, "not flushed")
 
-    # Connections: the quota of b does not touch a.
-    more = [at(P, P.port_b) for _ in range(2)]
+    # Connections: the quota of b does not touch a, and counts those of the other proxy after a few seconds.
+    more = [at(P, P.port_b)]
+    t = time.time()
+    while use()["b"]["connections_elsewhere"] != 1:
+        assert time.time() - t < 10, use()["b"]
+        time.sleep(0.2)
     raises(1040, lambda: at(P, P.port_b))
     at(P, P.port).close()
     [c.close() for c in more]
@@ -1027,6 +1031,7 @@ def server_groups(_):
     eq(one(b, s), ub, "still cached")
     eq((g["a"]["local_quota_bytes"], g["b"]["local_quota_bytes"], g["b"]["local_max_bytes"]), (8 << 20, None, 32 << 20))
     eq((g["b"]["connections_refused"], g["b"]["connections"], g["b"]["connections_quota"]), (1, 1, 3))
+    b2.close()
     assert g["a"]["sent_bytes"] > 80 * 250000 and g["a"]["database_ms"] > 0
     full = lambda n: json.loads(P.ctl("-g", n, "status"))["shared_cache"]["full"]
     t = time.time()
@@ -1130,6 +1135,162 @@ def users_as_tenants(P, Q):
     assert "ten_big" in P.ctl("users") and "of 1.0 MB" in P.ctl("users"), P.ctl("users")
 
 
+def until(f, what, limit=20):
+    t = time.time()
+    while not f():
+        assert time.time() - t < limit, what
+        time.sleep(0.2)
+
+
+@test("rates1", "rates2")
+def limits_while_running(P, Q):
+    for u in ("lim_a", "lim_b"):
+        user(u)
+    v = table("lim")
+    at = lambda u, p=P: p.connect(u, u + "-pw")
+    use = lambda p=P: {x["user"]: x for x in json.loads(p.ctl("users", "--json"))}
+    rules = lambda p=P: json.loads(p.ctl("rules"))["rules"].get("tenants", {})
+    a, b, aq = at("lim_a"), at("lim_b"), at("lim_a", Q)
+
+    # Limits change on all proxies, one by one; "default" takes one back.
+    P.ctl("set", "tenant", "lim_a", "--max-connections", "3", "--local-size", "2MB")
+    P.ctl("set", "tenant", "lim_a", "--local-size", "default")
+    eq(rules(), {"lim_a": {"max_connections": 3}})
+    until(lambda: use(Q)["lim_a"]["connections_quota"] == 3, "limit known to the other proxy", 5)
+    until(lambda: use()["lim_a"]["connections_elsewhere"] == 1, "connections of the other proxy", 10)
+    more = at("lim_a")
+    raises(1203, lambda: at("lim_a"))
+    more.close()
+    code, err = P.ctl("set", "tenant", "lim_a", "--database-time", "1ms", ok=False)
+    assert code and "at least 10ms" in err, err
+    code, err = P.ctl("set", "tenant", "lim_a", ok=False)
+    assert code and "which limit" in err, err
+
+    # Database time: 200 ms per second and 400 ms saved, for both proxies together.
+    P.ctl("set", "tenant", "lim_a", "--database-time", "200ms", "--burst-seconds", "2", "--max-connections", "0")
+    until(lambda: use(Q)["lim_a"]["limit"] and use()["lim_a"]["limit"], "limit known", 5)
+    cached = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
+    one(a, cached)
+    cs = [(at("lim_a", p), at("lim_b", p)) for p in (P, Q) for _ in range(4)]
+    before = [use(p)["lim_a"]["database_ms"] for p in (P, Q)]
+    fast, done = [], threading.Event()
+    def slow(i):
+        end = time.time() + 5
+        while time.time() < end:
+            q(cs[i][0], "select sleep(0.05), %d" % i)
+    def hits():
+        while not done.is_set():
+            t = time.time(); one(a, cached); fast.append(time.time() - t); time.sleep(0.01)
+    def other():
+        t = time.time()
+        for _ in range(20):
+            q(b, "select sleep(0.02)")
+        return time.time() - t
+    with cf.ThreadPoolExecutor(2) as x:
+        h, o = x.submit(hits), x.submit(other)
+        t = time.time(); parallel(8, slow); took = time.time() - t
+        done.set(); h.result()
+        assert o.result() < 1.5, "the limit of one user slows down another"
+    used = sum(use(p)["lim_a"]["database_ms"] for p in (P, Q)) - sum(before)
+    want = 400 + 200 * took
+    assert 0.6 * want < used < 1.4 * want + 100, f"used {used} ms in {took:.1f} s, expected about {want:.0f}"
+    assert sorted(fast)[len(fast) * 9 // 10] < 0.02, "answers from the cache wait"
+    x = use()["lim_a"]["limit"]
+    assert x["waited"] > 3 and x["waited_ms"] > 5000 and x["saved_up_ms"] < 200, x
+    # In a transaction nothing waits, since it may hold locks. What it uses counts.
+    q(a, "set autocommit=0"); one(a, f"select count(*) from {v}")
+    t = time.time()
+    for _ in range(10):
+        q(a, "select sleep(0.05)")
+    assert time.time() - t < 0.9, "waited in a transaction"
+    t = time.time()
+    q(a, "commit"); q(a, "set autocommit=1")
+    assert time.time() - t < 0.1, "commit waited"
+    one(a, "select 1"); assert time.time() - t > 0.7, "the debt of the transaction is forgotten"
+    for text in ("time limit", "200 ms/s", "saved up"):
+        assert text in P.ctl("users"), P.ctl("users")
+    m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+    assert re.search(r'funcache_user_limit_wait_seconds_total{db_cluster="default",user="lim_a"} [1-9]', m), "metrics"
+    P.ctl("unset", "tenant", "lim_a")
+    until(lambda: use()["lim_a"]["limit"] is None, "limit removed", 5)
+    t = time.time(); [q(a, "select sleep(0.05)") for _ in range(10)]
+    assert time.time() - t < 0.9, "still limited"
+
+    # Suspended: the sessions end everywhere, others stay, and new ones are refused.
+    Q.ctl("suspend", "lim_a")
+    def gone(c):
+        try:
+            one(c, "select 1"); return False
+        except pymysql.err.MySQLError:
+            return True
+    until(lambda: gone(a) and gone(aq), "sessions of a suspended user end", 5)
+    eq(one(b, "select 1"), 1)
+    raises(3118, lambda: at("lim_a"))
+    raises(1045, lambda: P.connect("lim_a", "wrong"))
+    assert "suspended" in P.ctl("users")
+    P.ctl("resume", "lim_a")
+    eq((one(at("lim_a"), "select 1"), rules()), (1, {}))
+
+    # Usage by hour: from both proxies, exact, and still there after a restart.
+    total = lambda: {x["user"]: x for x in json.loads(P.ctl("usage", "--since", "2h", "--json"))}
+    Q.ctl("usage")
+    x, y = total(), [use(p) for p in (P, Q)]
+    for u in ("lim_a", "lim_b"):
+        eq(x[u]["queries"], sum(z[u]["queries"] for z in y), u)
+    assert x["lim_a"]["max_connections"] >= 9 and x["lim_a"]["waited_ms"] > 5000, x
+    P.p.send_signal(signal.SIGTERM); P.p.wait(10); P.start()
+    time.sleep(1)
+    for u in ("lim_a", "lim_b"):
+        eq(total()[u]["queries"], x[u]["queries"], "after a restart")
+    text = P.ctl("usage", "--hours", "--user", "lim_b")
+    assert re.search(r"20\d\d-\d\d-\d\d \d\d:00 +lim_b", text) and "lim_a" not in text, text
+
+
+@test("local")
+def shared_port(_):
+    """Two groups on one port: the user decides."""
+    p = Proxy.__new__(Proxy)
+    p.name, p.port, p.admin = "sameport", free_port(), free_port()
+    p.log, p.conf = f"{TMP}/sameport.log", f"{TMP}/sameport.toml"
+    user("port_b")
+    dead = free_port()
+    one_group = lambda name, addr, more="": (f'[[group]]\nname = "{name}"\nlisten = "127.0.0.1:{p.port}"\n{more}'
+        f'[group.backend]\naddress = "{addr}"\ntls = "disabled"\nconnect_timeout = "1s"\n')
+    def conf(*groups):
+        with open(p.conf, "w") as f:
+            f.write(f'threads = 2\n[admin]\nlisten = "127.0.0.1:{p.admin}"\n' + "".join(groups))
+    here = f"{HOST}:{PORT}"
+    conf(one_group("rest", here), one_group("b", here, 'users = ["port_b"]\n') + "[group.quota]\nmax_connections = 1\n",
+         one_group("away", f"127.0.0.1:{dead}", 'users = ["port_away"]\n'))
+    p.start()
+    v = table("sp")
+    a, b = p.connect(), p.connect("port_b", "port_b-pw")
+    s = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
+    ne(one(a, s), one(b, s)); eq(one(b, s), one(b, s))
+    use = {g["server_group"]: g for g in json.loads(p.ctl("groups", "--json"))}
+    eq([(use[g]["queries"], use[g]["connections"]) for g in ("rest", "b", "away")], [(2, 1), (4, 1), (0, 0)])  # each driver sends SET AUTOCOMMIT
+    raises(1040, lambda: p.connect("port_b", "port_b-pw"))
+    raises(1105, lambda: p.connect("port_away", "x"))
+    raises(1045, lambda: p.connect("nobody", "x"))
+    # With TLS too, and with a driver in Python and in C.
+    b.close(); time.sleep(0.1)
+    b = p.connector("port_b", "port_b-pw", ssl_disabled=False)
+    k = b.cursor(); k.execute("select 1"); eq(k.fetchall(), [(1,)])
+    # Another user of the same group is fine, one of another group needs another connection.
+    c = p.connector()
+    raises(1045, lambda: c.cmd_change_user("port_b", "port_b-pw", DB))
+    use = {g["server_group"]: g for g in json.loads(p.ctl("groups", "--json"))}
+    eq(use["b"]["connections"], 1)
+    p.p.terminate(); p.p.wait(10)
+
+    # Without a group for everyone else, others stay outside.
+    conf(one_group("b", here, 'users = ["port_b"]\n'))
+    p.start()
+    eq(one(p.connect("port_b", "port_b-pw"), "select 1"), 1)
+    raises(1045, lambda: p.connect())
+    p.p.terminate(); p.p.wait(10)
+
+
 CONFIGS = {
     "local": PLAIN,
     "tlsback": '[backend]\ntls = "required"\n',
@@ -1141,6 +1302,7 @@ CONFIGS = {
     "quiet": PLAIN + "[stats]\ntiming = false\nsample = 0\nhistory = false\nmetrics_queries = 0\n",
     "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
     **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[tenants]\nby = "user"\n[tenants.quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[tenants.users.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},
+    **{k: PLAIN + FD + '[tenants]\nby = "user"\n' for k in ("rates1", "rates2")},
     "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
 
@@ -1150,7 +1312,7 @@ MARIADB = "MariaDB" in one(direct(), "select version()")
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):

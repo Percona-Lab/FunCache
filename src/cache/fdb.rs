@@ -6,11 +6,16 @@
 //!   x/<bucket u64><key16>  expiry index, swept in the background
 //!   s/r/{u,t,q}/<name>     rules        s/f/{a,t/..,q/..}  flush times
 //!   s/v                    version, watched by all proxies
+//!   s/b/{g,u/<user>}       saved database time     s/t/<node>  its connections by user
+//!   s/h/<hour><user>       usage: sums; s/m/{s,c}/<hour><user>: highest shared size and connections
 //!   s/n/<node>             proxies      s/q/<node>/<digest> their statistics
 
 use super::{Key, Stored};
+use crate::limiter::{Rate, Savings};
 use crate::policy::{Change, Flushes, Rules};
+use crate::usage::{Hours, Used};
 use anyhow::Result;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -66,6 +71,21 @@ mod stub {
         pub async fn load(&self) -> Result<(Rules, Flushes, u64, Changed)> {
             match *self {}
         }
+        pub async fn draw(&self, _: &str, _: i64, _: &Rate) -> Result<(Savings, i64)> {
+            match *self {}
+        }
+        pub async fn connections(&self, _: &str, _: &HashMap<String, u64>) -> Result<HashMap<String, u64>> {
+            match *self {}
+        }
+        pub async fn add_usage(&self, _: &[(&(u32, String), &Used)]) -> Result<()> {
+            match *self {}
+        }
+        pub async fn usage(&self, _: u32) -> Result<Hours> {
+            match *self {}
+        }
+        pub async fn forget_usage(&self, _: u32) -> Result<()> {
+            match *self {}
+        }
         pub async fn change(&self, _: &[Change]) -> Result<()> {
             match *self {}
         }
@@ -89,6 +109,7 @@ pub use real::Fdb;
 #[cfg(feature = "fdb")]
 mod real {
     use super::*;
+    use crate::config::Quota;
     use crate::policy::{MAX_TTL_MS, QueryRule, TableRule, UserRule};
     use crate::stats::now_ms;
     use anyhow::Context;
@@ -347,6 +368,92 @@ mod real {
             })
         }
 
+        /// Take up to `want` of a tenant's database time.
+        pub async fn draw(&self, name: &str, want: i64, r: &Rate) -> Result<(Savings, i64)> {
+            let k = self.k("s/b/", name.as_bytes());
+            retry!(self, tr, {
+                let old = tr.get(&k, false).await?.and_then(|v| postcard::from_bytes(&v).ok());
+                let (s, got) = Savings::draw(old, now_ms(), want, r);
+                tr.set(&k, &postcard::to_stdvec(&s).unwrap_or_default());
+                Ok((s, got))
+            })
+        }
+
+        /// Tell the others how many connections each user has here, and add up theirs.
+        pub async fn connections(&self, node: &str, mine: &HashMap<String, u64>) -> Result<HashMap<String, u64>> {
+            let v = serde_json::to_vec(&(now_ms(), mine))?;
+            let k = self.k("s/t/", node.as_bytes());
+            let rows = retry!(self, tr, {
+                tr.set(&k, &v);
+                self.range(&tr, self.k("s/t/", b""), self.k("s/t0", b""), 0).await
+            })?;
+            let mut sum = HashMap::new();
+            for (_, v) in rows.iter().filter(|(x, _)| *x != k) {
+                let Ok((at, theirs)) = serde_json::from_slice::<(u64, HashMap<String, u64>)>(v) else { continue };
+                if at + 15_000 > now_ms() {
+                    theirs.into_iter().for_each(|(u, n)| *sum.entry(u).or_default() += n);
+                }
+            }
+            Ok(sum)
+        }
+
+        fn hour(&self, kind: &str, hour: u32, name: &str) -> Vec<u8> {
+            self.k(kind, &[&hour.to_be_bytes(), name.as_bytes()].concat())
+        }
+        pub async fn add_usage(&self, rows: &[(&(u32, String), &Used)]) -> Result<()> {
+            retry!(self, tr, {
+                for ((h, name), u) in rows {
+                    // One long number: no field overflows into the next.
+                    let sums: Vec<u8> = u.sums.iter().flat_map(|n| n.to_le_bytes()).collect();
+                    tr.atomic_op(&self.hour("s/h/", *h, name), &sums, MutationType::Add);
+                    for (kind, n) in [("s/m/s/", u.shared_bytes), ("s/m/c/", u.connections)] {
+                        if n > 0 {
+                            tr.atomic_op(&self.hour(kind, *h, name), &n.to_le_bytes(), MutationType::Max);
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }
+        pub async fn usage(&self, from: u32) -> Result<Hours> {
+            let mut out = Hours::new();
+            for kind in ["s/h/", "s/m/s/", "s/m/c/"] {
+                let base = self.k(kind, b"").len();
+                let (mut b, e) = (self.hour(kind, from, ""), self.hour(kind, u32::MAX, ""));
+                // In parts, each within the time limit of a transaction.
+                loop {
+                    let rows = retry!(self, tr, self.range(&tr, b.clone(), e.clone(), 10_000).await)?;
+                    for (k, v) in &rows {
+                        let Some((h, name)) = k[base..].split_first_chunk::<4>() else { continue };
+                        let n =
+                            |i: usize| v.get(8 * i..8 * i + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+                        let u = out
+                            .entry((u32::from_be_bytes(*h), String::from_utf8_lossy(name).into_owned()))
+                            .or_default();
+                        match kind {
+                            "s/h/" => u.sums = std::array::from_fn(n),
+                            "s/m/s/" => u.shared_bytes = n(0),
+                            _ => u.connections = n(0),
+                        }
+                    }
+                    if rows.len() < 10_000 {
+                        break;
+                    }
+                    b = [&rows[rows.len() - 1].0[..], &[0]].concat();
+                }
+            }
+            Ok(out)
+        }
+        /// Remove the hours before this one.
+        pub async fn forget_usage(&self, before: u32) -> Result<()> {
+            retry!(self, tr, {
+                for kind in ["s/h/", "s/m/s/", "s/m/c/"] {
+                    tr.clear_range(&self.k(kind, b""), &self.hour(kind, before, ""));
+                }
+                Ok(())
+            })
+        }
+
         /// Approximate bytes used by cached results.
         pub async fn size(&self) -> Result<u64> {
             let tr = self.trx()?;
@@ -405,6 +512,7 @@ mod real {
                         ("r/t/", n) => {
                             serde_json::from_slice::<TableRule>(&v).map(|x| drop(r.tables.insert(n.into(), x)))
                         }
+                        ("r/n/", n) => serde_json::from_slice::<Quota>(&v).map(|x| drop(r.tenants.insert(n.into(), x))),
                         (_, n) => serde_json::from_slice::<QueryRule>(&v).map(|x| drop(r.queries.insert(n.into(), x))),
                     };
                     if let Err(e) = ok {
@@ -439,6 +547,7 @@ mod real {
                         Change::User(n, v) => (format!("r/u/{n}"), v.as_ref().map(serde_json::to_vec)),
                         Change::Table(n, v) => (format!("r/t/{n}"), v.as_ref().map(serde_json::to_vec)),
                         Change::Query(n, v) => (format!("r/q/{n}"), v.as_ref().map(serde_json::to_vec)),
+                        Change::Tenant(n, v) => (format!("r/n/{n}"), v.as_ref().map(serde_json::to_vec)),
                         Change::FlushAll => ("f/a".into(), Some(Ok(now.to_be_bytes().to_vec()))),
                         Change::FlushTable(n) => (format!("f/t/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
                         Change::FlushQuery(n) => (format!("f/q/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
@@ -483,6 +592,7 @@ mod real {
         pub async fn forget_node(&self, node: &str) -> Result<()> {
             retry!(self, tr, {
                 tr.clear(&self.k("s/n/", node.as_bytes()));
+                tr.clear(&self.k("s/t/", node.as_bytes()));
                 tr.clear_range(
                     &self.k("s/q/", format!("{node}/").as_bytes()),
                     &self.k("s/q/", format!("{node}0").as_bytes()),

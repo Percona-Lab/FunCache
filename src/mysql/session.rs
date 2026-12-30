@@ -1,7 +1,7 @@
 //! One client connection and its server connection.
 
 use super::auth::{Login, Verdict, relay};
-use super::backend::{BackConn, Exec, Want, can_replay, effective, exchange, rerun};
+use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, exchange, rerun};
 use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, exact, wait};
@@ -9,7 +9,7 @@ use crate::policy::{Grant, InTransaction, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
 use crate::stats::{Digest, Source, add, inc, now_ms};
-use crate::tenants::Seat;
+use crate::tenants::{Refused, Seat};
 use crate::topology::Server;
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -40,6 +40,7 @@ struct Plan {
 
 struct Session {
     app: Arc<App>,
+    port: Arc<Port>,
     client: Conn,
     back: BackConn,
     login: Login,
@@ -80,6 +81,9 @@ struct Session {
     _at: Placed,
     /// If users are tenants.
     seat: Option<Seat>,
+    _member: Member,
+    /// Database time taken from the limits for the query that comes next, in microseconds.
+    guess: u64,
     registered: bool,
     /// For statistics: where the current answer came from, and why it could not come from the cache.
     source: Option<Source>,
@@ -109,17 +113,96 @@ impl Drop for Placed {
     }
 }
 
-/// `reads`: the client wants to read from replicas.
-pub async fn serve(app: Arc<App>, tcp: TcpStream, reads: bool) {
+/// Counts a session for its server group.
+struct Member(Arc<App>);
+impl Member {
+    fn new(app: Arc<App>) -> Self {
+        inc(&app.reg.t().connections);
+        inc(&app.reg.open);
+        Member(app)
+    }
+    /// Too many, this one included?
+    fn full(&self) -> bool {
+        let r = &self.0;
+        let n = r.reg.open.load(Relaxed) + r.elsewhere.load(Relaxed);
+        r.reg.open.load(Relaxed) > r.cfg.max_connections as u64
+            || r.cfg.quota.max_connections.is_some_and(|m| n > m as u64)
+    }
+}
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.0.reg.open.fetch_sub(1, Relaxed);
+    }
+}
+
+/// An address that clients connect to.
+pub struct Port {
+    /// Usually one. With several, the user decides.
+    pub groups: Vec<Arc<App>>,
+    /// Clients that connect here want to read from replicas.
+    pub reads: bool,
+}
+
+impl Port {
+    /// The group, if it does not depend on the user.
+    fn only(&self) -> Option<&Arc<App>> {
+        self.groups.first().filter(|a| self.groups.len() == 1 && a.cfg.users.is_empty())
+    }
+    fn group_of(&self, user: &str) -> Option<&Arc<App>> {
+        let named = |a: &&Arc<App>| a.cfg.users.iter().any(|u| u == user);
+        self.groups.iter().find(named).or_else(|| self.groups.iter().find(|a| a.cfg.users.is_empty()))
+    }
+    /// What to say to a client before it is known who it is: only what the servers of all groups can do.
+    async fn greeting(&self) -> Option<ServerInfo> {
+        let known = |a: &Arc<App>| -> Vec<Arc<ServerInfo>> {
+            a.backend.servers.servers.load().iter().filter_map(|s| s.info.load_full()).collect()
+        };
+        // The group for everyone else sets the version.
+        let mut groups: Vec<_> = self.groups.iter().collect();
+        groups.sort_by_key(|a| !a.cfg.users.is_empty());
+        let mut all: Vec<_> = groups.iter().flat_map(|a| known(a)).collect();
+        if all.is_empty() {
+            let reads = self.reads;
+            let ask = |a: &Arc<App>| {
+                let a = a.clone();
+                Box::pin(async move { place(&a, reads, &mut vec![]).await })
+            };
+            let ask: Vec<_> = groups.iter().map(|a| ask(a)).collect();
+            all.push(futures_util::future::select_ok(ask).await.ok()?.0.1);
+        }
+        let mut i = ServerInfo::clone(&all[0]);
+        i.caps = all.iter().fold(i.caps, |c, o| c & o.caps);
+        Some(i)
+    }
+}
+
+/// Find a server for a new session.
+async fn place(app: &Arc<App>, reads: bool, tried: &mut Vec<Arc<Server>>) -> Result<(Placed, Arc<ServerInfo>)> {
+    loop {
+        let s = app.backend.choose(reads, app.cfg.reads.fallback, tried).await?;
+        match app.backend.info(&s).await {
+            Ok(i) => return Ok((Placed::new(s), i)),
+            Err(e) if reads && tried.len() < 3 && app.backend.servers.monitored() => {
+                tracing::warn!("{e:#}");
+                tried.push(s);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub async fn serve(port: Arc<Port>, tcp: TcpStream) {
     let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let id = app.common.conn_id();
-    let login = tokio::time::timeout(Duration::from_secs(30), accept(&app, Conn::new(tcp), &peer, id, reads)).await;
+    let id = port.groups[0].common.conn_id();
+    let login = tokio::time::timeout(Duration::from_secs(30), accept(&port, Conn::new(tcp), &peer, id)).await;
     match login {
         Ok(Ok(Some(mut s))) => {
+            let (app, reads) = (s.app.clone(), port.reads);
             let cut = Arc::new(Notify::new());
             let open = Open {
                 id: s.back.id,
                 server: s.back.server.clone(),
+                user: s.login.user.clone().into(),
                 reads,
                 to: s.handle.jobs.clone(),
                 wrong_since: AtomicU64::new(0),
@@ -129,6 +212,9 @@ pub async fn serve(app: Arc<App>, tcp: TcpStream, reads: bool) {
             app.conn_ids.insert(id, open);
             // The servers may have changed during the login.
             s.leaving = app.conn_ids.get(&id).is_some_and(|o| !app.right_server(&o));
+            if app.tenants.suspended(&s.login.user) {
+                cut.notify_one();
+            }
             let r = tokio::select! {
                 r = s.run() => r,
                 _ = cut.notified() => Err(anyhow::anyhow!("the server is gone")),
@@ -153,34 +239,38 @@ pub async fn serve(app: Arc<App>, tcp: TcpStream, reads: bool) {
     }
 }
 
-async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bool) -> Result<Option<Session>> {
-    let full = |open: &AtomicU64, max: usize| open.load(Relaxed) > max as u64;
-    if full(&app.common.open, app.cfg.max_connections)
-        || app.cfg.quota.max_connections.is_some_and(|m| full(&app.reg.open, m))
-    {
-        inc(&app.reg.t().too_many_connections);
-        client.send(&error(0, 1040, "08004", "Too many connections (FunCache)")).await?;
+async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Result<Option<Session>> {
+    const FULL: &str = "Too many connections (FunCache)";
+    const AWAY: &str = "FunCache cannot reach the MySQL server";
+    let reads = port.reads;
+    let common = port.groups[0].common.clone();
+    let mut member = port.only().map(|a| Member::new(a.clone()));
+    if common.open.load(Relaxed) > common.cfg.max_connections as u64 || member.as_ref().is_some_and(Member::full) {
+        inc(&port.groups[0].reg.t().too_many_connections);
+        client.send(&error(0, 1040, "08004", FULL)).await?;
         return Ok(None);
     }
     let mut tried = vec![];
-    let (mut at, info) = loop {
-        let r = match app.backend.choose(reads, app.cfg.reads.fallback, &tried).await {
-            Ok(s) => match app.backend.info(&s).await {
-                Ok(i) => break (Placed::new(s), i),
-                Err(e) if reads && tried.len() < 3 && app.backend.servers.monitored() => {
-                    tracing::warn!("{e:#}");
-                    tried.push(s);
-                    continue;
-                }
-                Err(e) => e,
-            },
-            Err(e) => e,
-        };
-        tracing::warn!("{}: {r:#}", app.cfg.cluster);
-        client.send(&error(0, 1105, "HY000", "FunCache cannot reach the MySQL server")).await?;
+    let mut placed = None;
+    let info = if let Some(m) = &member {
+        match place(&m.0, reads, &mut tried).await {
+            Ok((at, i)) => {
+                placed = Some(at);
+                Some(i)
+            }
+            Err(e) => {
+                tracing::warn!("{}: {e:#}", m.0.cfg.cluster);
+                None
+            }
+        }
+    } else {
+        port.greeting().await.map(Arc::new)
+    };
+    let Some(info) = info else {
+        client.send(&error(0, 1105, "HY000", AWAY)).await?;
         return Ok(None);
     };
-    let offered = effective(cap::OFFERED, info.caps) | if app.common.tls.is_some() { cap::SSL } else { 0 };
+    let offered = effective(cap::OFFERED, info.caps) | if common.tls.is_some() { cap::SSL } else { 0 };
     let mut salt = [0u8; 20];
     aws_lc_rs::rand::fill(&mut salt).ok().context("random numbers")?;
     salt.iter_mut().for_each(|b| *b = b'!' + *b % 90);
@@ -210,7 +300,7 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bo
     let mut seq = head[3];
     let mut p = Bytes::from(p);
     if p.len() == 32 && p[1] & (cap::SSL >> 8) as u8 != 0 {
-        let acc = app.common.tls.as_ref().context("client asked for TLS, which is off")?;
+        let acc = common.tls.as_ref().context("client asked for TLS, which is off")?;
         let Io::Tcp(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
         client.io = Io::Server(Box::new(acc.accept(s).await.context("TLS with the client")?));
         (seq, p) = client.packet().await?;
@@ -222,6 +312,38 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bo
             .await?;
         return Ok(None);
     }
+    if member.is_none() {
+        let Some(a) = port.group_of(&login.user) else {
+            client.send(&stranger(seq.wrapping_add(1), &login.user)).await?;
+            return Ok(None);
+        };
+        let m = member.insert(Member::new(a.clone()));
+        if m.full() {
+            inc(&a.reg.t().too_many_connections);
+            client.send(&error(seq.wrapping_add(1), 1040, "08004", FULL)).await?;
+            return Ok(None);
+        }
+        // A server that was not known yet when the client was greeted may be able to do less than the others.
+        let caps = login.caps & offered;
+        let same = |i: &ServerInfo| (effective(caps, i.caps) ^ effective(caps, info.caps)) & !cap::CONNECT_ATTRS == 0;
+        let e = match place(a, reads, &mut tried).await {
+            Ok((at, i)) if same(&i) => {
+                placed = Some(at);
+                None
+            }
+            Ok(_) => Some("FunCache has just learned what this MySQL server can do; please connect again"),
+            Err(e) => {
+                tracing::warn!("{}: {e:#}", a.cfg.cluster);
+                Some(AWAY)
+            }
+        };
+        if let Some(e) = e {
+            client.send(&error(seq.wrapping_add(1), 1105, "HY000", e)).await?;
+            return Ok(None);
+        }
+    }
+    let (Some(member), Some(mut at)) = (member, placed) else { bail!("no server") };
+    let app = &member.0.clone();
     let (mut back, reply, pooled) = loop {
         let e = match app.backend.begin_login(&at.0, &login, peer).await {
             Ok(x) => break x,
@@ -234,9 +356,7 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bo
         match if reads && tried.len() < 4 { next.await.ok() } else { None } {
             Some(s) if !tried.iter().any(|t| Arc::ptr_eq(t, &s)) => at = Placed::new(s),
             _ => {
-                client
-                    .send(&error(seq.wrapping_add(1), 1105, "HY000", "FunCache cannot reach the MySQL server"))
-                    .await?;
+                client.send(&error(seq.wrapping_add(1), 1105, "HY000", AWAY)).await?;
                 return Ok(None);
             }
         }
@@ -253,16 +373,19 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bo
     if pooled {
         inc(&app.reg.t().pool_reused);
     }
-    let Ok(seat) = app.tenants.seat(&login.user) else {
-        inc(&app.reg.t().too_many_connections);
-        client.send(&too_many(seq.wrapping_add(1), &login.user)).await?;
-        return Ok(None);
+    let seat = match app.tenants.seat(&login.user) {
+        Ok(s) => s,
+        Err(why) => {
+            client.send(&refused(app, why, seq.wrapping_add(1), &login.user)).await?;
+            return Ok(None);
+        }
     };
     let ok = strip_ok(&ok);
     client.send_packet(seq.wrapping_add(1), &ok).await?;
     let (tx, jobs) = mpsc::channel(1);
     let mut s = Session {
         app: app.clone(),
+        port: port.clone(),
         client,
         back,
         peer: peer.into(),
@@ -292,7 +415,9 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bo
         reads,
         leaving: false,
         _at: at,
+        _member: member,
         seat,
+        guess: 0,
         registered: false,
         source: None,
         why: None,
@@ -301,8 +426,21 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bo
     Ok(Some(s))
 }
 
-fn too_many(seq: u8, user: &str) -> Bytes {
-    error(seq, 1203, "42000", &format!("User {user} already has the allowed number of connections (FunCache)"))
+fn refused(app: &App, why: Refused, seq: u8, user: &str) -> Bytes {
+    match why {
+        Refused::TooMany => {
+            inc(&app.reg.t().too_many_connections);
+            let m = format!("User {user} already has the allowed number of connections (FunCache)");
+            error(seq, 1203, "42000", &m)
+        }
+        Refused::Suspended => {
+            error(seq, 3118, "HY000", &format!("Access denied for user '{user}': suspended (FunCache)"))
+        }
+    }
+}
+/// Belongs to no server group of this port.
+fn stranger(seq: u8, user: &str) -> Bytes {
+    error(seq, 1045, "28000", &format!("Access denied for user '{user}': no server group for this user (FunCache)"))
 }
 
 /// The final OK of a login; anything after the warning count is not needed.
@@ -634,6 +772,12 @@ impl Session {
 
     async fn change_user(&mut self, f: &Bytes, p: &Bytes) -> Result<()> {
         let l = Login::parse_change_user(p, self.back.caps).context("bad COM_CHANGE_USER")?;
+        // Another group has other servers, so that takes another connection.
+        let here = |a: &Arc<App>| Arc::ptr_eq(a, &self.app);
+        if self.port.only().is_none() && !self.port.group_of(&l.user).is_some_and(here) {
+            self.client.send(&stranger(f[3].wrapping_add(1), &l.user)).await?;
+            bail!("user of another server group");
+        }
         self.unregister();
         self.back.c.send_packet(0, &l.change_user(&self.peer)).await?;
         let r = self.back.c.packet().await?;
@@ -641,12 +785,16 @@ impl Session {
         match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.common.rsa).await? {
             Verdict::Ok(ok) => {
                 self.seat = None;
-                let Ok(seat) = self.app.tenants.seat(&l.user) else {
-                    inc(&self.app.reg.t().too_many_connections);
-                    self.client.send(&too_many(seq.wrapping_add(1), &l.user)).await?;
-                    bail!("too many connections");
+                self.seat = match self.app.tenants.seat(&l.user) {
+                    Ok(s) => s,
+                    Err(why) => {
+                        self.client.send(&refused(&self.app, why, seq.wrapping_add(1), &l.user)).await?;
+                        bail!("user refused");
+                    }
                 };
-                self.seat = seat;
+                if let Some(o) = self.app.conn_ids.get(&self.id) {
+                    *o.user.lock() = l.user.clone();
+                }
                 let ok = strip_ok(&ok);
                 self.client.send_packet(seq.wrapping_add(1), &ok).await?;
                 self.status = ok_status(&ok);
@@ -701,10 +849,18 @@ impl Session {
                 f = frame(0, s.as_bytes());
             }
         }
+        self.wait_to_write(&d, &fx).await;
         let x = self.pass(&f, Expect::Result).await?;
         self.ran(&d, &x);
         self.apply(fx, &x);
         Ok(())
+    }
+
+    /// SET, COMMIT, KILL and the like never wait.
+    async fn wait_to_write(&mut self, d: &Digest, fx: &[Effect]) {
+        if fx.iter().any(|e| matches!(e, Effect::Write(_) | Effect::Opaque)) {
+            self.wait_for_time(d).await;
+        }
     }
 
     async fn prepare(&mut self, f: &Bytes, p: Bytes) -> Result<()> {
@@ -775,6 +931,7 @@ impl Session {
         }
         let fx = st.effects.clone();
         self.count(&d, Err(No::Block(d.shape.block.unwrap_or(Block::NotSelect))));
+        self.wait_to_write(&d, &fx).await;
         let x = self.pass(&f, Expect::Result).await?;
         self.ran(&d, &x);
         self.apply(fx, &x);
@@ -804,8 +961,41 @@ impl Session {
         }
     }
 
+    /// Before a query goes to the server: wait if the tenant has used up its database time.
+    /// Not in a transaction or with locked tables, where others may be waiting for this session.
+    async fn wait_for_time(&mut self, d: &Digest) {
+        let mine = self.seat.as_ref().map(|s| s.0.limit.clone()).filter(|l| l.on());
+        let group = &self.app.limit;
+        if mine.is_none() && !group.on() || self.locked || self.status & status::IN_TRANS != 0 {
+            return;
+        }
+        // Like the earlier runs of this pattern. The difference is settled at the end.
+        let runs = d.c.backend_calls.load(Relaxed);
+        let guess = d.c.backend_us.load(Relaxed).checked_div(runs).unwrap_or(1000);
+        let mut waited = match &mine {
+            Some(l) => l.take(guess).await,
+            None => Duration::ZERO,
+        };
+        waited += group.take(guess).await;
+        self.guess = guess;
+        // Less than that is not a limit, only the time to ask FoundationDB.
+        if waited >= Duration::from_millis(10) {
+            let us = waited.as_micros() as u64;
+            let t = self.app.reg.t();
+            inc(&t.waited);
+            add(&t.waited_us, us);
+            if let Some(u) = self.seat.as_ref().map(|s| s.0.u()) {
+                inc(&u.waited);
+                add(&u.waited_us, us);
+            }
+        }
+    }
+
     /// The server ran a query for the client.
-    fn ran(&self, d: &Digest, x: &Exec) {
+    fn ran(&mut self, d: &Digest, x: &Exec) {
+        let guess = std::mem::take(&mut self.guess);
+        self.app.limit.settle(guess, x.us);
+        self.seat.iter().for_each(|s| s.0.limit.settle(guess, x.us));
         self.app.reg.backend(d, x.us, x.bytes, x.error.is_some());
         let t = self.app.reg.t();
         let source = if let Some(i) = self.why {
@@ -916,6 +1106,7 @@ impl Session {
 
     /// Run on the server without storing the result.
     async fn direct(&mut self, f: &Bytes, key: Key, d: &Digest) -> Result<()> {
+        self.wait_for_time(d).await;
         let hash = d.shape.block.is_none() && self.app.reg.sampled(d, key);
         let x = self.pass_with(f, Expect::Result, Want { hash, ..Default::default() }).await?;
         self.ran(d, &x);
@@ -1010,8 +1201,11 @@ impl Session {
             inc(&r.digest.c.miss);
             inc(&app.reg.t().miss);
             add(&app.reg.t().early_miss, early as u64);
+            self.wait_for_time(r.digest).await;
             let started = now_ms();
-            let created = started - behind;
+            // That may have taken a while. If the lag is unknown now, the result is not kept.
+            let behind = if self.guess > 0 { self.behind_ms().unwrap_or(started) } else { behind };
+            let created = started - behind.min(started);
             // Shared between the callback for oversized results and the normal end.
             let mut hold = Some((flight, lease));
             let mut too_large = || {

@@ -108,12 +108,28 @@ A user with a quota has a list of its results in the local tier, oldest first. W
 from the front; one that was used since the last look goes to the end once more. A separate cache for every user would need
 memory set aside for each, which does not work with thousands of accounts.
 
+If groups share a port, the proxy greets the client before it knows the user. It offers only what the servers of all groups on the port can do,
+and picks the group and the server when it reads the login packet. The password is not needed for that: the server asks for it as always.
+
 In FoundationDB the index entry of a result says whose it is and how large, and a sum per user is changed in the same
 transaction that stores, replaces or removes it.
 
+### Limits of database time
+
+This follows [FunDB](https://github.com/Percona-Lab/FunDB)'s request units, with time on the database as the unit: it is what the proxy
+can measure, and what the cache saves. One key per tenant (`limiter.rs`) has two buckets. The savings fill with what the tenant earns, and hold
+what it earns in `burst_seconds`. The other one fills with the burst rate and holds one second of it. Proxies take from both
+at once, up to what can be used in 200 ms, and before it is needed. So a busy tenant costs about five small transactions per second
+in each proxy, not one per query.
+
+A query takes the average time of its pattern when it starts, and the difference is settled at the end. Without that, many slow queries
+could start together before the first one is counted. Those who have to wait stand in line, in order of arrival.
+
+Usage by hour is kept with atomic additions, so proxies never conflict there.
+
 ## FoundationDB
 
-Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies and their statistics live under `s/`; a version key is watched, so changes
+Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies, their statistics, connections, saved database time and usage records live under `s/`; a version key is watched, so changes
 reach all proxies at once. Results live under `e/`, compressed with LZ4 and split into 90 kB values.
 `l/` holds leases and `x/` an index by expiry time that every proxy helps to sweep.
 

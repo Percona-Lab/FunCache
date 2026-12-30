@@ -127,6 +127,10 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     if grant.prefetch == Some(false) || e.flushed(&policy) {
         return Next::LetExpire;
     }
+    // Database time is short: leave it to queries that someone waits for.
+    if app.limit.exhausted() || spec.ctx.tenant.as_ref().is_some_and(|t| t.limit.exhausted()) {
+        return Next::LetExpire;
+    }
     let Join::Leader(flight) = app.local.flights.join(e.key, app.cfg.cache.max_same_query) else {
         return Next::LetExpire;
     };
@@ -168,7 +172,10 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     inc(&c.refresh);
     add(&t.refresh_us, x.us);
     add(&c.refresh_us, x.us);
-    if let Some(u) = spec.ctx.tenant.as_ref().map(|t| t.u()) {
+    app.limit.settle(0, x.us);
+    if let Some(t) = &spec.ctx.tenant {
+        t.limit.settle(0, x.us);
+        let u = t.u();
         add(&u.backend_us, x.us);
         add(&u.refresh_us, x.us);
     }

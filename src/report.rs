@@ -877,9 +877,29 @@ pub fn usage_text(v: &Value, users: bool) -> String {
             of(size(num(r, "local_bytes")), r["local_quota_bytes"].as_u64().map(size)),
             n(num(r, "evicted")),
             r["shared_bytes"].as_u64().map_or("-".into(), |b| of(size(b), r["shared_quota_bytes"].as_u64().map(size))),
-            of(n(num(r, "connections")), r["connections_quota"].as_u64().map(n)),
+            of(
+                n(num(r, "connections")
+                    + r["connections_quota"].as_u64().map_or(0, |_| num(r, "connections_elsewhere"))),
+                r["connections_quota"].as_u64().map(n),
+            ),
             n(num(r, "connections_refused")),
         ]);
+    }
+    if list.iter().any(|r| r["limit"].is_object()) {
+        t[0].extend(row(&["time limit", "saved up", "waited"]));
+        for (row, r) in t[1..].iter_mut().zip(&list) {
+            let (l, ms) = (&r["limit"], |k: &str| d(num(&r["limit"], k) as f64));
+            row.extend(match l.is_object() {
+                true => [format!("{}/s", ms("database_ms_per_second")), ms("saved_up_ms"), ms("waited_ms")],
+                false => ["-".into(), "-".into(), "-".into()],
+            });
+        }
+    }
+    if list.iter().any(|r| r["suspended"] == true) {
+        t[0].push("state".into());
+        for (row, r) in t[1..].iter_mut().zip(&list) {
+            row.push(if r["suspended"] == true { "suspended" } else { "" }.into());
+        }
     }
     if users {
         t.iter_mut().zip(std::iter::once(None).chain(list.iter().map(Some))).for_each(|(row, r)| {
@@ -888,6 +908,39 @@ pub fn usage_text(v: &Value, users: bool) -> String {
     }
     let mut o = String::new();
     table(&mut o, &t, true);
+    o
+}
+
+/// The table of `funcache usage`.
+pub fn used_text(v: &Value) -> String {
+    let list: Vec<&Value> = v.as_array().into_iter().flatten().collect();
+    let num = |r: &Value, k: &str| r[k].as_u64().unwrap_or(0);
+    let has = |k: &str| list.iter().any(|r| r[k].is_string());
+    let first: Vec<_> = [("hour", "hour (UTC)"), ("user", "user"), ("server_group", "server group")]
+        .into_iter()
+        .filter(|f| has(f.0))
+        .collect();
+    let mut head: Vec<String> = first.iter().map(|f| f.1.into()).collect();
+    head.extend(row(&["queries", "from cache", "database time", "saved", "sent", "waited"]));
+    head.extend(row(&["most in shared cache", "most connections", "refused"]));
+    let mut t = vec![head];
+    for r in &list {
+        let mut l: Vec<String> = first.iter().map(|f| r[f.0].as_str().unwrap_or("").into()).collect();
+        l.extend([
+            n(num(r, "queries")),
+            p(pct(num(r, "from_cache"), num(r, "queries"))),
+            d(num(r, "database_ms") as f64),
+            d(num(r, "saved_ms") as f64),
+            size(num(r, "sent_bytes")),
+            d(num(r, "waited_ms") as f64),
+            size(num(r, "max_shared_bytes")),
+            n(num(r, "max_connections")),
+            n(num(r, "connections_refused")),
+        ]);
+        t.push(l);
+    }
+    let mut o = String::new();
+    table(&mut o, &t, false);
     o
 }
 

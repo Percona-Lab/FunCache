@@ -1,22 +1,25 @@
 //! HTTP interface for operators: status, query statistics, rules, flushes, Prometheus metrics.
 
 use crate::app::{App, NodeInfo};
+use crate::config::Quota;
+use crate::limiter::Limiter;
 use crate::policy::{Change, No, QueryRule, TableRule, UserRule};
 use crate::report::{self, pct};
 use crate::stats::{self, BUCKETS_US, HistCounts, Row, SOURCE_NAMES, now_ms};
 use crate::tenants::{Tenant, UsageCounts};
 use crate::topology::Server;
+use crate::usage::{Used, hour, hour_text};
 use anyhow::Result;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, Uri, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -72,6 +75,7 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/groups", get(groups))
         .route("/v1/users", get(users))
+        .route("/v1/usage", get(usage))
         .route("/v1/servers", get(servers))
         .route("/v1/queries", get(queries))
         .route("/v1/report", get(show_report))
@@ -79,6 +83,7 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/v1/rules/users/{name}", put(put_user).delete(del_user))
         .route("/v1/rules/tables/{name}", put(put_table).delete(del_table))
         .route("/v1/rules/queries/{id}", put(put_query).delete(del_query))
+        .route("/v1/rules/tenants/{name}", patch(patch_tenant).delete(del_tenant))
         .route("/v1/flush", post(flush))
         .layer(from_fn_with_state(app.clone(), auth))
         .with_state(app)
@@ -117,6 +122,7 @@ async fn groups(State(all): S, uri: Uri) -> Out {
         let t = a.reg.stripes.totals();
         json!({
             "server_group": a.cfg.cluster,
+            "limit": limit_of(&a.limit, t.waited, t.waited_us),
             "queries": t.queries,
             "from_cache": t.hit_local + t.hit_shared + t.coalesced,
             "database_ms": t.backend_us / 1000,
@@ -132,12 +138,72 @@ async fn groups(State(all): S, uri: Uri) -> Out {
             "shared_quota_bytes": a.cfg.quota.shared_size.map(|s| s.0),
             "shared_max_bytes": a.shared.as_ref().map(|_| a.cfg.fdb.max_size.0),
             "connections": a.reg.open.load(Relaxed),
+            "connections_elsewhere": a.elsewhere.load(Relaxed),
             "connections_quota": a.cfg.quota.max_connections,
             "connections_max": a.cfg.max_connections,
             "connections_refused": t.too_many_connections,
         })
     };
     Ok(Json(chosen(&all, &uri)?.iter().map(one).collect()))
+}
+
+/// The limit of database time, in milliseconds per second. null = none.
+fn limit_of(l: &Limiter, waited: u64, waited_us: u64) -> Value {
+    let Some(r) = l.rate() else { return Value::Null };
+    json!({
+        "database_ms_per_second": r.earn / 1000,
+        "burst_ms_per_second": r.burst / 1000,
+        "saved_up_ms": l.saved_us().unwrap_or(0) / 1000,
+        "can_save_ms": r.save / 1000,
+        "waited": waited,
+        "waited_ms": waited_us / 1000,
+    })
+}
+
+#[derive(Deserialize)]
+struct AskUsage {
+    since: String,
+    #[serde(default)]
+    hours: bool,
+    user: Option<String>,
+}
+/// By server group, or by user if users are tenants; in total or by hour.
+async fn usage(State(all): S, uri: Uri, Query(q): Query<AskUsage>) -> Out {
+    let bad = |m: &str| Fail(StatusCode::BAD_REQUEST, m.into());
+    let ms = crate::sql::parse_duration_ms(&q.since).filter(|m| *m > 0).ok_or(bad("since: for example 6h or 7d"))?;
+    let from = hour(now_ms().saturating_sub(ms));
+    let mut out = vec![];
+    for a in &chosen(&all, &uri)? {
+        a.account().await;
+        let mut sum: BTreeMap<(u32, String), Used> = BTreeMap::new();
+        for ((h, user), u) in a.ledger.read(a.state.as_ref(), from).await? {
+            if user.is_empty() == a.tenants.on() || q.user.as_ref().is_some_and(|x| *x != user) {
+                continue;
+            }
+            sum.entry((if q.hours { h } else { 0 }, user)).or_default().add(&u);
+        }
+        let mut rows: Vec<_> = sum.into_iter().collect();
+        rows.sort_by_key(|((h, _), u)| (*h, std::cmp::Reverse(u.sums[2])));
+        for ((h, user), u) in rows {
+            let [queries, from_cache, database_us, refresh_us, saved_us, sent_bytes, waited_us, refused] = u.sums;
+            out.push(json!({
+                "server_group": a.cfg.cluster,
+                "user": a.tenants.on().then_some(user),
+                "hour": q.hours.then(|| hour_text(h)),
+                "queries": queries,
+                "from_cache": from_cache,
+                "database_ms": database_us / 1000,
+                "refresh_ms": refresh_us / 1000,
+                "saved_ms": saved_us / 1000,
+                "sent_bytes": sent_bytes,
+                "waited_ms": waited_us / 1000,
+                "connections_refused": refused,
+                "max_shared_bytes": u.shared_bytes,
+                "max_connections": u.connections,
+            }));
+        }
+    }
+    Ok(Json(Value::Array(out)))
 }
 
 /// What each user uses, if users are tenants.
@@ -149,9 +215,11 @@ async fn users(State(all): S, uri: Uri) -> Out {
     let mut out: Vec<(u64, Value)> = vec![];
     for a in &groups {
         for t in &a.tenants.all {
-            let u = t.usage();
+            let (u, quota) = (t.usage(), t.quota.load());
             let v = json!({
                 "server_group": a.cfg.cluster,
+                "limit": limit_of(&t.limit, u.waited, u.waited_us),
+                "suspended": t.suspended(),
                 "user": t.name,
                 "queries": u.queries,
                 "from_cache": u.from_cache,
@@ -161,13 +229,14 @@ async fn users(State(all): S, uri: Uri) -> Out {
                 "sent_bytes": u.sent_bytes,
                 "local_bytes": u.local_bytes,
                 "local_entries": u.local_entries,
-                "local_quota_bytes": t.quota.local_size.map(|s| s.0),
+                "local_quota_bytes": quota.local_size.map(|s| s.0),
                 "evicted": u.evicted,
                 "shared_bytes": a.shared.as_ref().map(|_| t.shared_bytes.load(Relaxed)),
-                "shared_quota_bytes": t.quota.shared_size.map(|s| s.0),
+                "shared_quota_bytes": quota.shared_size.map(|s| s.0),
                 "shared_not_stored": u.not_stored,
                 "connections": t.open.load(Relaxed),
-                "connections_quota": t.quota.max_connections,
+                "connections_elsewhere": t.elsewhere.load(Relaxed),
+                "connections_quota": quota.max_connections,
                 "connections_refused": u.refused,
             });
             out.push((u.backend_us, v));
@@ -381,6 +450,22 @@ async fn put_user(One(a): One, Path(n): Path<String>, Json(r): Json<UserRule>) -
 }
 async fn del_user(One(a): One, Path(n): Path<String>) -> Out {
     change(&a, Change::User(n, None)).await
+}
+/// Change what is given. null = as configured.
+async fn patch_tenant(One(a): One, Path(n): Path<String>, Json(new): Json<serde_json::Map<String, Value>>) -> Out {
+    if !a.tenants.on() {
+        return Err(Fail(StatusCode::BAD_REQUEST, "users have limits only with tenants.by = \"user\"".into()));
+    }
+    let old = a.policy.load().rules.tenants.get(&n).cloned().unwrap_or_default();
+    let mut v = serde_json::to_value(old).map_err(anyhow::Error::from)?;
+    for (k, x) in new {
+        v[k] = x;
+    }
+    let q: Quota = serde_json::from_value(v).map_err(anyhow::Error::from)?;
+    change(&a, Change::Tenant(n, Some(q.clone()).filter(|q| *q != Quota::default()))).await
+}
+async fn del_tenant(One(a): One, Path(n): Path<String>) -> Out {
+    change(&a, Change::Tenant(n, None)).await
 }
 async fn put_table(One(a): One, Path(n): Path<String>, Json(r): Json<TableRule>) -> Out {
     change(&a, Change::Table(n, Some(r))).await
@@ -646,6 +731,18 @@ fn metrics_of(a: &App, p: &mut Page) {
         max as f64,
     );
     p.count("connections_refused_total", "Clients refused because of too many connections.", t.too_many_connections);
+    if let Some(r) = a.limit.rate() {
+        p.one(
+            "database_time_limit",
+            "gauge",
+            "quota.database_time: seconds of database time per second.",
+            secs(r.earn as u64),
+        );
+        let saved = secs(a.limit.saved_us().unwrap_or(0));
+        p.one("database_time_saved_up_seconds", "gauge", "Unused database time that is left for a burst.", saved);
+    }
+    p.count("limit_waits_total", "Queries that waited because of a limit of database time.", t.waited);
+    p.one("limit_wait_seconds_total", "counter", "How long they waited.", secs(t.waited_us));
     p.count("login_failures_total", "Refused logins.", t.auth_failed);
     p.one("pool_idle_connections", "gauge", "Database connections waiting in the pool.", a.backend.idle_len() as f64);
     let v = a.backend.servers.now();
@@ -684,7 +781,7 @@ fn metrics_of(a: &App, p: &mut Page) {
     users.truncate(a.cfg.tenants.metrics);
     if !users.is_empty() {
         type Get = fn(&UsageCounts, &Tenant) -> f64;
-        let each: [(&str, &str, &str, Get); 11] = [
+        let each: [(&str, &str, &str, Get); 13] = [
             ("queries_total", "counter", "Queries.", |u, _| u.queries as f64),
             ("from_cache_total", "counter", "Queries answered without the database.", |u, _| u.from_cache as f64),
             ("database_seconds_total", "counter", "Database time, refreshes included.", |u, _| secs(u.backend_us)),
@@ -705,6 +802,10 @@ fn metrics_of(a: &App, p: &mut Page) {
             ),
             ("connections_open", "gauge", "Client connections.", |_, t| t.open.load(Relaxed) as f64),
             ("connections_refused_total", "counter", "Refused because of the quota.", |u, _| u.refused as f64),
+            ("limit_waits_total", "counter", "Queries that waited because of the limit of database time.", |u, _| {
+                u.waited as f64
+            }),
+            ("limit_wait_seconds_total", "counter", "How long they waited.", |u, _| secs(u.waited_us)),
         ];
         for (name, kind, help, get) in each {
             let name = format!("user_{name}");

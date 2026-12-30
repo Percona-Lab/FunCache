@@ -1,5 +1,6 @@
 //! What may be cached, for whom and for how long.
 
+use crate::config::Quota;
 use crate::sql::{Block, Directive};
 use crate::stats::Digest;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ mod dur {
     }
 }
 
+pub use dur::text as duration;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserRule {
@@ -97,6 +100,9 @@ pub struct Rules {
     pub tables: BTreeMap<String, TableRule>,
     /// Keyed by query id, 16 hex digits.
     pub queries: BTreeMap<String, QueryRule>,
+    /// Limits of users that are tenants; what is not set here is as configured.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tenants: BTreeMap<String, Quota>,
 }
 
 /// Results produced before these times (ms since epoch) must not be used any more.
@@ -299,6 +305,7 @@ pub enum Change {
     User(String, Option<UserRule>),
     Table(String, Option<TableRule>),
     Query(String, Option<QueryRule>),
+    Tenant(String, Option<Quota>),
     FlushAll,
     FlushTable(String),
     FlushQuery(String),
@@ -327,6 +334,10 @@ impl Change {
                     "a query id has 16 hex digits"
                 );
             }
+            Change::Tenant(n, q) => {
+                anyhow::ensure!(!n.is_empty(), "empty user name");
+                q.iter().try_for_each(Quota::check)?;
+            }
             Change::FlushAll => {}
         }
         Ok(self)
@@ -343,6 +354,7 @@ impl Change {
             Change::User(k, v) => put(&mut r.users, k, v),
             Change::Table(k, v) => put(&mut r.tables, k, v),
             Change::Query(k, v) => put(&mut r.queries, k, v),
+            Change::Tenant(k, v) => put(&mut r.tenants, k, v),
             Change::FlushAll => f.all = now,
             Change::FlushTable(t) => drop(f.tables.insert(t.clone(), now)),
             Change::FlushQuery(q) => drop(f.queries.insert(q.clone(), now)),
@@ -355,6 +367,7 @@ impl Rules {
         (self.users.into_iter().map(|(k, v)| Change::User(k, Some(v))))
             .chain(self.tables.into_iter().map(|(k, v)| Change::Table(k, Some(v))))
             .chain(self.queries.into_iter().map(|(k, v)| Change::Query(k, Some(v))))
+            .chain(self.tenants.into_iter().map(|(k, v)| Change::Tenant(k, Some(v))))
     }
 }
 

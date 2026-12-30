@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, ensure};
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ms(pub u64);
@@ -7,6 +7,11 @@ impl<'d> Deserialize<'d> for Ms {
     fn deserialize<D: Deserializer<'d>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         crate::sql::parse_duration_ms(&s).map(Ms).ok_or_else(|| D::Error::custom(format!("bad duration {s:?}")))
+    }
+}
+impl Serialize for Ms {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&crate::policy::duration(self.0))
     }
 }
 impl Ms {
@@ -29,6 +34,15 @@ impl<'d> Deserialize<'d> for Size {
             _ => return Err(D::Error::custom(format!("bad size {s:?}"))),
         };
         s[..n].parse::<u64>().map(|v| Size(v * unit)).map_err(|_| D::Error::custom(format!("bad size {s:?}")))
+    }
+}
+impl Serialize for Size {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let (n, unit) = [(30, "GB"), (20, "MB"), (10, "KB")]
+            .into_iter()
+            .find(|(b, _)| self.0 > 0 && self.0.trailing_zeros() >= *b)
+            .map_or((self.0, ""), |(b, u)| (self.0 >> b, u));
+        s.serialize_str(&format!("{n}{unit}"))
     }
 }
 
@@ -81,6 +95,8 @@ section!(Config {
     reads: Reads = Reads::default(),
     quota: Quota = Quota::default(),
     tenants: Tenants = Tenants::default(),
+    /// Set by `groups()`.
+    users: Vec<String> = vec![],
     /// Several server groups in one process. Without any, the settings above describe the only one.
     group: Vec<Group> = vec![],
 });
@@ -107,6 +123,8 @@ section!(Backend {
 section!(Group {
     name: String = String::new(),
     listen: String = String::new(),
+    /// Only these users belong to the group, so that groups can share a port.
+    users: Vec<String> = vec![],
     backend: Backend = Backend::default(),
     monitor: Option<Monitor> = None,
     reads: Reads = Reads::default(),
@@ -147,13 +165,68 @@ section!(Reads {
     share_results: bool = true,
 });
 
-section!(Quota {
-    /// A part of cache.local_size for this group alone. Without it, the group shares the rest with others.
-    local_size: Option<Size> = None,
+/// What a tenant may use. 0 = no limit.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quota {
+    /// Group: a part of cache.local_size for it alone; without, the group shares the rest with others.
+    /// User: a limit; no memory is set aside.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_size: Option<Size>,
     /// Limit in the shared cache.
-    shared_size: Option<Size> = None,
-    max_connections: Option<usize> = None,
-});
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_size: Option<Size>,
+    /// Over all proxies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+    /// Database time per second, over all proxies. Queries wait when it is used up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_time: Option<Ms>,
+    /// What is not used is saved, up to what is earned in this time. Default: 900.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_seconds: Option<u64>,
+    /// The most that can be used per second while there are savings. Default: 4 times database_time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_database_time: Option<Ms>,
+    /// Only for users: no logins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspended: Option<bool>,
+}
+impl Quota {
+    /// What `o` says, otherwise this.
+    pub fn with(&self, o: &Quota) -> Quota {
+        Quota {
+            local_size: o.local_size.or(self.local_size),
+            shared_size: o.shared_size.or(self.shared_size),
+            max_connections: o.max_connections.or(self.max_connections),
+            database_time: o.database_time.or(self.database_time),
+            burst_seconds: o.burst_seconds.or(self.burst_seconds),
+            burst_database_time: o.burst_database_time.or(self.burst_database_time),
+            suspended: o.suspended.or(self.suspended),
+        }
+    }
+    /// Without the limits that are 0.
+    pub fn effective(mut self) -> Quota {
+        self.local_size = self.local_size.filter(|s| s.0 > 0);
+        self.shared_size = self.shared_size.filter(|s| s.0 > 0);
+        self.max_connections = self.max_connections.filter(|n| *n > 0);
+        self.database_time = self.database_time.filter(|t| t.0 > 0);
+        self.burst_seconds = self.burst_seconds.filter(|n| *n > 0);
+        self.burst_database_time = self.burst_database_time.filter(|t| t.0 > 0);
+        self
+    }
+    pub fn check(&self) -> Result<()> {
+        // Below that, the pauses between queries would be too long.
+        ensure!(self.database_time.is_none_or(|t| t.0 == 0 || t.0 >= 10), "database_time: at least 10ms per second");
+        ensure!(self.burst_seconds.is_none_or(|n| n <= 30 * 86_400), "burst_seconds: at most 30 days");
+        let most = 100_000_000;
+        ensure!(
+            [self.database_time, self.burst_database_time].iter().flatten().all(|t| t.0 <= most),
+            "database_time: too large"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -175,12 +248,7 @@ section!(Tenants {
 
 impl Tenants {
     pub fn quota_of(&self, user: &str) -> Quota {
-        let (d, Some(u)) = (&self.quota, self.users.get(user)) else { return self.quota.clone() };
-        Quota {
-            local_size: u.local_size.or(d.local_size),
-            shared_size: u.shared_size.or(d.shared_size),
-            max_connections: u.max_connections.or(d.max_connections),
-        }
+        self.users.get(user).map_or(self.quota.clone(), |u| self.quota.with(u))
     }
 }
 
@@ -272,7 +340,7 @@ impl Config {
     /// The settings of each server group.
     pub fn groups(&self) -> Vec<Config> {
         if self.group.is_empty() {
-            return vec![self.clone()];
+            return vec![Config { quota: self.quota.clone().effective(), ..self.clone() }];
         }
         let one = |g: &Group| Config {
             cluster: g.name.clone(),
@@ -282,7 +350,8 @@ impl Config {
             reads: g.reads.clone(),
             prefetch: g.prefetch.clone().unwrap_or(self.prefetch.clone()),
             policy: g.policy.clone(),
-            quota: g.quota.clone(),
+            quota: g.quota.clone().effective(),
+            users: g.users.clone(),
             tenants: g.tenants.clone(),
             group: vec![],
             ..self.clone()
@@ -302,6 +371,8 @@ impl Config {
             g.check_group().with_context(|| format!("group {}", g.cluster))?;
             reserved += g.quota.local_size.map_or(0, |s| s.0);
         }
+        self.check_ports(&groups)?;
+        ensure!(self.users.is_empty(), "users: only in a group");
         if !self.group.is_empty() {
             let d = Config::default();
             ensure!(
@@ -333,14 +404,43 @@ impl Config {
         Ok(())
     }
 
+    /// Groups on one port are told apart by the user.
+    fn check_ports(&self, groups: &[Config]) -> Result<()> {
+        let mut ports: std::collections::HashMap<&str, (bool, Vec<&Config>)> = Default::default();
+        for g in groups {
+            for (addr, reads) in g.ports() {
+                let p = ports.entry(addr).or_insert((reads, vec![]));
+                ensure!(p.0 == reads, "{addr}: use different ports for listen and reads.listen");
+                p.1.push(g);
+            }
+        }
+        for (addr, (_, v)) in ports {
+            let open: Vec<_> = v.iter().filter(|g| g.users.is_empty()).map(|g| g.cluster.as_str()).collect();
+            ensure!(
+                open.len() < 2,
+                "groups {} have the same port {addr}: set users in all but one",
+                open.join(" and ")
+            );
+            let mut seen = std::collections::HashSet::new();
+            let twice = v.iter().flat_map(|g| &g.users).find(|u| !seen.insert(*u));
+            ensure!(twice.is_none(), "user {} is in two groups with the port {addr}", twice.unwrap());
+        }
+        Ok(())
+    }
+    /// Addresses, and whether they are for reading from replicas.
+    pub fn ports(&self) -> impl Iterator<Item = (&str, bool)> {
+        std::iter::once((self.listen.as_str(), false)).chain(self.reads.listen.as_deref().map(|r| (r, true)))
+    }
+
     fn check_group(&self) -> Result<()> {
+        [&self.quota, &self.tenants.quota].into_iter().chain(self.tenants.users.values()).try_for_each(Quota::check)?;
+        ensure!(self.quota.suspended.is_none(), "suspended: only for users, in tenants");
         ensure!(
             self.prefetch.user.is_some() == self.prefetch.password.is_some(),
             "prefetch: set both user and password"
         );
         let t = &self.tenants;
-        let q = &t.quota;
-        let none = q.local_size.is_none() && q.shared_size.is_none() && q.max_connections.is_none();
+        let none = t.quota == Quota::default();
         ensure!(t.by == TenantBy::User || none && t.users.is_empty(), "tenants: quotas for users need by = \"user\"");
         let n = self.backend.address.0.len();
         ensure!(n > 0, "backend.address: no server");
@@ -391,11 +491,23 @@ mod tests {
         assert!(ok(&two.replace("64MB", "256MB")).unwrap_err().contains("local_size"));
         assert!(ok(&format!("listen = \":3\"\n{two}")).unwrap_err().contains("in each group"));
         assert_eq!(ok("").unwrap().groups().len(), 1);
+        // One port for several groups: the user decides.
+        let port = "[[group]]\nname = \"a\"\nlisten = \":1\"\n[[group]]\nname = \"b\"\nlisten = \":1\"\n";
+        assert!(ok(port).unwrap_err().contains("set users in all but one"));
+        assert!(ok(&format!("{port}users = [\"x\"]")).is_ok());
+        assert!(ok(&format!("{port}users = [\"x\", \"x\"]")).unwrap_err().contains("in two groups"));
+        assert!(ok("quota.database_time = \"5ms\"").unwrap_err().contains("at least 10ms"));
+        assert!(ok("quota.suspended = true").is_err());
         assert!(ok("[tenants.quota]\nmax_connections = 5").unwrap_err().contains("by ="));
         let t = ok(
             "[tenants]\nby = \"user\"\n[tenants.quota]\nmax_connections = 5\n[tenants.users.x]\nlocal_size = \"1MB\"",
         );
         let q = t.unwrap().tenants.quota_of("x");
         assert_eq!((q.max_connections, q.local_size.unwrap().0), (Some(5), 1 << 20));
+        let text = serde_json::to_string(&Quota { database_time: Some(Ms(1500)), ..q }).unwrap();
+        assert_eq!(text, r#"{"local_size":"1MB","max_connections":5,"database_time":"1500ms"}"#);
+        assert_eq!(serde_json::from_str::<Quota>(&text).unwrap().database_time, Some(Ms(1500)));
+        let zero: Quota = toml::from_str("max_connections = 0\nshared_size = \"0\"").unwrap();
+        assert_eq!(zero.effective(), Quota::default());
     }
 }

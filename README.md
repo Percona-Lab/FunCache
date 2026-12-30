@@ -141,9 +141,11 @@ listen = "0.0.0.0:3308"       # sessions on this port read from replicas
 
 The normal port always leads to the primary. When another server becomes the primary, FunCache follows, and clients connect
 again. It does not do the failover itself, and it does not split one session between servers. `[[group]]` adds more databases to the
-same proxy. See [several servers, replicas and server groups](docs/server-groups.md).
+same proxy, each at its own port, or at the same one with the user deciding. See [several servers, replicas and server groups](docs/server-groups.md).
 
-If customers share a server, `[tenants] by = "user"` counts and limits what each user takes of the cache and of the connections.
+If customers share a server, `[tenants] by = "user"` counts what each user takes and can limit it: memory, storage, connections, and time on
+the database, which can be saved up for bursts. Limits can be changed and users suspended while running, and `funcache usage` has
+the records by hour. The same limits exist for server groups.
 
 ## Connection pooling
 

@@ -3,6 +3,7 @@
 use crate::cache::fdb::{Fdb, Got};
 use crate::cache::{Key, Local, Spec, Stored};
 use crate::config::Config;
+use crate::limiter::Limiter;
 use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
 use crate::policy::{Change, Policy, Rules};
@@ -11,6 +12,7 @@ use crate::report::History;
 use crate::stats::{Registry, add, inc, now_ms};
 use crate::tenants::{Tenant, Tenants};
 use crate::topology::Server;
+use crate::usage::{Ledger, Used, hour};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -39,6 +41,7 @@ pub struct Open {
     /// Connection id on the server.
     pub id: u32,
     pub server: Arc<Server>,
+    pub user: Mutex<String>,
     /// Connected to read from replicas.
     pub reads: bool,
     pub to: mpsc::Sender<Msg>,
@@ -118,6 +121,11 @@ pub struct App {
     pub policy: ArcSwap<Policy>,
     pub reg: Registry,
     pub tenants: Tenants,
+    /// Of the whole group.
+    pub limit: Arc<Limiter>,
+    /// Connections of the group to other proxies.
+    pub elsewhere: AtomicU64,
+    pub ledger: Ledger,
     pub history: Option<History>,
     pub local: Arc<Local>,
     pub shared: Option<Arc<Shared>>,
@@ -157,7 +165,10 @@ impl App {
             started: common.started,
             policy: Default::default(),
             local,
-            tenants: Tenants::new(&cfg.tenants),
+            tenants: Tenants::new(&cfg.tenants, state.clone()),
+            limit: Limiter::new("g", state.clone(), &cfg.quota),
+            elsewhere: AtomicU64::new(0),
+            ledger: Default::default(),
             history: cfg.stats.history.then(Default::default),
             reg,
             shared: shared.map(|fdb| {
@@ -258,8 +269,51 @@ impl App {
                 p.rules.tables.len(),
                 p.rules.queries.len()
             );
+            self.tenants.apply(&p.rules.tenants, &self.local);
             self.policy.store(Arc::new(p));
+            if self.tenants.on() {
+                self.conn_ids
+                    .iter()
+                    .filter(|c| self.tenants.suspended(&c.user.lock()))
+                    .for_each(|c| c.cut.notify_one());
+            }
         }
+    }
+
+    /// Add what was used since the last time to the records.
+    pub async fn account(&self) {
+        let shared = |b: Option<&AtomicU64>| b.map_or(0, |b| b.load(Relaxed));
+        let t = self.reg.stripes.totals();
+        let hits = t.hit_local + t.hit_shared + t.coalesced;
+        let sent = t.bytes.iter().sum();
+        let refused = t.too_many_connections;
+        let whole = Used {
+            sums: [t.queries, hits, t.backend_us, t.refresh_us, t.saved_us, sent, t.waited_us, refused],
+            shared_bytes: shared(self.shared.as_ref().map(|s| &s.bytes)),
+            connections: self.reg.open.load(Relaxed) + self.elsewhere.load(Relaxed),
+        };
+        let mut all = vec![(String::new(), whole)];
+        for t in &self.tenants.all {
+            let u = t.usage();
+            let sums =
+                [u.queries, u.from_cache, u.backend_us, u.refresh_us, u.saved_us, u.sent_bytes, u.waited_us, u.refused];
+            let connections = t.open.load(Relaxed) + t.elsewhere.load(Relaxed);
+            all.push((t.name.clone(), Used { sums, shared_bytes: shared(Some(&t.shared_bytes)), connections }));
+        }
+        if let Err(e) = self.ledger.write(self.state.as_ref(), hour(now_ms()), all).await {
+            tracing::debug!("recording usage: {e:#}");
+        }
+    }
+
+    /// Quotas of connections are for all proxies together.
+    async fn count_connections(&self) -> Result<()> {
+        let Some(s) = &self.state else { return Ok(()) };
+        let mut mine = self.tenants.connections();
+        mine.insert(String::new(), self.reg.open.load(Relaxed));
+        let others = s.connections(&self.node, &mine).await?;
+        self.elsewhere.store(others.get("").copied().unwrap_or(0), Relaxed);
+        self.tenants.set_elsewhere(&others);
+        Ok(())
     }
 
     /// Rules at start: from FoundationDB, or from the file.
@@ -473,6 +527,20 @@ pub fn start_tasks(app: &Arc<App>) {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             a.backend.expire_idle();
+        }
+    });
+    let a = app.clone();
+    tokio::spawn(async move {
+        let mut i = 0;
+        loop {
+            i = (i + 1) % 4;
+            if let Err(e) = a.count_connections().await {
+                tracing::debug!("counting connections: {e:#}");
+            }
+            if i == 0 {
+                a.account().await;
+            }
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
         }
     });
     if app.history.is_some() {
