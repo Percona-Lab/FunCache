@@ -45,7 +45,7 @@ mod stub {
         pub async fn release(&self, _: Key) -> Result<()> {
             match *self {}
         }
-        pub async fn put(&self, _: Key, _: &Stored) -> Result<bool> {
+        pub async fn put(&self, _: Key, _: &Stored, _: Option<&str>) -> Result<bool> {
             match *self {}
         }
         pub async fn size(&self) -> Result<u64> {
