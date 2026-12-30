@@ -104,6 +104,40 @@ Clients on the same machine as FunCache are not named: for the server, they come
 The connection to the server is encrypted if the server offers it (`backend.tls`), whether the client encrypts its own or not. So an account with `REQUIRE SSL` can also log in
 from a client that does not encrypt the way to FunCache.
 
+### MariaDB clients and certificates
+
+The `mariadb` client checks the certificate of the server by default since 11.4, if it logs in with a password over the network. It refuses the certificate that FunCache makes for
+itself at start (`The certificate is NOT trusted`), and also a FunCache without TLS (`SSL is required`). Give FunCache a certificate for its host name:
+
+```toml
+[tls]
+cert = "/etc/funcache/server-cert.pem"
+key = "/etc/funcache/server-key.pem"
+```
+
+and the client the authority that signed it (`--ssl-ca`, or `ssl-ca` in the `[client]` section of its option file). This works with all login methods. Without `--ssl-ca`, a direct
+connection to MariaDB works because the server proves with the password that the certificate is its own. Through FunCache this works only for `mysql_native_password`, and if FunCache
+has the same certificate and key as the server. `--skip-ssl-verify-server-cert` turns the check off.
+
+## Login methods
+
+FunCache passes the messages of the login between client and server and stores no passwords, so most methods work. This was tested with the clients of
+MySQL 9.7, Percona Server 8.4 and MariaDB 12.3, with and without TLS on each side:
+
+| Method | Through FunCache |
+|---|---|
+| `mysql_native_password`, `caching_sha2_password`, `sha256_password` | work. MariaDB's `caching_sha2_password` needs TLS from FunCache to the server, unless the server has an RSA key; without FunCache it is the same |
+| `ed25519`, `parsec`, several methods for one account (`VIA ... OR ...`) | work |
+| PAM (`pam`, `auth_pam`, `auth_pam_compat`), and two factors with a password and PAM | work. See below for TLS |
+| `REQUIRE SSL` | works if the connection from FunCache to the server is encrypted; the way from the client does not count |
+| `REQUIRE X509`, `ISSUER`, `SUBJECT` | cannot work: only the client has the key of its certificate |
+| `auth_socket`, `unix_socket` | only for clients on the same machine with the same system user as FunCache; others are refused. See [Unix sockets](#unix-sockets) |
+| LDAP, OpenID Connect, Kerberos (GSSAPI), WebAuthn | not tested |
+
+Some methods, such as PAM, send the password as it is and rely on TLS. If the client encrypts its connection and FunCache has none to the server, FunCache refuses such a login
+instead of sending the password in the open, and logs why. Use `backend.tls = "required"`, a Unix socket, or a server on the same machine. In a network that you trust,
+`backend.cleartext_logins = true` allows it.
+
 ## Compression
 
 Clients that ask for compression get it, with zstd or zlib, whatever the server can do. This is worth it between data centers or cloud zones, where traffic costs money or time.

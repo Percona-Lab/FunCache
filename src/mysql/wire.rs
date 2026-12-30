@@ -51,7 +51,8 @@ pub mod cap {
         | PLUGIN_AUTH_LENENC
         | 1 << 22 // CAN_HANDLE_EXPIRED_PASSWORDS
         | SESSION_TRACK
-        | DEPRECATE_EOF;
+        | DEPRECATE_EOF
+        | 1 << 28; // MULTI_FACTOR_AUTHENTICATION
     /// Flags that influence the content of a response. SESSION_TRACK adds something only when a statement has
     /// changed the session; such responses are not stored.
     pub const IN_KEY: u32 = LONG_FLAG | IGNORE_SPACE | DEPRECATE_EOF;
@@ -157,6 +158,12 @@ impl Conn {
     }
     pub fn is_tls(&self) -> bool {
         !matches!(self.base(), Io::Plain(_))
+    }
+    /// Does the connection stay on this machine?
+    pub fn is_local(&self) -> bool {
+        let tcp =
+            |s: &Sock| matches!(s, Sock::Tcp(s) if s.peer_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback()));
+        self.sock().is_some_and(|s| s.is_unix() || tcp(s))
     }
     /// Can a password be sent as it is? Clients and servers agree that it can through a Unix socket.
     pub fn is_secure(&self) -> bool {
@@ -278,6 +285,12 @@ pub fn error(seq: u8, code: u16, state: &str, msg: &str) -> Bytes {
     p.extend_from_slice(state.as_bytes());
     p.extend_from_slice(msg.as_bytes());
     frame(seq, &p)
+}
+
+/// The same instead of a greeting. Clients don't expect the state there, and would show it as part of the message.
+pub fn early(e: &Bytes) -> Bytes {
+    let p = &e[4..];
+    frame(0, &[&p[..3], &p[9..]].concat())
 }
 
 /// The server has answered with an error instead of a greeting, for example because it has too many connections.

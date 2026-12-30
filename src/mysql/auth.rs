@@ -19,6 +19,8 @@ use sha2::Sha256;
 
 /// Not a real plugin, so the server always asks to switch.
 pub const NO_PLUGIN: &str = "funcache_relay";
+/// The answer is the password as it is, or a token as good as a password. Some clients send these only with TLS.
+const CLEARTEXT: [&[u8]; 3] = [b"mysql_clear_password", b"dialog", b"authentication_openid_connect_client"];
 const CACHING_SHA2: &[u8] = b"caching_sha2_password";
 
 pub struct Rsa {
@@ -225,6 +227,7 @@ pub async fn relay(
     mut reply: (u8, Bytes),
     rsa: &Rsa,
     user: &str,
+    cleartext_logins: bool,
 ) -> Result<Verdict> {
     // Through a Unix socket, a server can let users of the operating system in without a password. For the server, that
     // is the user that the proxy runs as, whoever the client is.
@@ -245,9 +248,21 @@ pub async fn relay(
         match p.first() {
             Some(0x00) => return Ok(Verdict::Ok(p.clone())),
             Some(0xff) => return Ok(Verdict::Denied(p.clone())),
-            Some(0xfe) => {
+            // 2: the next factor, for accounts with several.
+            Some(0xfe | 0x02) => {
                 let mut r = &p[1..];
                 let plugin = get_nul(&mut r);
+                // The client may send its password only because its own connection is encrypted.
+                let exposed = client.is_secure() && !back.is_secure() && !back.is_local();
+                if exposed && !cleartext_logins && plugin.is_some_and(|p| CLEARTEXT.contains(&p)) {
+                    tracing::warn!(
+                        "login of {user:?} refused: its password would go to the server without encryption. Use TLS there \
+                         (backend.tls), or set backend.cleartext_logins = true if the network is safe"
+                    );
+                    let e =
+                        format!("Access denied for user '{user}' (FunCache has no encrypted connection to the server)");
+                    return Ok(Verdict::Denied(payload(&error(0, 1045, "28000", &e))));
+                }
                 sha2 = plugin == Some(CACHING_SHA2);
                 key = (plugin == Some(b"sha256_password")).then_some(1);
                 salt = Bytes::copy_from_slice(r.strip_suffix(&[0]).unwrap_or(r));
@@ -282,6 +297,10 @@ pub async fn relay(
                 bseq = s.wrapping_add(1);
                 answer = encrypt(&k[1..], &answer, &salt)?.into();
             } else {
+                tracing::warn!(
+                    "login of {user:?}: the server has no RSA key to encrypt the password with, as is usual for MariaDB. \
+                     This account needs TLS between FunCache and the server (backend.tls)"
+                );
                 reply = (s, k);
                 continue;
             }

@@ -146,13 +146,15 @@ on `admin.listen`.
 ## Users and passwords
 
 The proxy greets the client, opens a server connection in the client's name, and passes the server's own challenge
-to the client. It never stores a password or a hash. Tested with `mysql_native_password`, `caching_sha2_password`,
-`ed25519` and `parsec`, with and without TLS on both sides. Two consequences:
+to the client. It never stores a password or a hash. The usual login methods of MySQL, Percona Server and MariaDB work,
+also PAM and two factors; [which ones, and what they need](docs/connections.md#login-methods). Three consequences:
 
 - The server sees the proxy's address. Accounts such as `'app'@'10.0.0.5'` must allow the proxy, and proxies that
   share a cache should match the same accounts.
 - With TLS from the client and none to the server, the proxy handles the password in memory for a moment during
   the first `caching_sha2_password` login, to encrypt it for the server.
+- MariaDB clients check the certificate by default since 11.4. They refuse the one that FunCache makes for itself, so
+  [give it one](docs/connections.md#mariadb-clients-and-certificates).
 
 Prefetching needs a connection with the right privileges and no password. It uses, in this order: the account in
 `[prefetch]` if set, an idle pooled connection of the same user, or an idle client connection of the same user
@@ -209,6 +211,7 @@ cargo test
 MYSQL=127.0.0.1:3306 MYSQL_ROOT=root:pw FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster tests/integration/run.py
 # Real replication in Docker: classic (MySQL), mariadb, group or galera
 tests/integration/topology.py classic
+tests/integration/logins.py mysql      # or percona, mariadb: every login method, with and without TLS on each side
 # Caching hints in frameworks, in Docker; the variables are explained in the file
 tests/frameworks/run.sh python node ruby php go java dotnet
 ```

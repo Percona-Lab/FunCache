@@ -154,6 +154,8 @@ section!(Backend {
     address: Addresses = Addresses(vec!["127.0.0.1:3306".into()]),
     tls: BackendTls = BackendTls::Preferred,
     ca: Option<String> = None,
+    /// Let clients with TLS send passwords as they are (PAM, LDAP) although the server is reached without.
+    cleartext_logins: bool = false,
     connect_timeout: Ms = Ms(5_000),
     source: Vec<std::net::IpAddr> = vec![],
     /// Tell the server who the client is.

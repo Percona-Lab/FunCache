@@ -23,6 +23,9 @@ address = "127.0.0.1:3306"
 # disabled, preferred, required (both encrypt without checking the certificate), or verify (needs ca).
 tls = "preferred"
 # ca = "/etc/funcache/ca.pem"
+# Accounts of PAM and LDAP send their password as it is. If the client has encrypted its connection and the one to the
+# server is not encrypted, such a login is refused, unless this is true or the server is on the same machine.
+cleartext_logins = false
 connect_timeout = "5s"
 # Local addresses to connect from, in turn. Every client has a connection to the server, and one local address has ports
 # for about 28,000 of them with the usual settings of Linux.

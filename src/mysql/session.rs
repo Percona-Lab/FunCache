@@ -273,7 +273,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
     let mut member = port.only().map(|a| Member::new(a.clone()));
     if common.open.load(Relaxed) > common.cfg.max_connections as u64 || member.as_ref().is_some_and(Member::full) {
         inc(&port.groups[0].reg.t().too_many_connections);
-        client.send(&error(0, 1040, "08004", FULL)).await?;
+        client.send(&wire::early(&error(0, 1040, "08004", FULL))).await?;
         return Ok(None);
     }
     let mut tried = vec![];
@@ -293,7 +293,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
         Ok(i) => i,
         Err(e) => {
             tracing::warn!("{}: {e:#}", port.groups[0].cfg.cluster);
-            client.send(&away(0, &e)).await?;
+            client.send(&wire::early(&away(0, &e))).await?;
             return Ok(None);
         }
     };
@@ -400,7 +400,17 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
             }
         }
     };
-    let ok = match relay(&mut client, &mut seq, &mut back.c, reply, &app.common.rsa, &login.user).await? {
+    let ok = match relay(
+        &mut client,
+        &mut seq,
+        &mut back.c,
+        reply,
+        &app.common.rsa,
+        &login.user,
+        app.cfg.backend.cleartext_logins,
+    )
+    .await?
+    {
         Verdict::Ok(p) => p,
         Verdict::Denied(p) => {
             inc(&app.reg.t().auth_failed);
@@ -853,7 +863,17 @@ impl Session {
         self.back.c.command(&frame(0, &l.change_user(&self.peer.to_string()))).await?;
         let r = self.back.c.packet().await?;
         let mut seq = f[3];
-        match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.common.rsa, &l.user).await? {
+        match relay(
+            &mut self.client,
+            &mut seq,
+            &mut self.back.c,
+            r,
+            &self.app.common.rsa,
+            &l.user,
+            self.app.cfg.backend.cleartext_logins,
+        )
+        .await?
+        {
             Verdict::Ok(ok) => {
                 self.seat = match self.app.seat(&l.user) {
                     Ok(s) => s,
