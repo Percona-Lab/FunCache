@@ -90,7 +90,7 @@ const LISTEN: &str = "127.0.0.1:3307";
 pub enum Protocol {
     /// Also MariaDB.
     Mysql,
-    /// Experimental: everything passes through, nothing is cached yet.
+    /// Experimental.
     Postgresql,
 }
 

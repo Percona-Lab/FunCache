@@ -9,7 +9,7 @@
 Every execution on the server is visible to the tests: they read views that contain UUID(), so two answers
 with the same id came from one execution.
 """
-import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request
+import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
 import faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
 
@@ -2059,6 +2059,47 @@ def prefetch_at_the_minimum_ttl(P):
     parallel(5, go)
     assert 5 <= len(ids) <= 10, f"{len(ids)} executions"
     assert len(slow) <= 4, slow
+
+
+@test("inv")
+def prefetch_seen_in_a_capture(P):
+    """A recording says why queries were not answered from the cache, and has no values in it."""
+    working(P)
+    r = direct(db=DB)
+    q(r, "create table cap (id int primary key, a varchar(99), n int)"); q(r, "insert into cap values (1, 'x', 0), (2, 'x', 0), (3, 'x', 0)")
+    q(r, "create table capw (id int primary key, n int)"); q(r, "insert into capw values (1, 0)")
+    c, w = P.connect(), P.connect()
+    out = f"{TMP}/capture-{secrets.token_hex(4)}"
+    cli = lambda *a: subprocess.Popen([BIN, "--admin", f"127.0.0.1:{P.admin}", "capture", "--for", "6s", *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p = cli("-o", out)
+    for _ in range(100):
+        if json.loads(urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/v1/trace").read())["trace"]["running"]: break
+        time.sleep(0.05)
+    h = "/* sqlcache: ttl=%s, prefetch=off */ select n, 'secret-value' from "
+    for i in range(8):
+        for _ in range(3): q(c, h % "60s" + "cap where id=1")   # ends with changes
+        for _ in range(2): q(c, h % "400ms" + "cap where id=2")   # the data of this one changes, too
+        q(w, "update capw set n = n + 1"); q(w, h % "60s" + "capw")   # its own write
+        q(c, h % "300ms" + "capw where n < 0")
+        q(c, "select rand(), n from cap")
+        time.sleep(0.25); q(r, "update cap set n = n + 1 where id = 3"); time.sleep(0.25)
+    text = p.communicate(timeout=30)[0]
+    eq(p.returncode, 0, text)
+    raw = gzip.open(out, "rt").read()
+    for x in ("secret-value", RP, "binlog-pw", f":{P.port}"): assert not x or x not in raw, x
+    assert "select n, ? from cap where id = ?" in raw and ".cap" in raw
+    tool = lambda *a: subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools/capture.py"), *a], capture_output=True, text=True, check=True).stdout
+    j = json.loads(tool(out, "--json")); m = j["misses"]
+    assert m["changed"]["queries"] >= 7 and m["own write or flush"]["queries"] >= 6 and m["first time"]["queries"] >= 3, m
+    if os.environ.get("SHOW"): print(tool(out))
+    model = j["replay"]["model of the present behaviour"]["hit_pct"]
+    assert abs(model - j["hit_pct_of_cacheable"]) < 20, j
+    # Without names.
+    p = subprocess.run([BIN, "--admin", f"127.0.0.1:{P.admin}", "capture", "--for", "1s", "--no-names", "-o", out + "b"], capture_output=True, text=True)
+    eq(p.returncode, 0, p.stderr); raw = gzip.open(out + "b", "rt").read(); tool(out + "b")
+    for x in (DB, "capw", "from cap", "rand()"): assert x not in raw, x
+    # An existing file stays as it is.
+    assert subprocess.run([BIN, "--admin", f"127.0.0.1:{P.admin}", "capture", "-o", out], capture_output=True).returncode != 0
 
 
 @test("inv")

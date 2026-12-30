@@ -10,9 +10,10 @@ use crate::pgsql::names::Names;
 use crate::policy::{Grant, InTransaction, Mins, No, Policy, Reads};
 use crate::prefetch::{insert, storable};
 use crate::sql::{Block, Directive};
-use crate::stats::{Digest, Source, TTLS_MS, add, inc, now_ms};
+use crate::stats::{Digest, SOURCE_NAMES, Source, TTLS_MS, add, inc, now_ms};
 use crate::tenants::Seat;
 use crate::topology::Server;
+use crate::trace::{Event, Note};
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -96,6 +97,8 @@ pub struct Core {
     /// For statistics: where the current answer came from, and why it could not come from the cache.
     pub source: Option<Source>,
     why: Option<usize>,
+    /// The current query is recorded.
+    note: Option<Note>,
 }
 
 #[derive(Clone)]
@@ -190,6 +193,7 @@ impl Core {
             held: vec![],
             source: None,
             why: None,
+            note: None,
         }
     }
 
@@ -291,6 +295,7 @@ impl Core {
     }
     /// A statement has written to this table; None = to any.
     pub fn wrote(&mut self, table: Option<String>) {
+        self.app.reg.stripes.trace.changed(table.as_deref().unwrap_or("*"), true);
         self.stamp(table.clone());
         if self.open {
             self.trx_wrote = true;
@@ -393,6 +398,13 @@ impl Core {
         }
     }
 
+    /// For the recording: why there was no answer in local memory.
+    fn remark(&mut self, why: &'static str) {
+        if let Some(n) = &mut self.note {
+            n.why = why;
+        }
+    }
+
     pub fn charge(&mut self, w: Work, bytes: u64) {
         let guess = std::mem::take(&mut self.guess);
         self.app.charge(&self.seat.0, guess, w.cost(bytes));
@@ -449,6 +461,9 @@ impl Core {
         }
         self.charge(if self.why.is_some() { Work::Pass } else { Work::Fill }, x.bytes);
         self.app.reg.backend(d, x.us, x.bytes, x.error.is_some());
+        if let Some(n) = &mut self.note {
+            (n.db_us, n.bytes) = (n.db_us + x.us, x.bytes);
+        }
         let t = self.app.reg.t();
         let source = if let Some(i) = self.why {
             add(&t.not_cached_us[i], x.us);
@@ -464,6 +479,9 @@ impl Core {
     /// Count an answer that did not need the server.
     fn served(&mut self, d: &Digest, source: Source, bytes: usize, saved_us: u64) {
         self.source = Some(source);
+        if let Some(n) = &mut self.note {
+            n.bytes = bytes as u64;
+        }
         let t = self.app.reg.t();
         let (all, one) = match source {
             Source::Local => (&t.hit_local, &d.c.hit_local),
@@ -498,12 +516,29 @@ pub async fn select<P: Protocol>(
     let plan = q.plan(d, directive);
     let ok = plan.grant.map(drop).and_then(|_| if fit { q.allowed(d) } else { Err(No::SessionState) });
     q.count(d, ok);
+    let run = q.app.reg.stripes.trace.follows(key);
+    q.note = run.is_some().then(|| Note { since: Instant::now(), why: "", us: 0, db_us: 0, bytes: 0 });
     q.wait_for_units(d).await;
     let since = Instant::now();
-    if ok.is_err() || !P::whole(f) {
-        return direct(s, f, key, d, since).await;
+    let r = if ok.is_err() || !P::whole(f) {
+        direct(s, f, key, d, since).await
+    } else {
+        cached(s, Request { frame: f, key, digest: d, directive, plan, cmd, since }).await
+    };
+    let q = s.q();
+    if let (Some(run), Some(mut note), Some(source)) = (run, q.note.take(), q.source) {
+        let why = q.why.map_or(note.why.into(), |i| No::ALL[i].name().into());
+        note.us = note.since.elapsed().as_micros() as u64;
+        run.add(Event::Query {
+            key,
+            digest: d.clone(),
+            user: q.seat.0.clone(),
+            note,
+            why,
+            source: SOURCE_NAMES[source as usize],
+        });
     }
-    cached(s, Request { frame: f, key, digest: d, directive, plan, cmd, since }).await
+    r
 }
 
 /// Before a query runs on the database: wait until the limits of the user and the group allow it.
@@ -625,12 +660,26 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
     }
     let mut gate = None;
     for _ in 0..8 {
-        if let Some(e) = local.get(&r.key).filter(|e| fresh(e)) {
-            return reply(s, &crate::pack::used(&app, e), Source::Local).await;
+        let found = local.get(&r.key);
+        if let Some(e) = found.as_ref().filter(|e| fresh(e)) {
+            return reply(s, &crate::pack::used(&app, e.clone()), Source::Local).await;
+        }
+        if s.q().note.is_some_and(|n| n.why.is_empty()) {
+            s.q().remark(match (&found, &*old.lock()) {
+                (None, _) => "absent",
+                (Some(e), _) if e.s.created <= floor => "own write or flush",
+                (_, Some(Old::Changed(..))) => "changed",
+                (_, Some(Old::Unconfirmed)) => "unconfirmed",
+                (Some(_), None) => "expired",
+            });
         }
         // What a replica returns now may be too old to be kept.
-        let Some(behind) = s.q().behind_ms().filter(|b| *b < grant.ttl_ms) else { break };
+        let Some(behind) = s.q().behind_ms().filter(|b| *b < grant.ttl_ms) else {
+            s.q().remark("replica lag");
+            break;
+        };
         if !may_fill || local.skipped(r.key, now_ms()) {
+            s.q().remark(if may_fill { "result not storable" } else { "transaction" });
             break;
         }
         let flight = match local.flights.join(r.key, app.cfg.cache.max_same_query) {
@@ -670,6 +719,9 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             mins: r.plan.mins.clone(),
         });
         let early = local.evictions.early(r.key);
+        if early {
+            s.q().remark("evicted");
+        }
         let good = |x: &Stored| young(x) && current(changes.check(x, tables, mins));
         let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
             Acquired::Hit(x) => {

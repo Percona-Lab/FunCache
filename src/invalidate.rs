@@ -12,7 +12,7 @@ use crate::mysql::backend::{BackConn, rows};
 use crate::mysql::wire::{frame, parse_error};
 use crate::policy::Mins;
 use crate::sql;
-use crate::stats::now_ms;
+use crate::stats::{Stripes, now_ms};
 use crate::topology::Server;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use dashmap::DashMap;
@@ -89,6 +89,7 @@ pub enum Old {
 
 /// The changes of one server group.
 pub struct Changes {
+    stats: Arc<Stripes>,
     pub on: bool,
     pub min_ttl: u64,
     fallback: u64,
@@ -105,9 +106,10 @@ pub struct Changes {
 }
 
 impl Changes {
-    pub fn new(cfg: &Config) -> Self {
+    pub fn new(cfg: &Config, stats: Arc<Stripes>) -> Self {
         let i = &cfg.invalidation;
         Changes {
+            stats,
             on: i.enabled,
             min_ttl: i.min_ttl.0,
             fallback: i.fallback_ttl.0,
@@ -198,6 +200,7 @@ impl Changes {
         let now = now_ms();
         for (seq, tables) in &news.marks {
             for t in tables {
+                self.stats.trace.changed(t, false);
                 if t == ALL || self.tables.len() >= MAX_TABLES && !self.tables.contains_key(t) {
                     self.all.fetch_max(*seq, Relaxed);
                 } else {
@@ -835,7 +838,7 @@ mod tests {
     fn changes() -> Changes {
         let mut cfg = Config::default();
         cfg.invalidation.enabled = true;
-        Changes::new(&cfg)
+        Changes::new(&cfg, Default::default())
     }
     fn news(seq: u64, t: &[&str]) -> News {
         News { seq, marks: vec![(seq, t.iter().map(|t| t.to_string()).collect())], beat: None }

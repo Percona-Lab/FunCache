@@ -25,6 +25,7 @@ mod sql;
 mod stats;
 mod tenants;
 mod topology;
+mod trace;
 mod usage;
 
 use anyhow::{Context, Result, bail};
@@ -111,6 +112,24 @@ enum Cmd {
         since: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Record what happens to queries for a while, into a file for finding out what the cache could do better
+    #[command(
+        long_about = "Record what happens to queries for a while, into a file for finding out what the cache could do better: \
+        why queries were not answered from the cache, what clients waited for, and what was done in vain. The file has the texts of \
+        queries without values, names of tables and users, settings and statistics; no values, results, accounts or addresses. \
+        Queries are not held up; memory for up to 100 MB is used meanwhile"
+    )]
+    Capture {
+        /// How long, for example 5m or 1h (at most 24h)
+        #[arg(long = "for", default_value = "5m")]
+        time: String,
+        /// Where to: a new file
+        #[arg(short, long, default_value = "funcache-capture.gz")]
+        output: String,
+        /// Only hashes instead of texts of queries and names of tables and users
+        #[arg(long)]
+        no_names: bool,
     },
     /// Show query patterns with their statistics
     Queries {
@@ -492,6 +511,11 @@ fn ctl(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Capture { time, output, no_names } => {
+            let g = cli.server_group.as_ref().map(|g| format!("?server_group={}", enc(g))).unwrap_or_default();
+            let data = || http_bytes(&cli.admin, cli.token.as_deref(), "GET", &format!("/v1/trace/data{g}"), None);
+            capture(&call, &data, time, output, !no_names)
+        }
         Cmd::Rules => show(call("GET", "/v1/rules", None)?),
         Cmd::Queries { sort, limit, since, all_nodes, json } => {
             let since = since.as_ref().map(|s| format!("&since={}", enc(s))).unwrap_or_default();
@@ -562,7 +586,90 @@ fn ctl(cli: &Cli) -> Result<()> {
 }
 
 /// A plain HTTP/1.0 request; enough for our own admin interface.
+type Call<'a> = dyn Fn(&str, &str, Option<Value>) -> Result<Value> + 'a;
+
+/// Record for a while, and put the recording into a file, between what the proxy says before and after.
+fn capture(call: &Call, data: &dyn Fn() -> Result<Vec<u8>>, time: &str, output: &str, names: bool) -> Result<()> {
+    let seconds = sql::parse_duration_ms(time).with_context(|| format!("bad duration {time:?}"))?.div_ceil(1000);
+    let mut f = std::fs::File::create_new(output).with_context(|| format!("creating {output}"))?;
+    let section = |when: &str| -> Result<Vec<u8>> {
+        let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::new(6));
+        let mut put = |name: &str, mut v: Value| {
+            without_addresses(&mut v);
+            writeln!(gz, "{}", json!([when, name, v]))
+        };
+        put("about", call("GET", "/v1/trace", None)?)?;
+        let status = call("GET", "/v1/status", None)?;
+        put(
+            "totals",
+            json!({ "totals": status["totals"], "local_cache": status["local_cache"], "uptime_s": status["uptime_s"] }),
+        )?;
+        if names {
+            put("status", status)?;
+            put("queries", call("GET", "/v1/queries?limit=1000&since=start", None)?)?;
+            put("changes", call("GET", "/v1/changes", None)?)?;
+            if when == "after" {
+                put("report", call("GET", "/v1/report?format=json", None)?)?;
+                put("rules", call("GET", "/v1/rules", None)?)?;
+                put("servers", call("GET", "/v1/servers", None)?)?;
+            }
+        }
+        Ok(gz.finish()?)
+    };
+    let r = (|| {
+        let before = section("before")?;
+        call("POST", "/v1/trace", Some(json!({ "seconds": seconds, "names": names })))?;
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds + 30);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let s = &call("GET", "/v1/trace", None)?["trace"];
+            eprint!(
+                "\r{} of {seconds} s, {} events, {} KB   ",
+                s["elapsed"],
+                s["events"],
+                s["bytes"].as_u64().unwrap_or(0) >> 10
+            );
+            if s["ready"] == true {
+                eprintln!();
+                break;
+            }
+            anyhow::ensure!(std::time::Instant::now() < end, "the recording does not end");
+        }
+        // Three compressed parts one after the other are one valid file.
+        f.write_all(&[before, data()?, section("after")?].concat())?;
+        anyhow::Ok(())
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(output);
+    }
+    r?;
+    println!("{output}: {} KB. To read it: tools/capture.py {output}", std::fs::metadata(output)?.len() >> 10);
+    Ok(())
+}
+/// What says where the servers are is of no use for the analysis.
+fn without_addresses(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                if ["address", "node", "host", "source"].contains(&k.as_str()) && v.is_string() {
+                    let h = blake3::hash(v.as_str().unwrap_or("").as_bytes()).to_hex();
+                    *v = json!(format!("#{}", &h[..8]));
+                } else {
+                    without_addresses(v);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(without_addresses),
+        _ => {}
+    }
+}
+
 fn http(addr: &str, token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+    let r = http_bytes(addr, token, method, path, body)?;
+    let r = String::from_utf8_lossy(&r);
+    Ok(serde_json::from_str(&r).unwrap_or(Value::String(r.into_owned())))
+}
+fn http_bytes(addr: &str, token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Result<Vec<u8>> {
     let mut s = std::net::TcpStream::connect(addr).with_context(|| format!("connecting to the proxy at {addr}"))?;
     let b = body.map(|b| b.to_string()).unwrap_or_default();
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
@@ -571,12 +678,14 @@ fn http(addr: &str, token: Option<&str>, method: &str, path: &str, body: Option<
         "{method} {path} HTTP/1.0\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
         b.len()
     )?;
-    let mut r = String::new();
-    s.read_to_string(&mut r)?;
-    let (head, body) = r.split_once("\r\n\r\n").context("bad answer")?;
-    let v: Value = serde_json::from_str(body).unwrap_or(Value::String(body.into()));
+    let mut r = vec![];
+    s.read_to_end(&mut r)?;
+    let at = r.windows(4).position(|w| w == b"\r\n\r\n").context("bad answer")?;
+    let body = r.split_off(at + 4);
+    let head = String::from_utf8_lossy(&r);
     if !head.split(' ').nth(1).is_some_and(|c| c.starts_with('2')) {
-        bail!("{}", v["error"].as_str().or(v.as_str()).unwrap_or(head));
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::String(String::from_utf8_lossy(&body).into()));
+        bail!("{}", v["error"].as_str().or(v.as_str()).unwrap_or(&head));
     }
-    Ok(v)
+    Ok(body)
 }

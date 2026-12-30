@@ -202,7 +202,7 @@ impl App {
             node: common.node.clone(),
             started: common.started,
             policy: Default::default(),
-            changes: Changes::new(&cfg),
+            changes: Changes::new(&cfg, reg.stripes.clone()),
             local: ArcSwap::new(common.local.clone()),
             quota: Default::default(),
             tenants: Tenants::new(&cfg, state.clone()),

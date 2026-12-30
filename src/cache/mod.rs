@@ -130,7 +130,22 @@ impl Drop for Entry {
                 t.local_saved.fetch_sub((self.len() - self.s.wire.len()) as u64, Relaxed);
             }
         }
-        if !*self.refreshed.get_mut() {
+        let refresh = *self.refreshed.get_mut();
+        // Not if it lives on in another form.
+        if *self.kept.get_mut() && Arc::strong_count(&self.hits) == 1 {
+            self.spec.ctx.stats.trace.add(self.key, || crate::trace::Event::Ended {
+                key: self.key,
+                why: match () {
+                    _ if self.replaced.load(Relaxed) => "replaced",
+                    _ if self.s.expires <= now_ms() => "expired",
+                    _ => "removed",
+                },
+                hits: self.hits.load(Relaxed),
+                refresh,
+                age_ms: now_ms().saturating_sub(self.s.created),
+            });
+        }
+        if !refresh {
             return;
         }
         let (c, hits, us) = (&self.spec.digest.c, self.hits.load(Relaxed) as u64, self.s.runtime_us);
@@ -197,6 +212,9 @@ impl Entry {
             kept: AtomicBool::new(false),
             replaced: AtomicBool::new(false),
         })
+    }
+    pub fn is_refresh(&self) -> bool {
+        self.refreshed.load(Relaxed)
     }
     pub fn packed(&self) -> bool {
         self.raw > 0

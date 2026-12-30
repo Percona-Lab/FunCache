@@ -374,7 +374,11 @@ impl Drop for Client {
 
 const STRIPES: usize = 16;
 #[derive(Default)]
-pub struct Stripes([Stripe; STRIPES]);
+pub struct Stripes {
+    all: [Stripe; STRIPES],
+    /// The recording of the server group.
+    pub trace: crate::trace::Trace,
+}
 
 /// The one of `STRIPES` sets that this thread uses.
 pub fn stripe() -> usize {
@@ -385,19 +389,19 @@ pub fn stripe() -> usize {
 
 impl Stripes {
     pub fn mine(&self) -> &Stripe {
-        &self.0[stripe()]
+        &self.all[stripe()]
     }
     pub fn totals(&self) -> TotalCounts {
-        self.0.iter().fold(Default::default(), |a: TotalCounts, s| a.plus(&s.totals.get()))
+        self.all.iter().fold(Default::default(), |a: TotalCounts, s| a.plus(&s.totals.get()))
     }
     /// How many clients are active, and idle in a transaction.
     pub fn doing(&self) -> [u64; 2] {
-        let sum = |i: usize| self.0.iter().fold(0u64, |a, s| a.wrapping_add(s.doing[i].load(Relaxed)));
+        let sum = |i: usize| self.all.iter().fold(0u64, |a, s| a.wrapping_add(s.doing[i].load(Relaxed)));
         // While a client moves from one stripe to another, a sum can be below 0 for a moment.
         [sum(0), sum(1)].map(|n| (n as i64).max(0) as u64)
     }
     pub fn times(&self) -> TimesCounts {
-        self.0.iter().fold(Default::default(), |a: TimesCounts, s| a.plus(&s.times.get()))
+        self.all.iter().fold(Default::default(), |a: TimesCounts, s| a.plus(&s.times.get()))
     }
 }
 
@@ -664,8 +668,8 @@ mod tests {
     #[test]
     fn counters_from_several_threads() {
         let s = Arc::new(Stripes::default());
-        inc(&s.0[1].bytes[2]);
-        inc(&s.0[3].bytes[2]);
+        inc(&s.all[1].bytes[2]);
+        inc(&s.all[3].bytes[2]);
         let a = s.totals();
         assert_eq!(a.bytes, [0, 0, 2, 0, 0]);
         inc(&s.mine().queries);

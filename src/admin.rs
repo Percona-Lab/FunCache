@@ -48,7 +48,7 @@ struct AskGroup {
 /// The groups the request is about.
 fn chosen(all: &[Arc<App>], parts: &Uri) -> Result<Vec<Arc<App>>, Fail> {
     let bad = |e: String| Fail(StatusCode::BAD_REQUEST, e);
-    let Query(q) = Query::<AskGroup>::try_from_uri(parts).map_err(|e| bad(e.to_string()))?;
+    let Query(q) = Query::<AskGroup>::try_from_uri(parts).map_err(|e| Fail(StatusCode::CONFLICT, e.to_string()))?;
     let Some(name) = q.server_group else { return Ok(all.to_vec()) };
     match all.iter().find(|a| a.cfg.cluster == name) {
         Some(a) => Ok(vec![a.clone()]),
@@ -92,6 +92,8 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/v1/rules/quota/{user}", patch(patch_user).delete(del_user_quota))
         .route("/v1/explain", post(explain))
         .route("/v1/flush", post(flush))
+        .route("/v1/trace", get(trace_status).post(trace_start).delete(trace_stop))
+        .route("/v1/trace/data", get(trace_data))
         .with_state(app.clone());
     let all = match mode {
         Mcp::Off => api,
@@ -129,6 +131,58 @@ async fn auth(State(app): S, mut req: Request, next: Next) -> Response {
     }
     req.extensions_mut().insert(access);
     next.run(req).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskTrace {
+    seconds: u64,
+    /// With the texts of queries, without values, and names of tables and users.
+    #[serde(default = "yes")]
+    names: bool,
+}
+fn yes() -> bool {
+    true
+}
+/// Record what happens to queries: see `crate::trace`.
+async fn trace_start(One(a): One, Json(q): Json<AskTrace>) -> Out {
+    crate::trace::Trace::start(&a.reg.stripes, q.seconds, q.names)
+        .map_err(|e| Fail(StatusCode::CONFLICT, e.to_string()))?;
+    Ok(Json(a.reg.stripes.trace.status()))
+}
+async fn trace_stop(One(a): One) -> Out {
+    a.reg.stripes.trace.stop();
+    Ok(Json(a.reg.stripes.trace.status()))
+}
+async fn trace_data(One(a): One) -> Result<Response, Fail> {
+    let d = a.reg.stripes.trace.data().ok_or_else(|| Fail(StatusCode::NOT_FOUND, "no finished recording".into()))?;
+    Ok(([(header::CONTENT_TYPE, "application/gzip")], d).into_response())
+}
+/// Also the settings and the machine, as far as they matter for what the cache does. No accounts or addresses.
+async fn trace_status(One(a): One) -> Out {
+    let c = &a.cfg;
+    let memory = std::fs::read_to_string("/proc/meminfo").ok();
+    let memory = memory.and_then(|m| m.split_whitespace().nth(1)?.parse::<u64>().ok()).map(|k| k * 1024);
+    let latency = a.shared.as_ref().map(|s| s.costs.look.get());
+    Ok(Json(json!({
+        "trace": a.reg.stripes.trace.status(),
+        "machine": { "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()), "memory_bytes": memory },
+        "settings": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": format!("{:?}", c.protocol),
+            "threads": c.threads,
+            "local_bytes": a.local().capacity(),
+            "max_result": c.cache.max_result.0,
+            "compress": format!("{:?}", c.cache.compress),
+            "in_transaction": format!("{:?}", c.cache.in_transaction),
+            "read_your_writes": c.cache.read_your_writes,
+            "prefetch": { "enabled": c.prefetch.enabled, "min_hits": c.prefetch.min_hits, "max_age_ms": c.prefetch.max_age.0,
+                "concurrency": c.prefetch.concurrency, "borrow_max_ms": c.prefetch.borrow_max.0, "account": c.prefetch.user.is_some() },
+            "invalidation": { "enabled": a.changes.on, "min_ttl_ms": c.invalidation.min_ttl.0, "fallback_ttl_ms": c.invalidation.fallback_ttl.0 },
+            "shared": a.shared.is_some().then(|| json!({ "share": format!("{:?}", c.fdb.share), "min_ttl_ms": c.fdb.min_ttl.0, "lookup_us": latency })),
+            "pool": c.pool.enabled,
+        },
+    })))
 }
 
 #[derive(Deserialize)]

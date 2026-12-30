@@ -18,6 +18,7 @@ Use the MCP tools of FunCache if they are there, otherwise the command line (`FU
 | `list_queries` | `funcache queries --sort load --json` |
 | `explain_query` | `funcache explain "SELECT ..." --user app --database shop` |
 | `changes` | `funcache changes` |
+| (none) | `funcache capture --for 10m -o FILE` |
 | `list_rules` | `funcache rules` |
 | `set_query_rule` | `funcache set query ID --ttl 10s` |
 | `set_table_rule`, `set_user_rule` | `funcache set table db.t --ttl 5m`, `funcache set user u --ttl 10s` |
@@ -42,6 +43,12 @@ Use the MCP tools of FunCache if they are there, otherwise the command line (`FU
 6. **Note what was there before.** The MCP tools return it as `Before`. With the command line, run `funcache rules` first.
 7. **Check after a few minutes** with `report` and a short `since`: did "database time saved" go up, is the query answered from the
    cache, do its refreshes get used? If not, remove the rule. A rule that saves nothing is only a risk.
+
+## If the reasons are not clear
+
+`funcache capture --for 10m -o FILE` records what happens to each query, and `tools/capture.py FILE` from the repository of FunCache says why queries were not answered from the cache, what clients waited for,
+what was done in vain, and how the same requests would have gone with other settings. Use it when the hit rate is low although rules exist, or when clients wait for queries that are cached. Compare "model of the present behaviour" with
+"what really happened" first; if they differ much, do not use the other lines. The file has names and texts of queries without values: ask before it leaves the company (`--no-names` leaves them out).
 
 ## If changes in the database are followed
 

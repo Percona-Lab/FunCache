@@ -5,6 +5,7 @@ Ways to look at the same numbers:
 | | Good for |
 |---|---|
 | `funcache report` | Does the cache help this application, and what should I change? Start here. |
+| [`funcache capture`](#recording-for-an-analysis) | A file with everything that happened for a few minutes, to find out why the cache does not do better |
 | `funcache queries` | All query patterns, sorted by `load`, `calls`, `repeat`, `hits`, `saved` or `refresh` |
 | `funcache explain "SELECT ..."` | Would this statement be cached, for how long and by which rule, or why not? |
 | [MCP server](mcp.md) | The same for AI assistants |
@@ -63,6 +64,32 @@ answers. If the result changes all the time, it is 1 s, and you have to decide w
 A query whose rows come back in a different order each time also counts as changed.
 
 The report covers one proxy. `funcache queries --all-nodes` and Grafana add up several.
+
+## Recording for an analysis
+
+The report has sums. Why a query had to wait at a certain moment, and whether something else would have been better, needs the order of events:
+
+```sh
+funcache capture --for 10m -o shop.gz     # on the machine of the proxy, or with --admin and --token
+tools/capture.py shop.gz                  # anywhere with Python 3
+```
+
+Record at a time with the usual load, or while the problem is there. The script says
+
+- why queries went to the database although they may be cached: *first time*, *expired*, *changed* data, *removed to make room*, an *own write*, and how long clients waited for each reason
+- which patterns made clients wait the longest
+- what was done in vain: results that nobody used, queries that ran again and returned the same
+- how the same requests would have gone with other settings: without refreshes, with more memory, a longer TTL, a minimum TTL, or popular results refreshed as soon as their data changes.
+  This is a simple model. It shows its version of the present behaviour next to what really happened, so you see how far to trust it.
+
+You can also give the file to an AI assistant, together with the question how old results may be.
+
+**What is in it.** Texts of queries with `?` in place of values, names of tables and users, rules, settings, statistics, and for each query its time, reason and duration. No values, results, passwords or addresses; which queries and results are
+the same is known by hashes. `--no-names` leaves out texts and names, too. Look into the file before you give it away: `zcat shop.gz | less`.
+
+**What it costs.** Nothing is written to disk by the proxy, and it uses at most about 100 MB of memory. Queries are followed completely or not at all; if there are many, FunCache follows only a part of them, so that a file has about 1 million events.
+At 85,000 queries per second on 4 CPUs, recording 1 million events within 8 seconds took 2.7 µs of CPU time per query, and the throughput was 4% lower. Spread over 10 minutes it is a small part of that. Without a recording it costs nothing that we could measure.
+The recording stays in the proxy for an hour if the command was interrupted: `GET /v1/trace/data`.
 
 ## Prometheus and Grafana
 

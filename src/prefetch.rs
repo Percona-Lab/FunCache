@@ -7,6 +7,7 @@ use crate::limiter::Work;
 use crate::mysql::backend::{Exec, replay, rerun, reset};
 use crate::mysql::wire::status;
 use crate::stats::{add, inc, now_ms};
+use crate::trace::Event;
 use anyhow::Result;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
@@ -64,6 +65,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     let at = if want { min_end(app, &e).map_or(at, |m| m.min(at).max(now)) } else { at };
     e.wanted.store(want, Relaxed);
     app.sched.at(at, &e);
+    crate::trace::stored(&e, e.is_refresh());
     app.local().insert(&crate::pack::for_local(app, &e));
 }
 
@@ -140,6 +142,7 @@ enum Next {
 }
 
 async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
+    let no = |why: &'static str| app.reg.stripes.trace.add(e.key, || Event::NoRefresh { key: e.key, why });
     let spec = &e.spec;
     let policy = app.policy.load_full();
     let Ok(grant) = policy.decide(&spec.ctx.user, &spec.reads, &spec.digest, spec.directive) else {
@@ -151,6 +154,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     // Units are short: leave them to queries that someone waits for.
     let tenant = &spec.ctx.tenant;
     if app.limit.exhausted() || tenant.limit.exhausted() || app.db.exhausted() || tenant.db.exhausted() {
+        no("limits");
         return Next::LetExpire;
     }
     let local = app.local();
@@ -171,7 +175,10 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     };
     let mut held = vec![];
     for l in [&tenant.db, &app.db].into_iter().filter(|l| l.on()) {
-        let Some(h) = l.enter_if_free().await else { return Next::Retry };
+        let Some(h) = l.enter_if_free().await else {
+            no("limits");
+            return Next::Retry;
+        };
         held.push(h);
     }
     let (created, seq) = (now_ms(), app.changes.position(0, 0));
@@ -179,10 +186,12 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
         Ok(Some(x)) => x,
         Ok(None) => {
             inc(&app.reg.t().refresh_no_connection);
+            no("no connection");
             return Next::Retry;
         }
         Err(err) => {
             inc(&app.reg.t().refresh_failed);
+            no("failed");
             tracing::debug!("refresh of {}: {err:#}", spec.digest.id_text);
             return Next::LetExpire;
         }
