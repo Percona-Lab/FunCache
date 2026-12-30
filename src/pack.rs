@@ -1,15 +1,25 @@
-//! Compression of results in the local cache with LZ4, where it is worth it. What a query pattern gave before says whether
+//! Compression of results in the local cache with LZ4 or zstd, where it is worth it. What a query pattern gave before says whether
 //! to try. A result that is used often is kept as it is, since each use would have to decompress it.
 
 use crate::app::App;
 use crate::cache::Entry;
-use crate::config::{self, Compress};
+use crate::config::{self, Compress, PackMethod};
 use crate::sharing::Avg;
 use crate::stats::{add, inc, now_ms};
 use bytes::Bytes;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
+
+/// Zstandard's own mark. As the length in front of LZ4 data it would be 4 GB, more than any result has.
+const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+thread_local! {
+    // Making these is slow.
+    static PACK: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static UNPACK: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+}
 
 /// How well the results of a pattern compress.
 #[derive(Default)]
@@ -35,12 +45,27 @@ fn pack(s: &Shrink, wire: &Bytes, c: &config::Cache) -> Option<Bytes> {
     if !s.promising(c.compress_min_saving, c.compress_retry) {
         return None;
     }
-    let p = lz4_flex::compress_prepend_size(wire);
+    let p = match c.compress_method {
+        PackMethod::Lz4 => lz4_flex::compress_prepend_size(wire),
+        PackMethod::Zstd => PACK.with_borrow_mut(|z| {
+            if z.is_none() {
+                *z = zstd::bulk::Compressor::new(c.compress_level).ok();
+            }
+            z.as_mut()?.compress(wire).ok()
+        })?,
+    };
     s.learn(wire.len(), p.len());
     (p.len() as f64 <= wire.len() as f64 * (1.0 - c.compress_min_saving)).then(|| Bytes::copy_from_slice(&p))
 }
 
-pub fn unpack(b: &Bytes) -> Vec<u8> {
+/// `len`: the length before compression.
+pub fn unpack(b: &Bytes, len: usize) -> Vec<u8> {
+    if b.starts_with(&ZSTD) {
+        return UNPACK.with_borrow_mut(|z| {
+            let z = z.get_or_insert_with(|| zstd::bulk::Decompressor::new().expect("memory for zstd"));
+            z.decompress(b, len).expect("compressed by this process")
+        });
+    }
     lz4_flex::decompress_size_prepended(b).expect("compressed by this process")
 }
 
@@ -81,20 +106,24 @@ mod tests {
 
     #[test]
     fn learns_what_compresses() {
-        let c = config::Cache::default();
+        for compress_method in [PackMethod::Lz4, PackMethod::Zstd] {
+            learns(&config::Cache { compress_method, ..Default::default() });
+        }
+    }
+    fn learns(c: &config::Cache) {
         let (rows, s) = (Bytes::from("id 1 name customer state paid ".repeat(100)), Shrink::default());
-        let p = pack(&s, &rows, &c).unwrap();
-        assert!(p.len() < rows.len() / 4 && unpack(&p) == rows);
-        assert!((0..100).all(|_| pack(&s, &rows, &c).is_some()));
+        let p = pack(&s, &rows, c).unwrap();
+        assert!(p.len() < rows.len() / 4 && unpack(&p, rows.len()) == rows);
+        assert!((0..100).all(|_| pack(&s, &rows, c).is_some()));
         // Noise: tried again only now and then.
         let mut noise = vec![0; 3000];
         aws_lc_rs::rand::fill(&mut noise).unwrap();
         let (noise, s) = (Bytes::from(noise), Shrink::default());
-        assert!(pack(&s, &noise, &c).is_none() && s.to.get().unwrap() > 0.9);
+        assert!(pack(&s, &noise, c).is_none() && s.to.get().unwrap() > 0.9);
         let tries = (0..500).filter(|_| s.promising(c.compress_min_saving, c.compress_retry)).count();
         assert_eq!(tries, 10);
         // The data has changed: found out after a while.
-        let found = (0..2000).position(|_| pack(&s, &rows, &c).is_some() && s.promising(0.25, u32::MAX)).unwrap();
+        let found = (0..2000).position(|_| pack(&s, &rows, c).is_some() && s.promising(0.25, u32::MAX)).unwrap();
         assert!(found < 500, "{found}");
     }
 }

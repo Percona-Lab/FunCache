@@ -210,7 +210,7 @@ impl Entry {
             return self.s.wire.clone();
         }
         let start = std::time::Instant::now();
-        let b = crate::pack::unpack(&self.s.wire);
+        let b = crate::pack::unpack(&self.s.wire, self.len());
         let t = self.spec.ctx.stats.mine();
         inc(&t.unpacked);
         add(&t.unpack_ns, start.elapsed().as_nanos() as u64);

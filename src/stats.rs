@@ -417,7 +417,9 @@ pub struct Digest {
     pub run_us: Avg,
     /// Which part of the lookups in the shared cache found a result lately.
     pub found: Avg,
+    /// In the local cache, and in the shared one, which always uses LZ4.
     pub shrink: crate::pack::Shrink,
+    pub shrink_shared: crate::pack::Shrink,
     /// Database time, with and without the cache.
     pub recent: Recent,
 }
@@ -479,6 +481,7 @@ impl Digest {
             run_us: Avg::default(),
             found: Avg::starting_at(1.0),
             shrink: Default::default(),
+            shrink_shared: Default::default(),
             recent: Default::default(),
         }
     }

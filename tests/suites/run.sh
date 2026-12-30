@@ -55,7 +55,7 @@ for i in $(seq 0 $((PARTS - 1))); do
     { printf 'listen = "127.0.0.1:%s"\n[backend]\naddress = "127.0.0.1:%s"\ntls = "disabled"\n[admin]\nlisten = "127.0.0.1:%s"\n[policy]\nfile = "%s"\n' $other $((p + 2)) $((p + 4)) "$w/rules$i.toml"
       [ -z "$cache" ] || printf '[invalidation]\nenabled = true\nuser = "funcache_log"\npassword = "%s"\n' "$MTR_PASSWORD"
       # So that decompression is tested, too.
-      [ "$mode" != comment ] || printf '[cache]\ncompress = "always"\ncompress_min_size = "100"\ncompress_min_saving = 0.05\n'; } >"$w/$i.toml"
+      [ "$mode" != comment ] || printf '[cache]\ncompress = "always"\ncompress_method = "zstd"\ncompress_min_size = "100"\ncompress_min_saving = 0.05\n'; } >"$w/$i.toml"
     "$FUNCACHE" serve -c "$w/$i.toml" >"$out/funcache$i.log" 2>&1 & pids+=($!)
     TRIES=20 ask $other || { cat "$out/funcache$i.log"; exit 1; }
     [ -z "$cache" ] || "$FUNCACHE" --admin 127.0.0.1:$((p + 4)) set user root --ttl 1h --in-transaction until_write >/dev/null

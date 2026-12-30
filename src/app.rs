@@ -684,7 +684,7 @@ async fn hold(
     };
     if let Ok((s, spec)) = result {
         let tenant = &spec.ctx.tenant;
-        match shared.fdb.put(key, &s, &tenant.name, &spec.digest.shrink).await {
+        match shared.fdb.put(key, &s, &tenant.name, &spec.digest.shrink_shared).await {
             Ok(None) => return,
             Ok(Some(size)) => {
                 for sum in [&shared.bytes, &app.common.shared_bytes, &tenant.shared_bytes] {

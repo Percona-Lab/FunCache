@@ -205,28 +205,35 @@ See [invalidation](invalidation.md) for what users need to know. `binlog.rs` rea
 
 ## Compressed results
 
-`pack.rs`. With `cache.compress = "auto"`, results are kept in local memory compressed with LZ4 as soon as memory is short, so that more of them fit.
+`pack.rs`. With `cache.compress = "auto"`, results are kept in local memory compressed as soon as memory is short, so that more of them fit.
+Each result is compressed as a whole, columns and all rows together, not row by row: most of what can be saved is what rows have in common.
+
+`cache.compress_method` is `lz4`, the faster one, or `zstd`, which saves more. The shared cache uses LZ4 in any case.
+
 Each use of a compressed result has to decompress it, so there are exceptions:
 
 - Results that are used often, more than `compress_max_hits` times per second, stay as they are. A compressed result that gets popular is put back uncompressed.
 - Every query pattern remembers how well its results compressed. If they saved less than `compress_min_saving`, only one of `compress_retry` results is tried again, since data changes.
-  The same memory saves useless attempts for the shared cache, where results are always compressed if that makes them smaller.
 - Results below `compress_min_size` have little to gain, as each takes about 1 KB of memory besides its data.
 
 `always` compresses whatever gets smaller, at any time. The default is `off`.
 
-Measured with 20,000 different queries for a list of order lines, 1 to 1,000 rows and 5 kB on average, some popular and most not, 4 clients without pauses, on an 8-CPU virtual machine
-(a single run each):
+Measured with 20,000 different queries for a list of order lines, 1 to 1,000 rows and 5 kB on average, some popular and most not. 4 clients without pauses, on an 8-CPU virtual machine;
+one run of 5 s each after 5 s of filling the cache, so small differences mean nothing:
 
-| | Memory | Answers from the cache | CPU of the proxy per query | Median response time |
-|---|---|---|---|---|
-| `off` | 32 MB, too little | 80.0% | 67 µs | 0.13 ms |
-| `auto` | 32 MB | 82.3% | 70 µs | 0.12 ms |
-| `always` | 32 MB | 83.5% | 71 µs | 0.13 ms |
-| `off` | 512 MB, enough | 98.7% | 52 µs | 0.11 ms |
-| `always` | 512 MB | 98.4% | 56 µs | 0.11 ms |
+| `compress` | `compress_method` | Memory | Not in the cache | CPU of the proxy per query | Median response time |
+|---|---|---|---|---|---|
+| `off` | | 32 MB, too little | 20.1% | 65 µs | 0.13 ms |
+| `auto` | `lz4` | 32 MB | 17.9% | 71 µs | 0.13 ms |
+| `always` | `lz4` | 32 MB | 16.3% | 76 µs | 0.14 ms |
+| `auto` | `zstd` | 32 MB | 15.6% | 74 µs | 0.13 ms |
+| `always` | `zstd` | 32 MB | 12.2% | 81 µs | 0.14 ms |
+| `off` | | 512 MB, enough | (still filling) | 52 µs | 0.11 ms |
+| `always` | `lz4` | 512 MB | | 57 µs | 0.12 ms |
+| `always` | `zstd` | 512 MB | | 70 µs | 0.13 ms |
 
-LZ4 made these results a quarter smaller, and took about 5 µs to decompress one. Texts and repeated values compress better, random identifiers and hashes hardly.
+LZ4 made these results about a quarter smaller and zstd at level 1 about half. Decompressing one took 5 µs with LZ4 and 16 µs with zstd. Texts and repeated values compress better, random identifiers and hashes hardly.
+So if memory is short and queries take milliseconds on the database, `zstd` is worth its CPU time. If there is enough memory, leave compression off.
 The report, `funcache status` and the metrics show how much is saved.
 
 ## FoundationDB

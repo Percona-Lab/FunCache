@@ -105,9 +105,12 @@ mode = "on"
 local_size = "256MB"
 # Larger results are passed through and never cached. At most 8MB.
 max_result = "4MB"
-# Keep results in local memory compressed with LZ4. off, auto: when memory is short, except results that are used often,
+# Keep results in local memory compressed, each as a whole. off, auto: when memory is short, except results that are used often,
 # or always. See "Compressed results" in docs/design.md.
 compress = "off"
+# lz4 is faster, zstd saves more. The level is for zstd, 1 to 19.
+compress_method = "lz4"
+compress_level = 1
 # Results of at least this size, if this part of it is saved. What earlier results of a query gave says whether to try;
 # if it was too little, one of so many results is tried again.
 compress_min_size = "1KB"

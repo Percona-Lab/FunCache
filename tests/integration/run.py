@@ -885,7 +885,7 @@ def compression_in_memory():
     noise = [os.urandom(10_000).hex() for _ in range(3)]
     q(r, "insert into cm values " + ",".join(["(%s,%s,%s)"] * 200), [x for i in range(200) for x in (i, f"customer {i} state paid; " * 1500, "")])
     P = Proxy("cm", PLAIN + '[cache]\nlocal_size = "2MB"\nmax_result = "200KB"\ncompress = "auto"\n[prefetch]\nenabled = false\n')
-    A = Proxy("cma", PLAIN + '[cache]\ncompress = "always"\n')
+    A = Proxy("cma", PLAIN + '[cache]\ncompress = "always"\ncompress_method = "zstd"\n')
     def cache(p): return json.loads(p.ctl("status"))["local_cache"]
     def get(c, i, n=1): return [q(c, f"/* sqlcache: ttl=60s */ select id, a, uuid() from cm where id={i} and 0<{n}") for _ in range(1)][0]
     c = P.connect()

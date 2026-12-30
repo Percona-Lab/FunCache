@@ -359,6 +359,12 @@ pub enum Compress {
     Auto,
     Always,
 }
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PackMethod {
+    Lz4,
+    Zstd,
+}
 
 section!(Cache {
     local_size: Size = Size(256 << 20),
@@ -366,6 +372,10 @@ section!(Cache {
     max_result: Size = Size(4 << 20),
     /// Keep results compressed in memory.
     compress: Compress = Compress::Off,
+    /// `lz4` is faster, `zstd` saves more.
+    compress_method: PackMethod = PackMethod::Lz4,
+    /// For zstd.
+    compress_level: i32 = 1,
     /// Only results of at least this size, and only if this part of it is saved.
     compress_min_size: Size = Size(1 << 10),
     compress_min_saving: f64 = 0.1,
@@ -558,6 +568,7 @@ impl Config {
         ensure!(self.cache.local_size.0 >= 1 << 20, "cache.local_size: at least 1MB");
         let part = |x: f64| (0.0..=1.0).contains(&x);
         ensure!(part(self.cache.compress_min_saving), "cache.compress_min_saving: between 0 and 1");
+        ensure!((1..=19).contains(&self.cache.compress_level), "cache.compress_level: from 1 to 19");
         ensure!(part(self.cache.compress_when_full), "cache.compress_when_full: between 0 and 1");
         ensure!(self.stats.sample < 1 << 32, "stats.sample is too large");
         ensure!(self.tls.cert.is_some() == self.tls.key.is_some(), "tls: set both cert and key");
