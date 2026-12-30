@@ -650,7 +650,7 @@ def unix_socket_for_clients():
             # Twice: the server remembers the password after the first login.
             for _ in range(2): eq(one(at_socket(u, pw), "select user()").split("@")[0], u)
             raises(1045, lambda: at_socket(u, "wrong"))
-            q(r, "flush privileges")
+            q(r, f"alter user {u} {identified(plugin, pw)}")  # forgets the password that it has just seen
             got = command_line(path, u, pw); assert got is None or got.startswith(u + "@"), got
             q(r, f"drop user {u}")
     # Results are shared, however clients connect.
