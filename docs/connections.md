@@ -104,6 +104,27 @@ Clients on the same machine as FunCache are not named: for the server, they come
 The connection to the server is encrypted if the server offers it (`backend.tls`), whether the client encrypts its own or not. So an account with `REQUIRE SSL` can also log in
 from a client that does not encrypt the way to FunCache.
 
+## Compression
+
+Clients that ask for compression get it, with zstd or zlib, whatever the server can do. This is worth it between data centers or cloud zones, where traffic costs money or time.
+On one network it is usually slower: every answer is compressed for its client, also one from the cache. In a test, a result of 74 kB from the cache took 0.07 ms of CPU
+time without compression, 0.5 ms with zstd at level 1, 0.8 ms at level 3, and 1.5 ms with zlib at level 3.
+
+```toml
+compression = ["zstd", "zlib"]  # offered to clients; [] = none
+compression_level = 3           # for zlib, 1 to 9. With zstd, clients choose the level
+[backend]
+compression = ["zstd", "zlib"]  # ask the server for it: the first one that it has. Default: none
+compression_level = 3
+```
+
+For example, `mysql --compression-algorithms=zstd`. Nothing is compressed on the way to a server with a Unix socket.
+
+## Session tracking
+
+The server can report what a statement has changed in the session, such as the schema, settings, or the GTID of a transaction (`session_track_schema`,
+`session_track_system_variables`, `session_track_gtids` ...). FunCache passes this on to clients that ask for it. Answers with such a report are never cached.
+
 ## Applications that connect for every request
 
 `[pool]` keeps the server connections of clients that left, and gives them to the next ones after a reset. This saves the server

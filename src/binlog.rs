@@ -357,7 +357,7 @@ impl Reader {
                     rest = &rest[n..];
                 }
                 if zstd {
-                    self.inner(ruzstd::decoding::StreamingDecoder::new(rest)?, at, out)?;
+                    self.inner(zstd::stream::read::Decoder::with_buffer(rest)?, at, out)?;
                 } else {
                     self.inner(rest, at, out)?;
                 }
@@ -590,7 +590,7 @@ mod tests {
         let rows = [&[5, 0, 0, 0, 0, 0, 0, 0][..], &[1; 5000]].concat();
         let inner = [ev(2, 0, &query("BEGIN")), ev(19, 0, &map(5, "d", "t")), ev(31, 0, &rows), ev(16, 0, &[0; 8])];
         let inner = inner.concat();
-        let zstd = ruzstd::encoding::compress_to_vec(&inner[..], ruzstd::encoding::CompressionLevel::Fastest);
+        let zstd = zstd::bulk::compress(&inner, 1).unwrap();
         for (kind, body) in [(0u8, zstd), (255, inner)] {
             let head: &[u8] = if kind == 0 { &[2, 1, 0, 0] } else { &[2, 3, 252, 255, 0, 0] };
             let b = run(&mut r, &[gtid(1), ev(40, 0, &[head, &body].concat())]);

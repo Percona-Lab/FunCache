@@ -1,5 +1,6 @@
 //! MySQL packets: framing, and a scanner that finds the end of a server response while it streams by.
 
+use super::packed::{Method, Packed};
 use crate::net::Sock;
 use crate::topology::Server;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -13,6 +14,8 @@ pub mod cap {
     pub const LONG_PASSWORD: u32 = 1;
     pub const LONG_FLAG: u32 = 1 << 2;
     pub const CONNECT_WITH_DB: u32 = 1 << 3;
+    /// Compression with zlib.
+    pub const COMPRESS: u32 = 1 << 5;
     pub const IGNORE_SPACE: u32 = 1 << 8;
     pub const PROTOCOL_41: u32 = 1 << 9;
     pub const SSL: u32 = 1 << 11;
@@ -20,9 +23,12 @@ pub mod cap {
     pub const PLUGIN_AUTH: u32 = 1 << 19;
     pub const CONNECT_ATTRS: u32 = 1 << 20;
     pub const PLUGIN_AUTH_LENENC: u32 = 1 << 21;
+    pub const SESSION_TRACK: u32 = 1 << 23;
     pub const DEPRECATE_EOF: u32 = 1 << 24;
-    /// Compression, session tracking, optional metadata and query attributes are not offered: they change
-    /// the packets in ways that would make cached responses unusable for other clients.
+    pub const ZSTD: u32 = 1 << 26;
+    /// Optional metadata and query attributes are not offered: they change the packets in ways that would make
+    /// cached responses unusable for other clients. Compression is between two ends of one connection, and so
+    /// does not depend on what the server can do.
     pub const OFFERED: u32 = LONG_PASSWORD
         | 1 << 1 // FOUND_ROWS
         | LONG_FLAG
@@ -44,8 +50,10 @@ pub mod cap {
         | CONNECT_ATTRS
         | PLUGIN_AUTH_LENENC
         | 1 << 22 // CAN_HANDLE_EXPIRED_PASSWORDS
+        | SESSION_TRACK
         | DEPRECATE_EOF;
-    /// Flags that influence the content of a response.
+    /// Flags that influence the content of a response. SESSION_TRACK adds something only when a statement has
+    /// changed the session; such responses are not stored.
     pub const IN_KEY: u32 = LONG_FLAG | IGNORE_SPACE | DEPRECATE_EOF;
 }
 
@@ -55,12 +63,16 @@ pub mod status {
     pub const MORE_RESULTS: u16 = 0x0008;
     pub const CURSOR_EXISTS: u16 = 0x0040;
     pub const NO_BACKSLASH_ESCAPES: u16 = 0x0200;
+    /// Followed by what has changed.
+    pub const SESSION_CHANGED: u16 = 0x4000;
 }
 
 pub enum Io {
     Plain(Sock),
     Client(Box<tokio_rustls::client::TlsStream<Sock>>),
     Server(Box<tokio_rustls::server::TlsStream<Sock>>),
+    /// Compressed, with one of the others below.
+    Packed(Box<Packed>),
     /// Placeholder while a connection is being upgraded to TLS.
     Gone,
 }
@@ -71,6 +83,7 @@ macro_rules! each {
             Io::Plain($s) => $e,
             Io::Client($s) => $e,
             Io::Server($s) => $e,
+            Io::Packed($s) => $e,
             Io::Gone => $gone,
         }
     };
@@ -115,12 +128,25 @@ impl Conn {
         Conn { io: Io::Plain(s), rbuf: BytesMut::new(), chunk: CHUNK_MIN, server: None }
     }
     fn sock(&self) -> Option<&Sock> {
-        match &self.io {
+        match self.base() {
             Io::Plain(s) => Some(s),
             Io::Client(s) => Some(s.get_ref().0),
             Io::Server(s) => Some(s.get_ref().0),
-            Io::Gone => None,
+            Io::Packed(_) | Io::Gone => None,
         }
+    }
+    /// Without compression.
+    fn base(&self) -> &Io {
+        if let Io::Packed(p) = &self.io { p.inner() } else { &self.io }
+    }
+    /// Use compression from now on.
+    pub fn compress(&mut self, m: Method) {
+        self.io = Io::Packed(Box::new(Packed::new(std::mem::replace(&mut self.io, Io::Gone), m)));
+    }
+    /// Has nothing arrived? What healthy idle connections say.
+    pub fn quiet(&self) -> bool {
+        let nothing = if let Io::Packed(p) = &self.io { p.is_empty() } else { true };
+        nothing && self.rbuf.is_empty() && self.sock().is_some_and(Sock::quiet)
     }
     pub fn is_unix(&self) -> bool {
         self.sock().is_some_and(Sock::is_unix)
@@ -130,7 +156,7 @@ impl Conn {
         self.sock().and_then(Sock::uid)
     }
     pub fn is_tls(&self) -> bool {
-        !matches!(self.io, Io::Plain(_))
+        !matches!(self.base(), Io::Plain(_))
     }
     /// Can a password be sent as it is? Clients and servers agree that it can through a Unix socket.
     pub fn is_secure(&self) -> bool {
@@ -138,7 +164,12 @@ impl Conn {
     }
     /// Read whatever is available. Cancel-safe. 0 = closed.
     pub async fn fill(&mut self) -> io::Result<usize> {
-        if let Io::Plain(s) = &self.io {
+        let idle = match &self.io {
+            Io::Plain(s) => Some(s),
+            Io::Packed(p) => p.idle(),
+            _ => None,
+        };
+        if let Some(s) = idle {
             if self.rbuf.is_empty() {
                 // Most connections are idle most of the time: they need no buffer until something arrives.
                 self.rbuf = BytesMut::new();
@@ -190,7 +221,14 @@ impl Conn {
     }
     pub async fn send(&mut self, b: &[u8]) -> io::Result<()> {
         self.io.write_all(b).await?;
-        if self.is_tls() { self.io.flush().await } else { Ok(()) }
+        if matches!(self.io, Io::Plain(_)) { Ok(()) } else { self.io.flush().await }
+    }
+    /// Send a new command to the server.
+    pub async fn command(&mut self, b: &[u8]) -> io::Result<()> {
+        if let Io::Packed(p) = &mut self.io {
+            p.restart();
+        }
+        self.send(b).await
     }
     pub async fn send_packet(&mut self, seq: u8, p: &[u8]) -> io::Result<()> {
         self.send(&frame(seq, p)).await

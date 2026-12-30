@@ -137,6 +137,8 @@ on `admin.listen`.
   same privileges: **the server is not asked again on a hit**. Revoked privileges take effect when results expire.
 - Sessions with different settings (time zone, character set, SQL mode, ...) do not share results. After `CALL` or
   `EXECUTE` a session is not served from the cache until it is reset, since these can change anything.
+- With `autocommit=0`, the server starts a transaction, and its consistent snapshot, with the first statement that it gets. An answer from the
+  cache does not start one. Inside a transaction, nothing comes from the cache by default.
 - A stored function called in a query is assumed to only read. Do not cache queries whose functions write.
 - After a hit, `FOUND_ROWS()` and `SHOW WARNINGS` still describe the last query the server ran.
 
@@ -196,7 +198,7 @@ implemented.
 ## Not there yet
 
 PostgreSQL; keeping client connections through a failover; multiplexing; invalidation by row instead of by table;
-compression and query attributes in the client protocol.
+query attributes in the client protocol.
 
 ## Tests
 

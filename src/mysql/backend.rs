@@ -1,6 +1,7 @@
 //! Connections to the MySQL server: connecting, idle pool, running queries.
 
 use super::auth::{self, Login, NO_PLUGIN};
+use super::packed::Method;
 use super::wire::{Conn, Expect, Io, Refused, Scanner, cap, frame, get_lenenc, get_nul, parse_error};
 use crate::cache::{Cmd, Spec};
 use crate::config::{self, BackendTls};
@@ -54,6 +55,8 @@ pub struct BackConn {
     pub limit_ms: u64,
     /// The client that the server knows about, with the PROXY protocol.
     from: Option<IpAddr>,
+    /// To be used once the login is complete.
+    pack: Option<Method>,
     _open: Opened,
 }
 
@@ -200,6 +203,11 @@ impl Backend {
         let mut l = l.clone();
         l.caps = effective(l.caps, server_caps);
         let mut seq = seq.wrapping_add(1);
+        let pack = if c.is_unix() { None } else { self.cfg.compression.iter().find(|m| server_caps & m.cap() != 0) };
+        if let Some(m) = pack {
+            l.caps |= m.cap();
+            l.zstd = self.cfg.compression_level;
+        }
         match &self.tls {
             // Nothing leaves the machine.
             _ if c.is_unix() => {}
@@ -223,7 +231,7 @@ impl Backend {
         c.send_packet(seq, &l.handshake_response(b"", NO_PLUGIN, &client.to_string())).await?;
         let r = c.packet().await.context("server closed the connection during login")?;
         c.server = Some(s.clone());
-        let caps = l.caps & !cap::SSL;
+        let caps = l.caps & !(cap::SSL | cap::COMPRESS | cap::ZSTD);
         Ok((
             BackConn {
                 c,
@@ -232,6 +240,7 @@ impl Backend {
                 user: l.user,
                 server: s.clone(),
                 limit_ms: 0,
+                pack: pack.map(|m| m.method(self.cfg.compression_level)),
                 from: client.0.map(|a| a.ip()),
                 _open: Opened::new(s),
             },
@@ -250,7 +259,7 @@ impl Backend {
                 // The server checks the user again and resets the session, so any idle connection will do.
                 let l = Login { caps, ..l.clone() };
                 let r = async {
-                    b.c.send_packet(0, &l.change_user(&client.to_string())).await?;
+                    b.c.command(&frame(0, &l.change_user(&client.to_string()))).await?;
                     b.c.packet().await
                 };
                 if let Ok(r) = r.await {
@@ -268,14 +277,8 @@ impl Backend {
         idle.retain(|i| i.since.elapsed() < self.pool_cfg.idle_timeout.get());
         loop {
             let at = idle.iter().rposition(|i| ok(&i.b))?;
-            let mut i = idle.remove(at);
-            // A healthy idle connection has nothing to read.
-            let quiet = match &mut i.b.c.io {
-                Io::Plain(s) => s.quiet(),
-                Io::Client(s) => s.get_mut().0.quiet(),
-                _ => false,
-            };
-            if quiet {
+            let i = idle.remove(at);
+            if i.b.c.quiet() {
                 return Some(i.b);
             }
         }
@@ -284,7 +287,7 @@ impl Backend {
     /// Keep a connection for later. Its session state is cleared first.
     pub async fn give_back(&self, mut b: BackConn) {
         if !self.pool_cfg.enabled || self.idle.lock().len() >= self.pool_cfg.max_idle || !b.c.rbuf.is_empty() {
-            let _ = b.c.send_packet(0, &[1]).await;
+            let _ = b.c.command(&frame(0, &[1])).await;
             return;
         }
         if reset(&mut b).await.is_ok() {
@@ -321,11 +324,18 @@ impl Backend {
         };
         let (mut b, r) = self.open(s, &l, Peer(None)).await?;
         auth::login(&mut b.c, r, pw).await?;
+        b.start_compression();
         Ok(b)
     }
 }
 
 impl BackConn {
+    /// The login is complete.
+    pub fn start_compression(&mut self) {
+        if let Some(m) = self.pack.take() {
+            self.c.compress(m);
+        }
+    }
     /// Let the server end queries that run longer than `ms`; 0 = as the client has it. If the client wants a shorter
     /// time itself, that stays. Its own value is kept in a user variable, so this takes one round trip.
     pub async fn limit_time(&mut self, ms: u64) -> Result<()> {
@@ -449,7 +459,7 @@ pub async fn exchange(
     let _busy = back.server.clone().map(Busy::new);
     let t0 = Instant::now();
     let mut us = 0;
-    back.send(cmd).await.context("server connection lost")?;
+    back.command(cmd).await.context("server connection lost")?;
     let mut sc = Scanner::new(expect, caps & cap::DEPRECATE_EOF != 0);
     let mut keep = want.keep > 0;
     let mut out = BytesMut::new();
@@ -630,7 +640,7 @@ pub async fn rerun(b: &mut BackConn, spec: &Spec, max: usize) -> Result<Exec> {
             p.clear();
             p.put_u8(0x19);
             p.put_u32_le(id);
-            b.c.send(&frame(0, &p)).await?;
+            b.c.command(&frame(0, &p)).await?;
             Ok(r)
         }
     }

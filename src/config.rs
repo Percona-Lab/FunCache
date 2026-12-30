@@ -1,3 +1,5 @@
+use crate::mysql::packed::Method;
+use crate::mysql::wire::cap;
 use crate::net::{Network, is_path};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
@@ -91,6 +93,10 @@ section!(Config {
     socket_mode: String = "0777".into(),
     /// Load balancers in front of the proxy, which may say who the client is.
     proxy_protocol_from: Vec<Network> = vec![],
+    /// Offered to clients.
+    compression: Vec<Compression> = vec![Compression::Zstd, Compression::Zlib],
+    /// For zlib. With zstd, clients say it.
+    compression_level: u8 = 3,
     threads: usize = 0,
     max_connections: usize = 10_000,
     backend: Backend = Backend::default(),
@@ -119,6 +125,22 @@ section!(Config {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
+pub enum Compression {
+    Zstd,
+    Zlib,
+}
+
+impl Compression {
+    pub fn cap(self) -> u32 {
+        if self == Compression::Zstd { cap::ZSTD } else { cap::COMPRESS }
+    }
+    pub fn method(self, level: u8) -> Method {
+        if self == Compression::Zstd { Method::Zstd(level.into()) } else { Method::Zlib(level.into()) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
 pub enum BackendTls {
     Disabled,
     /// Encrypt when the server offers it, without checking its certificate (like the MySQL client default).
@@ -136,6 +158,9 @@ section!(Backend {
     source: Vec<std::net::IpAddr> = vec![],
     /// Tell the server who the client is.
     proxy_protocol: bool = false,
+    /// Used if the server has it; the first of them that does.
+    compression: Vec<Compression> = vec![],
+    compression_level: u8 = 3,
 });
 
 // One server group: what is different from the settings outside of the groups.
@@ -484,6 +509,13 @@ impl Config {
         }
         self.check_ports(&groups)?;
         self.socket_mode()?;
+        let max = |l: &[Compression]| if l.contains(&Compression::Zlib) { 9 } else { 22 };
+        let bad = |c: &[Compression], level| !c.is_empty() && !(1..=max(c)).contains(&level);
+        ensure!(!bad(&[Compression::Zlib], self.compression_level), "compression_level: 1 to 9");
+        ensure!(
+            groups.iter().all(|g| !bad(&g.backend.compression, g.backend.compression_level)),
+            "backend.compression_level: 1 to 9 for zlib, 1 to 22 for zstd"
+        );
         ensure!(self.users.is_empty(), "users: only in a group");
         if !self.group.is_empty() {
             let d = Config::default();

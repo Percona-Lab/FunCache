@@ -9,6 +9,9 @@ listen = "127.0.0.1:3307"
 socket_mode = "0777"
 # Load balancers that may tell who the client is (PROXY protocol, versions 1 and 2), as addresses or networks.
 # proxy_protocol_from = ["10.0.0.7", "10.0.1.0/24"]
+# Compression that clients may use, and the level for zlib (1 to 9). With zstd, clients choose the level.
+compression = ["zstd", "zlib"]
+compression_level = 3
 # Worker threads; 0 = one per CPU.
 threads = 0
 max_connections = 10000
@@ -27,6 +30,9 @@ connect_timeout = "5s"
 # Tell the server the address of each client, for accounts such as app@'10.1.%'. MariaDB and Percona Server, with
 # proxy_protocol_networks; not MySQL.
 proxy_protocol = false
+# Compress what goes to the server and back: the first of these that the server has, ["zstd", "zlib"].
+compression = []
+compression_level = 3
 
 [monitor]
 # An account that finds out which server is the primary, and which replicas can be read. FunCache follows changes,

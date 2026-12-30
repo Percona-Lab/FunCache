@@ -2,6 +2,7 @@
 
 use super::auth::{Login, Verdict, relay};
 use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, exchange, rerun, rows};
+use super::packed::Method;
 use super::wire::{self, Conn, Expect, Io, answer, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, exact, wait};
@@ -296,7 +297,9 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
             return Ok(None);
         }
     };
-    let offered = effective(cap::OFFERED, info.caps) | if common.tls.is_some() { cap::SSL } else { 0 };
+    let offered = effective(cap::OFFERED, info.caps)
+        | if common.tls.is_some() { cap::SSL } else { 0 }
+        | common.cfg.compression.iter().fold(0, |c, m| c | m.cap());
     let mut salt = [0u8; 20];
     aws_lc_rs::rand::fill(&mut salt).ok().context("random numbers")?;
     salt.iter_mut().for_each(|b| *b = b'!' + *b % 90);
@@ -408,6 +411,8 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
     };
     if pooled {
         inc(&app.reg.t().pool_reused);
+    } else {
+        back.start_compression();
     }
     let account = account(app, &mut back, &login, peer).await?;
     let seat = match app.seat(&login.user) {
@@ -417,8 +422,13 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
             return Ok(None);
         }
     };
-    let ok = strip_ok(&ok);
+    let ok = strip_ok(&ok, back.caps);
     client.send_packet(seq.wrapping_add(1), &ok).await?;
+    if login.caps & offered & cap::COMPRESS != 0 {
+        client.compress(Method::Zlib(common.cfg.compression_level.into()));
+    } else if login.caps & offered & cap::ZSTD != 0 {
+        client.compress(Method::Zstd(login.zstd.into()));
+    }
     let (tx, jobs) = mpsc::channel(1);
     let mut s = Session {
         app: app.clone(),
@@ -483,9 +493,9 @@ fn stranger(seq: u8, user: &str) -> Bytes {
     error(seq, 1045, "28000", &format!("Access denied for user '{user}': no server group for this user (FunCache)"))
 }
 
-/// The final OK of a login; anything after the warning count is not needed.
-fn strip_ok(p: &Bytes) -> Bytes {
-    if p.len() > 7 && p[1] == 0 && p[2] == 0 { p.slice(..7) } else { p.clone() }
+/// The final OK of a login; what follows the warning count matters only to clients that track their session.
+fn strip_ok(p: &Bytes, caps: u32) -> Bytes {
+    if caps & cap::SESSION_TRACK == 0 && p.len() > 7 && p[1] == 0 && p[2] == 0 { p.slice(..7) } else { p.clone() }
 }
 fn ok_status(p: &[u8]) -> u16 {
     if p.len() >= 5 { u16::from_le_bytes([p[3], p[4]]) } else { status::AUTOCOMMIT }
@@ -566,7 +576,7 @@ impl Session {
                     } else if let Some(s) = self.stmts.get_mut(&id) {
                         s.long_data = true;
                     }
-                    self.back.c.send(&f).await.map_err(Into::into)
+                    self.back.c.command(&f).await.map_err(Into::into)
                 }
                 0x1a => {
                     let id = p.get(1..5).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
@@ -605,7 +615,7 @@ impl Session {
     /// Follow the transaction state after a response.
     fn after(&mut self, x: &Exec) {
         if let Some(s) = x.status {
-            self.status = s;
+            self.status = s & !status::SESSION_CHANGED;
         }
         // An error can end a transaction (deadlock) without saying so. Until the next status arrives the
         // proxy assumes the transaction is still open, which only means less caching.
@@ -833,7 +843,7 @@ impl Session {
             bail!("user of another server group");
         }
         self.unregister();
-        self.back.c.send_packet(0, &l.change_user(&self.peer.to_string())).await?;
+        self.back.c.command(&frame(0, &l.change_user(&self.peer.to_string()))).await?;
         let r = self.back.c.packet().await?;
         let mut seq = f[3];
         match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.common.rsa, &l.user).await? {
@@ -849,7 +859,7 @@ impl Session {
                 if let Some(o) = self.app.conn_ids.get(&self.id) {
                     *o.user.lock() = l.user.clone();
                 }
-                let ok = strip_ok(&ok);
+                let ok = strip_ok(&ok, self.back.caps);
                 self.client.send_packet(seq.wrapping_add(1), &ok).await?;
                 self.status = ok_status(&ok);
                 self.db = l.db.clone();
@@ -871,7 +881,7 @@ impl Session {
 
     /// Replication stream: no more request/response structure to follow.
     async fn tunnel(&mut self, f: &Bytes) -> Result<()> {
-        self.back.c.send(f).await?;
+        self.back.c.command(f).await?;
         tokio::io::copy_bidirectional(&mut self.client.io, &mut self.back.c.io).await?;
         bail!("replication stream ended")
     }

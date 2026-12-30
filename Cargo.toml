@@ -22,6 +22,7 @@ blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 foundationdb = { version = "0.12", default-features = false, features = ["fdb-7_4", "embedded-fdb-include"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
@@ -31,7 +32,7 @@ postcard = { version = "1", features = ["use-std"] }
 quick_cache = "0.6"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -43,6 +44,7 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zstd = { version = "0.13", default-features = false }
 
 [profile.release]
 lto = "thin"

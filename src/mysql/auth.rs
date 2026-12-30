@@ -75,6 +75,8 @@ pub struct Login {
     pub db: String,
     /// Raw key/value pairs, each length-encoded.
     pub attrs: Bytes,
+    /// Level that the client wants for zstd.
+    pub zstd: u8,
 }
 
 impl Login {
@@ -109,15 +111,18 @@ impl Login {
         if caps & cap::PLUGIN_AUTH != 0 && !r.is_empty() {
             get_nul(&mut r);
         }
-        l.attrs = Self::parse_attrs(caps, r);
+        l.attrs = Self::parse_attrs(caps, &mut r);
+        l.zstd = r.first().copied().unwrap_or(0);
         Some(l)
     }
-    fn parse_attrs(caps: u32, mut r: &[u8]) -> Bytes {
+    fn parse_attrs(caps: u32, r: &mut &[u8]) -> Bytes {
         if caps & super::wire::cap::CONNECT_ATTRS == 0 {
             return Bytes::new();
         }
-        let n = get_lenenc(&mut r).unwrap_or(0) as usize;
-        Bytes::copy_from_slice(r.get(..n).unwrap_or(b""))
+        let n = get_lenenc(r).unwrap_or(0) as usize;
+        let (a, rest) = r.split_at_checked(n).unwrap_or_default();
+        *r = rest;
+        Bytes::copy_from_slice(a)
     }
     /// COM_CHANGE_USER payload.
     pub fn parse_change_user(p: &[u8], caps: u32) -> Option<Self> {
@@ -131,7 +136,7 @@ impl Login {
             l.charset = u16::from_le_bytes([r[0], r[1]]);
             r = &r[2..];
             get_nul(&mut r);
-            l.attrs = Self::parse_attrs(caps, r);
+            l.attrs = Self::parse_attrs(caps, &mut r);
         }
         Some(l)
     }
@@ -170,6 +175,9 @@ impl Login {
         put_nul(&mut b, plugin.as_bytes());
         if caps & cap::CONNECT_ATTRS != 0 {
             self.put_attrs(&mut b, client);
+        }
+        if caps & cap::ZSTD != 0 {
+            b.put_u8(self.zstd);
         }
         b
     }
@@ -371,15 +379,17 @@ mod tests {
     fn login_round_trip() {
         use super::super::wire::cap;
         let l = Login {
-            caps: cap::OFFERED,
+            caps: cap::OFFERED | cap::ZSTD,
             max_packet: 1 << 24,
             charset: 45,
             user: "u".into(),
             db: "d".into(),
             attrs: Bytes::from_static(b"\x01a\x01b"),
+            zstd: 7,
         };
         let p = Login::parse(&l.handshake_response(b"xyz", "p", "")).unwrap();
         assert_eq!((p.user, p.db, p.charset, p.attrs), (l.user.clone(), l.db.clone(), 45, l.attrs.clone()));
+        assert_eq!(p.zstd, 7);
         let p = Login::parse_change_user(&l.change_user(""), cap::OFFERED).unwrap();
         assert_eq!((p.user, p.db, p.charset, p.attrs), (l.user, l.db, 45, l.attrs));
     }

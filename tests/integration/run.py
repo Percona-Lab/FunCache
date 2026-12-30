@@ -749,6 +749,118 @@ def proxy_protocol_to_the_server():
     q(r, "drop user pp@'10.1.%', pp@'10.2.%'")
 
 
+class Counter:
+    """Passes connections on to a port and counts the bytes in both directions."""
+    def __init__(self, port):
+        self.to, self.n = port, [0, 0]
+        self.s = socket.create_server(("127.0.0.1", 0)); self.port = self.s.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            a = self.s.accept()[0]; b = socket.create_connection(("127.0.0.1", self.to))
+            for i, x, y in ((0, a, b), (1, b, a)): threading.Thread(target=self.copy, args=(i, x, y), daemon=True).start()
+
+    def copy(self, i, x, y):
+        try:
+            while d := x.recv(65536): self.n[i] += len(d); y.sendall(d)
+        except OSError: pass
+        for s in (x, y):
+            try: s.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+
+@test()
+def compression():
+    r = direct(db=DB); q(r, "create table pk (id int primary key, a mediumtext)")
+    text = "".join(f"line {i} of a text that repeats itself; " for i in range(12_000)); noise = os.urandom(300_000).hex()
+    q(r, "insert into pk values (1,%s),(2,%s),(3,'short')", (text, noise))
+    size = len(text)
+    servers = Counter(PORT)
+    for to_server in ([], ["zstd", "zlib"], ["zlib"]):
+        name = "pk" + "".join(to_server)
+        P = Proxy(name, f'[backend]\ntls = "disabled"\ncompression = {json.dumps(to_server)}\n[pool]\nenabled = true', server=f"127.0.0.1:{servers.port}")
+        clients = Counter(P.port)
+        def session(**kw): return mysql.connector.connect(host="127.0.0.1", port=clients.port, user="app", password="app-pw", database=DB, autocommit=True, ssl_disabled=True, **{"use_pure": True, **kw})
+        def cli(*a, sql="select a from pk where id=1"):
+            r = subprocess.run(["mysql", "--no-defaults", "--protocol=tcp", "--host=127.0.0.1", f"--port={clients.port}", "--user=app", "--ssl-mode=disabled", "-rNe", sql, *a, DB], env={**os.environ, "MYSQL_PWD": "app-pw"}, capture_output=True, text=True)
+            return None if "cannot be loaded" in r.stderr else r.stdout.rstrip("\n") or r.stderr
+        # Passed on, stored, and from the cache.
+        for sql in ("select a from pk where id=1", "/* sqlcache: ttl=60s */ select a from pk where id=1", "/* sqlcache: ttl=60s */ select a from pk where id=1"):
+            for how in ("no", "zlib", "zstd-1", "zstd-15"):
+                clients.n[1] = 0
+                if "zstd" in how:
+                    got = cli("--compression-algorithms=zstd", "--zstd-compression-level=" + how[5:], sql=sql) if shutil.which("mysql") else None
+                    if got is None: continue
+                else:
+                    c = session(compress=how == "zlib"); k = c.cursor(); k.execute(sql); got = k.fetchall()[0][0]
+                    k.execute("select a from pk where id=2"); eq(k.fetchall(), [(noise,)]) if how == "zlib" and "cache" not in sql else k.fetchall()
+                    k.execute("select a from pk where id=3"); eq(k.fetchall(), [("short",)])
+                    clients.n[1] -= len(noise) if how == "no" else len(noise) // 2
+                    c.close()
+                eq(got, text, f"{name} {how}")
+                assert (clients.n[1] > size) == (how == "no") and (how == "no" or clients.n[1] < size // 3), f"{name} {how}: {clients.n[1]} of {size} bytes"
+        # What clients send, longer than one compressed packet; and many short commands on one connection.
+        c = session(compress=True); k = c.cursor(); before = clients.n[0]
+        k.execute("replace into pk values (4,%s)", (text * 3,)); assert clients.n[0] - before < size, "not compressed"
+        k.execute("select length(a), a = repeat((select a from pk where id=1), 3) from pk where id=4"); eq(k.fetchall(), [(3 * size, 1)])
+        for i in range(600): k.execute(f"select {i}"); eq(k.fetchall(), [(i,)])
+        p = c.cursor(prepared=True)
+        for i in (1, 3, 1): p.execute("select a from pk where id=%s", (i,)); eq(p.fetchall(), [(text if i == 1 else "short",)])
+        c.close()
+        if mysql.connector.HAVE_CEXT:
+            c = session(compress=True, use_pure=False); c.cmd_change_user("app", "app-pw", DB); k = c.cursor(); k.execute("select a from pk where id=1"); eq(k.fetchall(), [(text,)]); c.close()
+        # The other side, also with connections from the pool.
+        for _ in range(3):
+            servers.n[1] = 0; c = P.connect(); eq(one(c, "select a from pk where id=1"), text)
+            assert (servers.n[1] < size // 3) == bool(to_server), f"{name}: {servers.n[1]} from the server"
+            on = q(c, "show session status like 'Compression'")
+            if on and not MARIADB: eq(on[0][1], "ON" if to_server else "OFF")
+            c.close(); time.sleep(0.05)
+        assert P.totals()["pool_reused"] > 0
+        stop(P)
+    q(r, "drop table pk")
+
+
+def replies(c, sql):
+    """The packets that answer a statement."""
+    got = []
+    def more():
+        got.append(bytes(c._read_packet()._data)); return got[-1]
+    c._execute_command(3, sql)
+    try:
+        if more()[0] == 0: return got
+        for _ in range(got[0][0]): more()
+        if not c.client_flag & 1 << 24: more()
+        while more()[0] != 0xfe: pass
+    except pymysql.err.MySQLError as e: got.append(repr(e))
+    return got
+
+
+@test("local")
+def session_tracking(P):
+    TRACK, EOF = 1 << 23, 1 << 24
+    q(direct(db=DB), "create table strk (id int primary key auto_increment, a int)"); q(direct(db=DB), "insert into strk (a) values (1)")
+    statements = ["set session_track_schema=1", f"use {DB}", "set names latin1", "set time_zone='+02:00'", "select 1", "set session_track_system_variables='time_zone,sort_buffer_size,autocommit'", "set sort_buffer_size=300000", "set @a=1",
+                  "set session_track_state_change=1", "set @a=2", "set session_track_transaction_info=" + ("CHARACTERISTICS" if MARIADB else "'CHARACTERISTICS'"), "begin", "select * from strk", "commit", "start transaction read only", "select * from strk",
+                  "rollback", "select * from strk", "do 1", "create temporary table stt (a int)", "select nothing", "use nowhere"]
+    for flags in (TRACK, TRACK | EOF, 0):
+        cs = [direct("app", "app-pw", DB, client_flag=flags, ssl_disabled=True), P.connect(client_flag=flags)]
+        assert (cs[1].server_capabilities & TRACK != 0) and all(c.client_flag & TRACK == flags & TRACK for c in cs)
+        told = 0
+        for s in statements:
+            a, b = (replies(c, s) for c in cs)
+            eq(b, a, s); told += b"\x05utf8" in b"".join(x for x in a if type(x) is bytes) or any(type(x) is bytes and x[:1] == b"\0" and len(x) > 7 for x in a)
+        assert (told > 5) == bool(flags), told
+    # Clients with and without it share results; nothing about a session gets into them.
+    s = f"/* sqlcache: ttl=60s */ select a, (select uuid()) u from strk"
+    want = None
+    for flags in (TRACK | EOF, EOF, TRACK | EOF):
+        c = P.connect(client_flag=flags); q(c, "set names utf8mb4"); q(c, f"use {DB}")
+        got = replies(c, s); want = want or got; eq(got, want, "shared")
+    q(direct(db=DB), "drop table strk")
+
+
 @test("local", "tlsback")
 def procedures_with_cursors(P, T):
     """The server then reports a cursor, which means something else when the client has asked for one."""
@@ -1986,11 +2098,11 @@ CONFIGS = {
     **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[user_quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[user_quotas.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},
     **{k: PLAIN + FD for k in ("rates1", "rates2")},
     **{k: 'cluster = "load"\n' + PLAIN + FD + 'exchange_interval = "200ms"\n' for k in ("load1", "load2")},
-    "inv": 'cluster = "inv"\n' + PLAIN + INV, "invfast": PLAIN + INV,
+    "inv": 'cluster = "inv"\n' + PLAIN + INV + '[backend]\ncompression = ["zstd", "zlib"]\n', "invfast": PLAIN + INV,
     "invbad": PLAIN + INV.replace("binlog", "nobinlog") + 'fallback_ttl = "1s"\n',
     # It compares the results of both, so only one may run a query.
     **{k: 'cluster = "inv12"\n' + PLAIN + FD + 'lock_first = 0.0\n' + INV for k in ("inv1", "inv2")},
-    **{k: 'cluster = "inv34"\n' + PLAIN + FD + INV for k in ("inv3", "inv4")},
+    **{k: 'cluster = "inv34"\n' + PLAIN + FD + INV + '[backend]\ncompression = ["zlib"]\n' for k in ("inv3", "inv4")},
     # Local databases make both tiers fast; a high gain makes clear what is worth it.
     **{k: 'cluster = "auto"\n' + PLAIN + AUTO + "share_gain = 20.0\n" for k in ("auto1", "auto2")},
     **{k: 'cluster = "behind"\n' + PLAIN + FD + "lock_first = 1000000.0\n" for k in ("behind1", "behind2")},

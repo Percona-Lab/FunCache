@@ -4,6 +4,7 @@ use crate::app::{Acquired, App, Job, Msg};
 use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
 use crate::limiter::Work;
 use crate::mysql::backend::{Exec, replay, rerun, reset};
+use crate::mysql::wire::status;
 use crate::stats::{add, inc, now_ms};
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -211,11 +212,12 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     Next::Done
 }
 
-/// A response that may be given to others: one complete result set without warnings.
+/// A response that may be given to others: one complete result set without warnings, which left the session as it was.
 /// `from`: the time and the number of the changes that its data is from.
 pub fn storable(x: &Exec, (created, pos): (u64, u64), ttl_ms: u64, client_run: u64) -> Option<Stored> {
     let wire = x.wire.clone()?;
-    (x.error.is_none() && x.result_sets == 1 && x.warnings == 0).then(|| Stored {
+    let changed = x.status.is_some_and(|s| s & status::SESSION_CHANGED != 0);
+    (x.error.is_none() && x.result_sets == 1 && x.warnings == 0 && !changed).then(|| Stored {
         created,
         expires: created + ttl_ms,
         pos,

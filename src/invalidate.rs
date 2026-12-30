@@ -9,7 +9,7 @@ use crate::binlog::{Batch, Changed, GtidSet, Position, Reader};
 use crate::cache::{Entry, Stored};
 use crate::config::Config;
 use crate::mysql::backend::{BackConn, rows};
-use crate::mysql::wire::parse_error;
+use crate::mysql::wire::{frame, parse_error};
 use crate::policy::Mins;
 use crate::sql;
 use crate::stats::now_ms;
@@ -684,7 +684,7 @@ impl Kind {
             );
             ask(c, &q).await?;
         }
-        Ok(c.c.send_packet(0, &from.dump(id)).await?)
+        Ok(c.c.command(&frame(0, &from.dump(id))).await?)
     }
 
     /// Changes are written to the log before other sessions can see them. A query that started in between would bring
