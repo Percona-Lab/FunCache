@@ -30,3 +30,29 @@ It needs Docker, starts `PARTS` pairs of servers (default 4, with up to 1.2 GB o
 
 If a cached answer is wrong, the query is sent again after 0.2 seconds. If it is right then, the difference is counted as "only after a wait": following changes takes a moment.
 A session always sees its own changes, except those that the server makes on the side (triggers, cascades of foreign keys); see [invalidation](../../docs/invalidation.md).
+
+## Results
+
+2026-12-30, MySQL 9.7.4 and MariaDB 12.3.4, FunCache of that day:
+
+| | mode | tests | statements | different |
+|---|---|---|---|---|
+| MySQL | `plain` | 1,400 | 501,106 | 873 |
+| MySQL | `prepare` | 1,400 | 474,360 | 697 |
+| MySQL | `comment` | 1,400 | 573,712 | 1,257 |
+| MariaDB | `plain` | 1,335 | 347,145 | 474 |
+| MariaDB | `prepare` | 1,335 | 343,534 | 533 |
+| MariaDB | `comment` | 1,335 | 392,351 | 1,298 |
+
+Most differences are at statements that differ between two servers without FunCache too, or change from run to run: estimates of the optimizer, times, random values, counters, the order of equal rows, and which
+session loses a deadlock. The rest that we looked at have these causes:
+
+- Caching works as documented: a result stays in use after a `REVOKE` until its TTL ends, and a counter does not move when the server is not asked.
+- `comment` and `cached` send each query twice, which counters of the server show.
+
+The suites found mistakes that are fixed now: some settings of character sets were missing in the cache key, functions that read variables inside of XPath were cached, a rare reply to a prepare
+ended the connection, and changes were not followed any more after a reset of MySQL's binary log. `funcache*.log` in the output directory shows problems of the last kind, which the differences alone hide.
+
+What this does not show: tests that need a restart, plugins, replication or a debug build did not run, or only up to that point.
+
+**AI disclosure.** The runner was written, and the differences were sorted, by an AI assistant (Claude). A person has only spot-checked them. There may be mistakes.
