@@ -1,6 +1,6 @@
 # Is it worth it? Reports and monitoring
 
-Four ways to look at the same numbers:
+Ways to look at the same numbers:
 
 | | Good for |
 |---|---|
@@ -8,6 +8,8 @@ Four ways to look at the same numbers:
 | `funcache queries` | All query patterns, sorted by `load`, `calls`, `repeat`, `hits`, `saved` or `refresh` |
 | `/metrics` | Prometheus, with an [example dashboard](../contrib/grafana/funcache.json) for Grafana |
 | `funcache status` | All counters as JSON |
+| `funcache groups` | [Server groups](server-groups.md#who-uses-what) side by side: load, savings, memory, storage, connections |
+| `funcache servers` | The database servers with role, lag and sessions |
 
 `report` and `queries` have `--json`. `funcache report --since 1h` looks at the last hour only, up to `24h`.
 
@@ -59,7 +61,7 @@ shows the scrape settings. Then import [contrib/grafana/funcache.json](../contri
 
 ![The first part of the dashboard, with a test workload](grafana.png)
 
-Every metric has the label `db_cluster` with the setting `cluster`. The most useful ones:
+Every metric has the label `db_cluster` with the setting `cluster`, or the name of the server group. The most useful ones:
 
 | Metric | |
 |---|---|
@@ -74,11 +76,16 @@ Every metric has the label `db_cluster` with the setting `cluster`. The most use
 | `funcache_refreshed_results_total{used}`, `funcache_refreshed_results_seconds_total{used}` | were refreshes useful, and their database time |
 | `funcache_refresh_missed_seconds_total` | query time of popular results that expired without a refresh |
 | `funcache_not_cached_total{reason}` | why queries could not use the cache |
+| `funcache_server_primary{server}`, `funcache_server_readable{server}` | the role of each database server |
+| `funcache_server_up{server}`, `funcache_server_lag_seconds{server}`, `funcache_server_sessions{server}` | with a monitoring user |
+| `funcache_local_cache_bytes`, `funcache_local_cache_max_bytes{cache}` | groups with the same `cache` use the same space, so add up the limit with `sum(max by (instance, cache) (...))` |
+| `funcache_connections_open`, `funcache_connections_max`, `funcache_connections_refused_total` | the limit is the quota of the group, if it has one |
 | `funcache_query_*{query}` | the query patterns with the most database time; `funcache_query_info` has their text |
 
 Query texts contain no values: these are replaced by `?`.
 
-An alert that is usually worth having: `funcache_shared_cache_available == 0`.
+Alerts that are usually worth having: `funcache_shared_cache_available == 0`, and with a monitoring user
+`sum by (instance, db_cluster) (funcache_server_primary) == 0` and `funcache_server_up == 0`.
 
 ## What it costs
 

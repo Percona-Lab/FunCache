@@ -28,6 +28,8 @@ pub struct Ctx {
     pub set_log: Vec<String>,
     /// False if a fresh session cannot be brought into that state.
     pub replayable: bool,
+    /// Counters of the server group.
+    pub stats: Arc<Stripes>,
 }
 
 /// How to run the query again, for refreshes.
@@ -86,15 +88,26 @@ pub struct Entry {
     pub spec: Arc<Spec>,
     /// To be refreshed before it expires, if popular.
     pub wanted: AtomicBool,
-    /// Set if this proxy ran the query ahead of time: count how often the result was used.
-    refreshed: Option<Arc<Stripes>>,
+    /// This proxy ran the query ahead of time: count how often the result was used.
+    refreshed: bool,
+    /// Counted as part of the group's memory.
+    kept: AtomicBool,
+    /// Left the cache for a newer result, not to make room.
+    replaced: AtomicBool,
 }
 
 /// Every refreshed result ends here, whether it was replaced, evicted, flushed or expired.
 impl Drop for Entry {
     fn drop(&mut self) {
-        let Some(s) = &self.refreshed else { return };
-        let (t, c, hits, us) = (s.mine(), &self.spec.digest.c, *self.hits.get_mut() as u64, self.s.runtime_us);
+        let t = self.spec.ctx.stats.mine();
+        if *self.kept.get_mut() {
+            t.local_entries.fetch_sub(1, Relaxed);
+            t.local_bytes.fetch_sub(self.weight(), Relaxed);
+        }
+        if !self.refreshed {
+            return;
+        }
+        let (c, hits, us) = (&self.spec.digest.c, *self.hits.get_mut() as u64, self.s.runtime_us);
         if hits > 0 {
             inc(&t.refresh_used);
             inc(&c.refresh_used);
@@ -118,15 +131,41 @@ pub const STATUS_SESSION: u16 = STATUS_IN_TRANS | STATUS_AUTOCOMMIT | STATUS_IN_
 
 impl Entry {
     pub fn new(key: Key, s: Stored, spec: Arc<Spec>) -> Arc<Self> {
-        Self::make(key, s, spec, None)
+        Self::make(key, s, spec, false)
     }
-    pub fn refreshed(key: Key, s: Stored, spec: Arc<Spec>, stats: &Arc<Stripes>) -> Arc<Self> {
-        Self::make(key, s, spec, Some(stats.clone()))
+    pub fn refreshed(key: Key, s: Stored, spec: Arc<Spec>) -> Arc<Self> {
+        Self::make(key, s, spec, true)
     }
-    fn make(key: Key, mut s: Stored, spec: Arc<Spec>, refreshed: Option<Arc<Stripes>>) -> Arc<Self> {
+    fn make(key: Key, mut s: Stored, spec: Arc<Spec>, refreshed: bool) -> Arc<Self> {
         s.wire = exact(&s.wire);
         s.status_at.shrink_to_fit();
-        Arc::new(Entry { key, s, hits: AtomicU32::new(0), spec, wanted: AtomicBool::new(false), refreshed })
+        Arc::new(Entry {
+            key,
+            s,
+            hits: AtomicU32::new(0),
+            spec,
+            wanted: AtomicBool::new(false),
+            refreshed,
+            kept: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
+        })
+    }
+    /// About to go into the local tier.
+    fn keep(&self) {
+        if !self.kept.swap(true, Relaxed) {
+            let t = self.spec.ctx.stats.mine();
+            inc(&t.local_entries);
+            add(&t.local_bytes, self.weight());
+        }
+    }
+    pub fn weight(&self) -> u64 {
+        // Measured: the entry, its spec, the refresh list and the allocator take about 1000 bytes besides the payload.
+        self.s.wire.len() as u64
+            + 1000
+            + match &self.spec.cmd {
+                Cmd::Query(q) => q.len() as u64,
+                Cmd::Stmt { sql, exec } => (sql.len() + exec.len()) as u64,
+            }
     }
 
     pub fn flushed(&self, p: &Policy) -> bool {
@@ -153,13 +192,7 @@ impl Entry {
 pub struct Weigh;
 impl quick_cache::Weighter<Key, Arc<Entry>> for Weigh {
     fn weight(&self, _: &Key, e: &Arc<Entry>) -> u64 {
-        // Measured: the entry, its spec, the refresh list and the allocator take about 1000 bytes besides the payload.
-        e.s.wire.len() as u64
-            + 1000
-            + match &e.spec.cmd {
-                Cmd::Query(q) => q.len() as u64,
-                Cmd::Stmt { sql, exec } => (sql.len() + exec.len()) as u64,
-            }
+        e.weight()
     }
 }
 
@@ -168,13 +201,12 @@ impl quick_cache::Weighter<Key, Arc<Entry>> for Weigh {
 #[derive(Clone)]
 pub struct Evictions {
     slots: Arc<[AtomicU64]>,
-    stats: Arc<Stripes>,
 }
 
 impl Evictions {
-    fn new(size: u64, stats: &Arc<Stripes>) -> Self {
+    fn new(size: u64) -> Self {
         let n = (size / 4000).clamp(1 << 10, 1 << 20).next_power_of_two();
-        Evictions { slots: (0..n).map(|_| AtomicU64::new(0)).collect(), stats: stats.clone() }
+        Evictions { slots: (0..n).map(|_| AtomicU64::new(0)).collect() }
     }
     fn slot(&self, key: Key) -> &AtomicU64 {
         &self.slots[(key as usize) & (self.slots.len() - 1)]
@@ -183,8 +215,8 @@ impl Evictions {
         (key >> 96) as u64
     }
     fn note(&self, e: &Entry) {
-        if e.s.expires > now_ms() {
-            inc(&self.stats.mine().evicted);
+        if e.s.expires > now_ms() && !e.replaced.load(Relaxed) {
+            inc(&e.spec.ctx.stats.mine().evicted);
             self.slot(e.key).store(Self::tag(e.key) << 32 | (e.s.expires / 1000) & 0xffff_ffff, Relaxed);
         }
     }
@@ -224,7 +256,7 @@ pub struct Local {
 
 impl Local {
     /// `max_result`: the largest result that will be stored.
-    pub fn new(size: u64, max_result: u64, stats: &Arc<Stripes>) -> Self {
+    pub fn new(size: u64, max_result: u64) -> Self {
         // The cache is divided into parts with their own locks. A result must fit into one part, together with others.
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
         let parts = (size / (4 * max_result.max(1))).clamp(1, 4 * cpus);
@@ -234,13 +266,21 @@ impl Local {
             .shards(1 << parts.ilog2())
             .build()
             .expect("all required options are set");
-        let evictions = Evictions::new(size, stats);
+        let evictions = Evictions::new(size);
         Local {
             map: Cache::with_options(opt, Weigh, Default::default(), evictions.clone()),
             evictions,
             skip: Cache::new(20_000),
             flights: Flights::default(),
         }
+    }
+    pub fn insert(&self, e: Arc<Entry>) {
+        e.keep();
+        // The cache calls on_evict for replaced results too.
+        if let Some(old) = self.map.peek(&e.key) {
+            old.replaced.store(true, Relaxed);
+        }
+        self.map.insert(e.key, e);
     }
     pub fn skipped(&self, key: Key, now: u64) -> bool {
         !self.skip.is_empty() && self.skip.get(&key).is_some_and(|t| t > now)
@@ -334,11 +374,54 @@ mod tests {
     #[test]
     fn largest_results_fit() {
         for (size, max) in [(64 << 20, 4 << 20), (256 << 20, 4 << 20), (256 << 20, 8 << 20), (4 << 30, 8 << 20)] {
-            let l = Local::new(size, max, &Default::default());
+            let l = Local::new(size, max);
             assert!(l.map.shard_capacity() >= 4 * max, "{size} {max}");
             assert!(l.map.capacity() >= size);
         }
         // Smaller than one result: still works.
-        assert_eq!(Local::new(1 << 20, 4 << 20, &Default::default()).map.num_shards(), 1);
+        assert_eq!(Local::new(1 << 20, 4 << 20).map.num_shards(), 1);
+    }
+
+    #[test]
+    fn memory_and_evictions_are_counted() {
+        let reg = crate::stats::Registry::new(0);
+        let sql = Bytes::from_static(b"select 1");
+        let stats = reg.stripes.clone();
+        let ctx = Ctx {
+            id: 1,
+            user: String::new(),
+            db: String::new(),
+            charset: 45,
+            caps: 0,
+            set_log: vec![],
+            replayable: true,
+            stats: stats.clone(),
+        };
+        let digest = reg.digest(&sql, &crate::sql::scan(&sql, false));
+        let spec =
+            Arc::new(Spec { ctx: Arc::new(ctx), cmd: Cmd::Query(sql), digest, tables: vec![].into(), directive: None });
+        let l = Local::new(1 << 20, 100 << 10);
+        let put = |k: u128| {
+            let s = Stored {
+                created: now_ms(),
+                expires: now_ms() + 60_000,
+                wire: vec![0; 10_000].into(),
+                runtime_us: 1,
+                client_run: now_ms(),
+                status_at: vec![],
+            };
+            l.insert(Entry::new(k, s, spec.clone()));
+        };
+        // A newer result in place of an older one is no lack of space.
+        (0..5).for_each(|_| put(1));
+        let t = stats.totals();
+        assert_eq!((t.evicted, t.local_entries, t.local_bytes), (0, 1, l.map.weight()));
+        assert!(!l.evictions.early(1));
+        (2..300).for_each(put);
+        let t = stats.totals();
+        assert_eq!((t.local_entries, t.local_bytes), (l.map.len() as u64, l.map.weight()));
+        assert_eq!(t.evicted, 299 - t.local_entries);
+        drop(l);
+        assert_eq!(stats.totals().local_bytes, 0);
     }
 }

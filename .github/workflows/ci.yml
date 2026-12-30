@@ -42,3 +42,21 @@ jobs:
           MYSQL: 127.0.0.1:3306
           MYSQL_ROOT: root:pw
           FDB_CLUSTER_FILE: /etc/foundationdb/fdb.cluster
+  # Real replication, built without FoundationDB.
+  topology:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [classic, mariadb, group, galera]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-nofdb-${{ hashFiles('Cargo.lock') }}
+      - run: pip install --break-system-packages pymysql cryptography
+      - run: cargo build --locked --no-default-features
+      - run: tests/integration/topology.py ${{ matrix.kind }}

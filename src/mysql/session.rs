@@ -3,21 +3,22 @@
 use super::auth::{Login, Verdict, relay};
 use super::backend::{BackConn, Exec, Want, can_replay, effective, exchange, rerun};
 use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
-use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Job};
+use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, exact, wait};
 use crate::policy::{Grant, InTransaction, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
 use crate::stats::{Digest, Source, add, inc, now_ms};
+use crate::topology::Server;
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 struct Stmt {
     sql: Bytes,
@@ -70,7 +71,12 @@ struct Session {
 
     id: u32,
     handle: Arc<Handle>,
-    jobs: mpsc::Receiver<Job>,
+    jobs: mpsc::Receiver<Msg>,
+    /// Connected to read from replicas.
+    reads: bool,
+    /// To be closed as soon as the client can be expected to cope with it.
+    leaving: bool,
+    _at: Placed,
     registered: bool,
     /// For statistics: where the current answer came from, and why it could not come from the cache.
     source: Option<Source>,
@@ -86,14 +92,44 @@ fn unsafe_charset_name(s: &str) -> bool {
     ["gbk", "sjis", "cp932", "big5", "gb18030"].iter().any(|c| s.contains(c))
 }
 
-pub async fn serve(app: Arc<App>, tcp: TcpStream) {
+/// Counts a session for its server.
+struct Placed(Arc<Server>);
+impl Placed {
+    fn new(s: Arc<Server>) -> Self {
+        s.sessions.fetch_add(1, Relaxed);
+        Placed(s)
+    }
+}
+impl Drop for Placed {
+    fn drop(&mut self) {
+        self.0.sessions.fetch_sub(1, Relaxed);
+    }
+}
+
+/// `reads`: the client wants to read from replicas.
+pub async fn serve(app: Arc<App>, tcp: TcpStream, reads: bool) {
     let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let id = app.conn_id();
-    let login = tokio::time::timeout(Duration::from_secs(30), accept(&app, Conn::new(tcp), &peer, id)).await;
+    let id = app.common.conn_id();
+    let login = tokio::time::timeout(Duration::from_secs(30), accept(&app, Conn::new(tcp), &peer, id, reads)).await;
     match login {
         Ok(Ok(Some(mut s))) => {
-            app.conn_ids.insert(id, s.back.id);
-            let r = s.run().await;
+            let cut = Arc::new(Notify::new());
+            let open = Open {
+                id: s.back.id,
+                server: s.back.server.clone(),
+                reads,
+                to: s.handle.jobs.clone(),
+                wrong_since: AtomicU64::new(0),
+                told: AtomicBool::new(false),
+                cut: cut.clone(),
+            };
+            app.conn_ids.insert(id, open);
+            // The servers may have changed during the login.
+            s.leaving = app.conn_ids.get(&id).is_some_and(|o| !app.right_server(&o));
+            let r = tokio::select! {
+                r = s.run() => r,
+                _ = cut.notified() => Err(anyhow::anyhow!("the server is gone")),
+            };
             app.conn_ids.remove(&id);
             s.unregister();
             match r {
@@ -101,7 +137,11 @@ pub async fn serve(app: Arc<App>, tcp: TcpStream) {
                     drop(s.client);
                     app.backend.give_back(s.back).await;
                 }
-                Err(e) => tracing::debug!("{peer}: {e:#}"),
+                Err(e) => {
+                    tracing::debug!("{peer}: {e:#}");
+                    // With TLS this says goodbye, without which some client libraries get confused.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), s.client.io.shutdown()).await;
+                }
             }
         }
         Ok(Ok(None)) => {}
@@ -110,20 +150,34 @@ pub async fn serve(app: Arc<App>, tcp: TcpStream) {
     }
 }
 
-async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result<Option<Session>> {
-    if app.reg.open.load(Relaxed) > app.cfg.max_connections as u64 {
+async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32, reads: bool) -> Result<Option<Session>> {
+    let full = |open: &AtomicU64, max: usize| open.load(Relaxed) > max as u64;
+    if full(&app.common.open, app.cfg.max_connections)
+        || app.cfg.quota.max_connections.is_some_and(|m| full(&app.reg.open, m))
+    {
+        inc(&app.reg.t().too_many_connections);
         client.send(&error(0, 1040, "08004", "Too many connections (FunCache)")).await?;
         return Ok(None);
     }
-    let info = match app.backend.server().await {
-        Ok(i) => i,
-        Err(e) => {
-            tracing::warn!("{e:#}");
-            client.send(&error(0, 1105, "HY000", "FunCache cannot reach the MySQL server")).await?;
-            return Ok(None);
-        }
+    let mut tried = vec![];
+    let (mut at, info) = loop {
+        let r = match app.backend.choose(reads, app.cfg.reads.fallback, &tried).await {
+            Ok(s) => match app.backend.info(&s).await {
+                Ok(i) => break (Placed::new(s), i),
+                Err(e) if reads && tried.len() < 3 && app.backend.servers.monitored() => {
+                    tracing::warn!("{e:#}");
+                    tried.push(s);
+                    continue;
+                }
+                Err(e) => e,
+            },
+            Err(e) => e,
+        };
+        tracing::warn!("{}: {r:#}", app.cfg.cluster);
+        client.send(&error(0, 1105, "HY000", "FunCache cannot reach the MySQL server")).await?;
+        return Ok(None);
     };
-    let offered = effective(cap::OFFERED, info.caps) | if app.tls.is_some() { cap::SSL } else { 0 };
+    let offered = effective(cap::OFFERED, info.caps) | if app.common.tls.is_some() { cap::SSL } else { 0 };
     let mut salt = [0u8; 20];
     aws_lc_rs::rand::fill(&mut salt).ok().context("random numbers")?;
     salt.iter_mut().for_each(|b| *b = b'!' + *b % 90);
@@ -153,7 +207,7 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result
     let mut seq = head[3];
     let mut p = Bytes::from(p);
     if p.len() == 32 && p[1] & (cap::SSL >> 8) as u8 != 0 {
-        let acc = app.tls.as_ref().context("client asked for TLS, which is off")?;
+        let acc = app.common.tls.as_ref().context("client asked for TLS, which is off")?;
         let Io::Tcp(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
         client.io = Io::Server(Box::new(acc.accept(s).await.context("TLS with the client")?));
         (seq, p) = client.packet().await?;
@@ -165,15 +219,26 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result
             .await?;
         return Ok(None);
     }
-    let (mut back, reply, pooled) = match app.backend.begin_login(&login, peer).await {
-        Ok(x) => x,
-        Err(e) => {
-            tracing::warn!("{e:#}");
-            client.send(&error(seq.wrapping_add(1), 1105, "HY000", "FunCache cannot reach the MySQL server")).await?;
-            return Ok(None);
+    let (mut back, reply, pooled) = loop {
+        let e = match app.backend.begin_login(&at.0, &login, peer).await {
+            Ok(x) => break x,
+            Err(e) => e,
+        };
+        tracing::warn!("{}: {e:#}", app.cfg.cluster);
+        // Another replica may work. Nothing has been sent to the client about this yet.
+        tried.push(at.0.clone());
+        let next = app.backend.choose(reads, app.cfg.reads.fallback, &tried);
+        match if reads && tried.len() < 4 { next.await.ok() } else { None } {
+            Some(s) if !tried.iter().any(|t| Arc::ptr_eq(t, &s)) => at = Placed::new(s),
+            _ => {
+                client
+                    .send(&error(seq.wrapping_add(1), 1105, "HY000", "FunCache cannot reach the MySQL server"))
+                    .await?;
+                return Ok(None);
+            }
         }
     };
-    let ok = match relay(&mut client, &mut seq, &mut back.c, reply, &app.rsa).await? {
+    let ok = match relay(&mut client, &mut seq, &mut back.c, reply, &app.common.rsa).await? {
         Verdict::Ok(p) => p,
         Verdict::Denied(p) => {
             inc(&app.reg.t().auth_failed);
@@ -216,6 +281,9 @@ async fn accept(app: &Arc<App>, mut client: Conn, peer: &str, id: u32) -> Result
         id,
         handle: Arc::new(Handle { idle_since: AtomicU64::new(0), jobs: tx }),
         jobs,
+        reads,
+        leaving: false,
+        _at: at,
         registered: false,
         source: None,
         why: None,
@@ -245,6 +313,9 @@ struct Request<'a> {
 impl Session {
     async fn run(&mut self) -> Result<()> {
         loop {
+            if self.leaving && self.status & status::IN_TRANS == 0 && !self.locked && self.client.rbuf.is_empty() {
+                return Err(anyhow::anyhow!("the servers have changed"));
+            }
             let idle = self.registered && self.status & status::IN_TRANS == 0 && !self.locked;
             self.handle.idle_since.store(if idle { now_ms() } else { 0 }, Relaxed);
             let f = tokio::select! {
@@ -257,11 +328,16 @@ impl Session {
                     }
                     bail!("server closed the connection");
                 }
-                Some(job) = self.jobs.recv() => {
+                Some(msg) = self.jobs.recv() => {
+                    let Msg::Refresh(job) = msg else {
+                        self.leaving = true;
+                        continue;
+                    };
                     self.handle.idle_since.store(0, Relaxed);
-                    if job.spec.ctx.id == self.ctx && idle {
+                    if let Some(behind) = self.behind_ms().filter(|_| job.spec.ctx.id == self.ctx && idle) {
                         // On error the connection is in an unknown state, so the session ends.
-                        let x = rerun(&mut self.back, &job.spec, self.app.cfg.cache.max_result.0 as usize).await?;
+                        let mut x = rerun(&mut self.back, &job.spec, self.app.cfg.cache.max_result.0 as usize).await?;
+                        x.behind_ms = behind;
                         let _ = job.reply.send(x);
                     }
                     continue;
@@ -456,6 +532,9 @@ impl Session {
         for s in &self.set_log {
             put(s.sql.as_bytes());
         }
+        if self.reads && !self.app.cfg.reads.share_results {
+            put(b"replica");
+        }
         put(b"");
         let mut ctx = h.clone();
         ctx.update(self.login.user.as_bytes());
@@ -471,6 +550,11 @@ impl Session {
         self.keyer = h;
     }
 
+    /// How old the data of this session's server can be. None = unknown.
+    fn behind_ms(&self) -> Option<u64> {
+        self.app.backend.behind_ms(&self.back.server)
+    }
+
     fn about(&mut self) -> Arc<Ctx> {
         let new = || {
             Arc::new(Ctx {
@@ -481,6 +565,7 @@ impl Session {
                 caps: self.back.caps,
                 set_log: self.set_log.iter().map(|s| s.sql.clone()).collect(),
                 replayable: can_replay(self.charset),
+                stats: self.app.reg.stripes.clone(),
             })
         };
         self.about.get_or_insert_with(new).clone()
@@ -539,7 +624,7 @@ impl Session {
         self.back.c.send_packet(0, &l.change_user(&self.peer)).await?;
         let r = self.back.c.packet().await?;
         let mut seq = f[3];
-        match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.rsa).await? {
+        match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.common.rsa).await? {
             Verdict::Ok(ok) => {
                 let ok = strip_ok(&ok);
                 self.client.send_packet(seq.wrapping_add(1), &ok).await?;
@@ -587,10 +672,9 @@ impl Session {
         let fx = sql::effects(&q, &sc);
         if let [Effect::Kill(n)] = fx[..] {
             // Clients know the proxy's connection id, the server its own.
-            let real = u32::try_from(n)
-                .ok()
-                .filter(|n| *n >= FIRST_CONN_ID)
-                .and_then(|n| self.app.conn_ids.get(&n).map(|r| *r));
+            let real = u32::try_from(n).ok().filter(|n| *n >= FIRST_CONN_ID).and_then(|n| {
+                self.app.conn_ids.get(&n).filter(|o| Arc::ptr_eq(&o.server, &self.back.server)).map(|o| o.id)
+            });
             if let Some(real) = real {
                 let s = String::from_utf8_lossy(&p).replace(&n.to_string(), &real.to_string());
                 f = frame(0, s.as_bytes());
@@ -840,6 +924,8 @@ impl Session {
             if let Some(e) = app.local.map.get(&r.key).filter(|e| fresh(e)) {
                 return self.reply(&e, Source::Local).await;
             }
+            // What a replica returns now may be too old to be kept.
+            let Some(behind) = self.behind_ms().filter(|b| *b < grant.ttl_ms) else { break };
             if !may_fill || app.local.skipped(r.key, now_ms()) {
                 break;
             }
@@ -893,7 +979,8 @@ impl Session {
             inc(&r.digest.c.miss);
             inc(&app.reg.t().miss);
             add(&app.reg.t().early_miss, early as u64);
-            let created = now_ms();
+            let started = now_ms();
+            let created = started - behind;
             // Shared between the callback for oversized results and the normal end.
             let mut hold = Some((flight, lease));
             let mut too_large = || {
@@ -914,7 +1001,7 @@ impl Session {
                 app.reg.sample(r.digest, r.key, Some(x.hash));
             }
             if let Some((flight, lease)) = hold {
-                match (storable(&x, created, grant.ttl_ms, created), x.error, x.wire) {
+                match (storable(&x, created, grant.ttl_ms, started), x.error, x.wire) {
                     (Some(s), ..) => {
                         r.digest.not_cacheable.store(0, Relaxed);
                         let e = Entry::new(r.key, s, spec);

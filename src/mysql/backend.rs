@@ -1,14 +1,13 @@
 //! Connections to the MySQL server: connecting, idle pool, running queries.
 
 use super::auth::{self, Login, NO_PLUGIN};
-use super::wire::{Conn, Expect, Io, Scanner, cap, frame, get_nul, parse_error};
+use super::wire::{Conn, Expect, Io, Scanner, cap, frame, get_lenenc, get_nul, parse_error};
 use crate::cache::{Cmd, Spec};
 use crate::config::{self, BackendTls};
+use crate::topology::{Server, Topology};
 use anyhow::{Context, Result, anyhow, bail};
-use arc_swap::ArcSwapOption;
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
-use rustls::pki_types::ServerName;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -32,6 +31,7 @@ pub struct BackConn {
     /// Negotiated flags; fixed for the life of the connection.
     pub caps: u32,
     pub user: String,
+    pub server: Arc<Server>,
 }
 
 struct Idle {
@@ -42,44 +42,63 @@ struct Idle {
 pub struct Backend {
     cfg: config::Backend,
     pool_cfg: config::Pool,
-    tls: Option<(tokio_rustls::TlsConnector, ServerName<'static>)>,
-    pub info: ArcSwapOption<ServerInfo>,
+    tls: Option<tokio_rustls::TlsConnector>,
+    pub servers: Arc<Topology>,
     idle: Mutex<Vec<Idle>>,
     pub connects: AtomicU64,
 }
 
 impl Backend {
-    pub fn new(cfg: &config::Backend, pool: &config::Pool) -> Result<Self> {
+    pub fn new(all: &config::Config) -> Result<Self> {
+        let (cfg, pool) = (&all.backend, &all.pool);
         let tls = (cfg.tls != BackendTls::Disabled).then(|| super::tls::connector(cfg)).transpose()?;
-        let host = cfg.address.rsplit_once(':').context("backend.address: use host:port")?.0;
-        let host = host.trim_matches(['[', ']']).to_string();
-        let tls = match tls {
-            Some(t) => Some((t, ServerName::try_from(host).map_err(|_| anyhow!("backend.address: bad host name"))?)),
-            None => None,
-        };
+        for a in &cfg.address.0 {
+            a.rsplit_once(':').with_context(|| format!("backend.address: use host:port, not {a:?}"))?;
+        }
+        let servers = Arc::new(Topology::new(all));
+        for s in servers.servers.load().iter().filter(|_| tls.is_some()) {
+            anyhow::ensure!(s.name.is_some(), "backend.address: bad host name in {}", s.address);
+        }
         Ok(Backend {
             cfg: cfg.clone(),
             pool_cfg: pool.clone(),
             tls,
-            info: ArcSwapOption::empty(),
+            servers,
             idle: Mutex::new(vec![]),
             connects: AtomicU64::new(0),
         })
     }
 
     /// Server description, connecting once to learn it if needed.
-    pub async fn server(&self) -> Result<Arc<ServerInfo>> {
-        if let Some(i) = self.info.load_full() {
+    pub async fn info(&self, s: &Server) -> Result<Arc<ServerInfo>> {
+        if let Some(i) = s.info.load_full() {
             return Ok(i);
         }
-        self.greet().await?;
-        self.info.load_full().context("no server information")
+        self.greet(s).await?;
+        s.info.load_full().context("no server information")
     }
 
-    async fn greet(&self) -> Result<(Conn, u32, u8)> {
+    /// How old the data on a server can be. None = unknown.
+    pub fn behind_ms(&self, s: &Arc<Server>) -> Option<u64> {
+        let primary = || self.servers.view.borrow().primary.as_ref().is_some_and(|p| Arc::ptr_eq(p, s));
+        if !self.servers.monitored() || primary() { Some(0) } else { s.behind_ms() }
+    }
+
+    /// The server for a new session.
+    pub async fn choose(&self, reads: bool, fallback: config::NoReplica, not: &[Arc<Server>]) -> Result<Arc<Server>> {
+        if reads {
+            if let Some(s) = self.servers.replica(not) {
+                return Ok(s);
+            }
+            anyhow::ensure!(fallback == config::NoReplica::Primary, "no usable replica");
+        }
+        self.servers.primary(self.cfg.connect_timeout.get()).await
+    }
+
+    async fn greet(&self, s: &Server) -> Result<(Conn, u32, u8)> {
         let t = self.cfg.connect_timeout.get();
         let go = async {
-            let mut c = Conn::new(TcpStream::connect(&self.cfg.address).await?);
+            let mut c = Conn::new(TcpStream::connect(&s.address).await?);
             let (seq, p) = c.packet().await?;
             Ok::<_, std::io::Error>((c, seq, p))
         };
@@ -87,52 +106,59 @@ impl Backend {
             .await
             .map_err(|_| anyhow!("timeout"))
             .and_then(|r| Ok(r?))
-            .with_context(|| format!("connecting to {}", self.cfg.address))?;
+            .with_context(|| format!("connecting to {}", s.address))?;
         self.connects.fetch_add(1, Relaxed);
+        s.connects.fetch_add(1, Relaxed);
         if p.first() == Some(&0xff) {
             bail!("{}", parse_error(&p).1);
         }
         let (info, id) = parse_greeting(&p).context("unsupported server greeting")?;
-        if self.info.load().as_deref() != Some(&info) {
-            tracing::info!("backend is {} (default authentication {})", info.version, info.plugin);
-            self.info.store(Some(Arc::new(info)));
+        if s.info.load().as_deref() != Some(&info) {
+            tracing::info!("{} is {} (default authentication {})", s.address, info.version, info.plugin);
+            s.info.store(Some(Arc::new(info)));
         }
         Ok((c, id, seq))
     }
 
+    pub fn start_monitoring(self: &Arc<Self>) {
+        self.servers.start(self);
+    }
+
     /// Open a connection and send a login without credentials. Returns the server's first answer.
-    async fn open(&self, l: &Login, client: &str) -> Result<(BackConn, (u8, Bytes))> {
-        let (mut c, id, seq) = self.greet().await?;
-        let server_caps = self.info.load().as_ref().map(|i| i.caps).unwrap_or(0);
+    async fn open(&self, s: &Arc<Server>, l: &Login, client: &str) -> Result<(BackConn, (u8, Bytes))> {
+        let (mut c, id, seq) = self.greet(s).await?;
+        let server_caps = s.info.load().as_ref().map(|i| i.caps).unwrap_or(0);
         let mut l = l.clone();
         l.caps = effective(l.caps, server_caps);
         let mut seq = seq.wrapping_add(1);
         match &self.tls {
-            Some((conn, name)) if server_caps & cap::SSL != 0 => {
+            Some(conn) if server_caps & cap::SSL != 0 => {
                 l.caps |= cap::SSL;
                 let mut b = BytesMut::new();
-                b.put_u32_le(l.caps);
+                // The server goes by these flags also for the packet that follows.
+                b.put_u32_le(l.handshake_caps());
                 b.put_u32_le(l.max_packet);
                 b.put_u8(l.charset as u8);
                 b.put_bytes(0, 23);
                 c.send_packet(seq, &b).await?;
                 seq = seq.wrapping_add(1);
-                let Io::Tcp(s) = std::mem::replace(&mut c.io, Io::Gone) else { bail!("already encrypted") };
-                c.io = Io::Client(Box::new(conn.connect(name.clone(), s).await.context("TLS to the server")?));
+                let name = s.name.clone().context("bad host name")?;
+                let Io::Tcp(tcp) = std::mem::replace(&mut c.io, Io::Gone) else { bail!("already encrypted") };
+                c.io = Io::Client(Box::new(conn.connect(name, tcp).await.context("TLS to the server")?));
             }
             Some(_) if self.cfg.tls != BackendTls::Preferred => bail!("the server does not offer TLS"),
             _ => {}
         }
         c.send_packet(seq, &l.handshake_response(b"", NO_PLUGIN, client)).await?;
         let r = c.packet().await.context("server closed the connection during login")?;
-        Ok((BackConn { c, id, caps: l.caps & !cap::SSL, user: l.user }, r))
+        Ok((BackConn { c, id, caps: l.caps & !cap::SSL, user: l.user, server: s.clone() }, r))
     }
 
     /// Get a connection that is waiting for the client's proof of identity: a pooled one, if allowed, or new.
-    pub async fn begin_login(&self, l: &Login, client: &str) -> Result<(BackConn, (u8, Bytes), bool)> {
+    pub async fn begin_login(&self, s: &Arc<Server>, l: &Login, client: &str) -> Result<(BackConn, (u8, Bytes), bool)> {
         if self.pool_cfg.enabled {
-            let caps = effective(l.caps, self.server().await?.caps);
-            while let Some(mut b) = self.take(|b| b.caps == caps) {
+            let caps = effective(l.caps, self.info(s).await?.caps);
+            while let Some(mut b) = self.take(|b| b.caps == caps && Arc::ptr_eq(&b.server, s)) {
                 // The server checks the user again and resets the session, so any idle connection will do.
                 let l = Login { caps, ..l.clone() };
                 let r = async {
@@ -145,7 +171,7 @@ impl Backend {
                 }
             }
         }
-        self.open(l, client).await.map(|(b, r)| (b, r, false))
+        self.open(s, l, client).await.map(|(b, r)| (b, r, false))
     }
 
     fn take(&self, ok: impl Fn(&BackConn) -> bool) -> Option<BackConn> {
@@ -190,18 +216,19 @@ impl Backend {
 
     /// A pooled connection already authenticated as this user.
     pub fn take_for(&self, user: &str, caps: u32) -> Option<BackConn> {
-        self.take(|b| b.user == user && b.caps & cap::IN_KEY == caps & cap::IN_KEY)
+        let primary = self.servers.now().primary.clone()?;
+        self.take(|b| b.user == user && Arc::ptr_eq(&b.server, &primary) && b.caps & cap::IN_KEY == caps & cap::IN_KEY)
     }
 
-    pub async fn login(&self, user: &str, pw: &str, caps: u32) -> Result<BackConn> {
+    pub async fn login(&self, s: &Arc<Server>, user: &str, pw: &str, caps: u32) -> Result<BackConn> {
         let l = Login {
-            caps: caps | cap::PLUGIN_AUTH | cap::PROTOCOL_41,
+            caps: caps | cap::PLUGIN_AUTH | cap::PROTOCOL_41 | cap::SECURE_CONNECTION | cap::LONG_PASSWORD,
             max_packet: 1 << 30,
             charset: 45,
             user: user.into(),
             ..Default::default()
         };
-        let (mut b, r) = self.open(&l, "").await?;
+        let (mut b, r) = self.open(s, &l, "").await?;
         auth::login(&mut b.c, r, pw).await?;
         Ok(b)
     }
@@ -266,6 +293,8 @@ pub struct Exec {
     pub hash: u64,
     pub bytes: u64,
     pub us: u64,
+    /// How old the data may have been already: the lag of a replica.
+    pub behind_ms: u64,
     /// The client went away; the response was still read to the end for others.
     pub client_lost: bool,
 }
@@ -385,8 +414,60 @@ pub async fn exchange(
         hash: if want.hash { hash.digest() } else { 0 },
         bytes,
         us,
+        behind_ms: 0,
         client_lost: lost,
     })
+}
+
+/// Rows of a query of our own, by lower-case column name.
+pub async fn rows(b: &mut BackConn, sql: &str) -> Result<Vec<HashMap<String, Option<String>>>> {
+    let mut p = vec![3];
+    p.extend_from_slice(sql.as_bytes());
+    let want = Want { keep: 4 << 20, ..Default::default() };
+    let x = exchange(&mut b.c, None, &frame(0, &p), Expect::Result, b.caps, want).await?;
+    let wire = x.wire.context("answer too large")?;
+    let mut packets = vec![];
+    let mut at = 0;
+    while let Some(h) = wire.get(at..at + 4) {
+        let end = at + 4 + super::wire::len3(h);
+        packets.push(wire.get(at + 4..end).context("short answer")?);
+        at = end;
+    }
+    let mut it = packets.into_iter();
+    let first = it.next().context("empty answer")?;
+    if first.first() == Some(&0xff) {
+        bail!("{}", parse_error(first).1);
+    }
+    let text = |r: &mut &[u8]| -> Option<Option<String>> {
+        if r.first() == Some(&0xfb) {
+            *r = &r[1..];
+            return Some(None);
+        }
+        let n = get_lenenc(r)? as usize;
+        let s = String::from_utf8_lossy(r.get(..n)?).into_owned();
+        *r = &r[n..];
+        Some(Some(s))
+    };
+    let n = get_lenenc(&mut &first[..]).context("bad answer")? as usize;
+    let mut names = vec![];
+    for _ in 0..n {
+        let mut d = it.next().context("short answer")?;
+        // catalog, schema, table, original table, name
+        let name = (0..5).map(|_| text(&mut d)).last().flatten().flatten().context("bad column")?;
+        names.push(name.to_lowercase());
+    }
+    let mut out = vec![];
+    for mut r in it {
+        if r.first() == Some(&0xfe) && r.len() < 9 {
+            continue; // end of the columns or rows
+        }
+        if r.first() == Some(&0xff) {
+            bail!("{}", parse_error(r).1);
+        }
+        let row = names.iter().map(|k| Some((k.clone(), text(&mut r)?))).collect::<Option<_>>().context("bad row")?;
+        out.push(row);
+    }
+    Ok(out)
 }
 
 /// Execute a cached query again on a connection whose session state already fits.
@@ -460,9 +541,11 @@ pub async fn replay(b: &mut BackConn, spec: &Spec) -> Result<()> {
 #[derive(Default)]
 pub struct Dedicated(Mutex<HashMap<u32, Vec<(BackConn, u128)>>>);
 impl Dedicated {
-    pub fn take(&self, caps: u32, ctx: u128) -> Option<(BackConn, u128)> {
+    pub fn take(&self, server: &Arc<Server>, caps: u32, ctx: u128) -> Option<(BackConn, u128)> {
         let mut m = self.0.lock();
         let v = m.get_mut(&caps)?;
+        // The primary may have changed.
+        v.retain(|c| Arc::ptr_eq(&c.0.server, server));
         let at = v.iter().position(|c| c.1 == ctx).or(v.len().checked_sub(1))?;
         Some(v.swap_remove(at))
     }

@@ -4,9 +4,11 @@ use crate::app::{App, NodeInfo};
 use crate::policy::{Change, No, QueryRule, TableRule, UserRule};
 use crate::report::{self, pct};
 use crate::stats::{self, BUCKETS_US, HistCounts, Row, SOURCE_NAMES, now_ms};
+use crate::topology::Server;
 use anyhow::Result;
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, Uri, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -29,12 +31,46 @@ impl From<anyhow::Error> for Fail {
     }
 }
 type Out = Result<Json<Value>, Fail>;
-type S = State<Arc<App>>;
+/// All server groups; at least one.
+type S = State<Arc<Vec<Arc<App>>>>;
 
-pub fn router(app: Arc<App>) -> Router {
+#[derive(Deserialize)]
+struct AskGroup {
+    server_group: Option<String>,
+}
+/// The groups the request is about.
+fn chosen(all: &[Arc<App>], parts: &Uri) -> Result<Vec<Arc<App>>, Fail> {
+    let bad = |e: String| Fail(StatusCode::BAD_REQUEST, e);
+    let Query(q) = Query::<AskGroup>::try_from_uri(parts).map_err(|e| bad(e.to_string()))?;
+    let Some(name) = q.server_group else { return Ok(all.to_vec()) };
+    match all.iter().find(|a| a.cfg.cluster == name) {
+        Some(a) => Ok(vec![a.clone()]),
+        None => Err(bad(format!("no server group {name:?}; there are: {}", names(all)))),
+    }
+}
+fn names(all: &[Arc<App>]) -> String {
+    all.iter().map(|a| a.cfg.cluster.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// For requests about one group.
+struct One(Arc<App>);
+impl FromRequestParts<Arc<Vec<Arc<App>>>> for One {
+    type Rejection = Fail;
+    async fn from_request_parts(p: &mut Parts, all: &Arc<Vec<Arc<App>>>) -> Result<Self, Fail> {
+        match &chosen(all, &p.uri)?[..] {
+            [a] => Ok(One(a.clone())),
+            v => Err(Fail(StatusCode::BAD_REQUEST, format!("say which server group (--server-group): {}", names(v)))),
+        }
+    }
+}
+
+pub fn router(all: Vec<Arc<App>>) -> Router {
+    let app = Arc::new(all);
     Router::new()
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
+        .route("/v1/groups", get(groups))
+        .route("/v1/servers", get(servers))
         .route("/v1/queries", get(queries))
         .route("/v1/report", get(show_report))
         .route("/v1/rules", get(rules))
@@ -47,7 +83,7 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 async fn auth(State(app): S, req: Request, next: Next) -> Response {
-    if let Some(t) = &app.cfg.admin.token {
+    if let Some(t) = &app[0].cfg.admin.token {
         let given = req
             .headers()
             .get(header::AUTHORIZATION)
@@ -64,7 +100,76 @@ async fn auth(State(app): S, req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-async fn status(State(a): S) -> Out {
+/// Of one group; with several, a list.
+async fn status(State(all): S, uri: Uri) -> Out {
+    let mut v = vec![];
+    for a in &chosen(&all, &uri)? {
+        v.push(status_of(a).await);
+    }
+    Ok(Json(if v.len() == 1 { v.remove(0) } else { json!({ "server_groups": v }) }))
+}
+
+/// What the groups use, side by side.
+async fn groups(State(all): S, uri: Uri) -> Out {
+    let one = |a: &Arc<App>| {
+        let t = a.reg.stripes.totals();
+        json!({
+            "server_group": a.cfg.cluster,
+            "queries": t.queries,
+            "from_cache": t.hit_local + t.hit_shared + t.coalesced,
+            "database_ms": t.backend_us / 1000,
+            "saved_ms": t.saved_us / 1000,
+            "refresh_ms": t.refresh_us / 1000,
+            "sent_bytes": t.bytes.iter().sum::<u64>(),
+            "local_bytes": t.local_bytes,
+            "local_entries": t.local_entries,
+            "local_quota_bytes": a.cfg.quota.local_size.map(|s| s.0),
+            "local_max_bytes": a.local.map.capacity(),
+            "evicted": t.evicted,
+            "shared_bytes": a.shared.as_ref().map(|s| s.bytes.load(Relaxed)),
+            "shared_quota_bytes": a.cfg.quota.shared_size.map(|s| s.0),
+            "shared_max_bytes": a.shared.as_ref().map(|_| a.cfg.fdb.max_size.0),
+            "connections": a.reg.open.load(Relaxed),
+            "connections_quota": a.cfg.quota.max_connections,
+            "connections_max": a.cfg.max_connections,
+            "connections_refused": t.too_many_connections,
+        })
+    };
+    Ok(Json(chosen(&all, &uri)?.iter().map(one).collect()))
+}
+
+async fn servers(State(all): S, uri: Uri) -> Out {
+    Ok(Json(chosen(&all, &uri)?.iter().flat_map(|a| servers_of(a)).collect()))
+}
+
+/// Role of a server for the proxy: primary, read, or none.
+fn servers_of(a: &App) -> Vec<Value> {
+    let v = a.backend.servers.now();
+    let role = |s: &Arc<Server>| match () {
+        _ if v.primary.as_ref().is_some_and(|p| Arc::ptr_eq(p, s)) => "primary",
+        _ if v.reads.iter().any(|r| Arc::ptr_eq(r, s)) => "replica",
+        _ => "not used",
+    };
+    let one = |s: &Arc<Server>| {
+        let seen = s.seen.load();
+        json!({
+            "server_group": a.cfg.cluster,
+            "address": s.address,
+            "found": !s.configured,
+            "role": role(s),
+            "version": s.info.load().as_ref().map(|i| i.version.clone()),
+            "sessions": s.sessions.load(Relaxed),
+            "connects": s.connects.load(Relaxed),
+            "monitored": a.backend.servers.monitored(),
+            "seen_ms_ago": (seen.at > 0).then(|| now_ms().saturating_sub(seen.at)),
+            "error": seen.error,
+            "state": seen.facts,
+        })
+    };
+    a.backend.servers.servers.load().iter().map(one).collect()
+}
+
+async fn status_of(a: &App) -> Value {
     let mut nodes: Vec<NodeInfo> = vec![];
     let mut state = "none";
     if let Some(s) = &a.state {
@@ -80,21 +185,34 @@ async fn status(State(a): S) -> Out {
             Err(_) => state = "unavailable",
         }
     }
-    let info = a.backend.info.load();
-    Ok(Json(json!({
+    let v = a.backend.servers.now();
+    let p = v.primary.as_ref();
+    let t = a.reg.stripes.totals();
+    json!({
         "node": a.node,
+        "server_group": a.cfg.cluster,
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": (now_ms() - a.started) / 1000,
-        "backend": { "address": a.cfg.backend.address, "version": info.as_ref().map(|i| i.version.clone()), "idle_pooled": a.backend.idle_len() },
-        "local_cache": { "entries": a.local.map.len(), "bytes": a.local.map.weight(), "max_bytes": a.local.map.capacity() },
+        "backend": {
+            "address": p.map(|p| p.address.clone()),
+            "version": p.and_then(|p| Some(p.info.load().as_ref()?.version.clone())),
+            "idle_pooled": a.backend.idle_len(),
+            "kind": v.kind,
+            "problem": v.problem,
+        },
+        "servers": servers_of(a),
+        // The bytes and entries of this group; the space may be shared with others.
+        "local_cache": { "entries": t.local_entries, "bytes": t.local_bytes, "max_bytes": a.local.map.capacity(),
+            "own": a.own_local() },
         "shared_cache": a.shared.as_ref().map(|s| json!({
             "available": !s.down.load(Relaxed), "bytes": s.bytes.load(Relaxed),
-            "max_bytes": a.cfg.fdb.max_size.0, "full": s.full.load(Relaxed) })),
+            "max_bytes": a.cfg.fdb.max_size.0, "quota_bytes": a.cfg.quota.shared_size.map(|q| q.0),
+            "full": s.full.load(Relaxed) })),
         "shared_state": state,
         "running_queries_shared_by_clients": a.local.flights.len(),
-        "totals": totals(&a),
+        "totals": totals(a),
         "nodes": nodes,
-    })))
+    })
 }
 
 /// The names used by `not_cached` and `bytes` are filled in, so that nobody needs to know the order.
@@ -125,7 +243,7 @@ struct AskReport {
     #[serde(default)]
     format: String,
 }
-async fn show_report(State(a): S, Query(q): Query<AskReport>) -> Result<Response, Fail> {
+async fn show_report(One(a): One, Query(q): Query<AskReport>) -> Result<Response, Fail> {
     let since = match q.since.as_deref().map(|s| crate::sql::parse_duration_ms(s).filter(|m| *m > 0).ok_or(s)) {
         Some(Err(s)) => return Err(Fail(StatusCode::BAD_REQUEST, format!("bad duration {s:?}"))),
         Some(Ok(ms)) => Some(ms),
@@ -182,7 +300,7 @@ fn row_report(r: Row, a: &App) -> Report {
     }
 }
 
-async fn queries(State(a): S, Query(q): Query<Ask>) -> Out {
+async fn queries(One(a): One, Query(q): Query<Ask>) -> Out {
     let mut rows: Vec<Row> = a.reg.digests.iter().map(|d| d.row()).collect();
     if let Some(s) = a.state.as_ref().filter(|_| q.all_nodes) {
         // This node's own numbers were published too, slightly older; the published ones are used for all.
@@ -210,7 +328,7 @@ async fn queries(State(a): S, Query(q): Query<Ask>) -> Out {
     Ok(Json(serde_json::to_value(out).unwrap_or_default()))
 }
 
-async fn rules(State(a): S) -> Out {
+async fn rules(One(a): One) -> Out {
     let p = a.policy.load();
     Ok(Json(json!({ "rules": p.rules, "flushes": p.flushes })))
 }
@@ -219,19 +337,19 @@ async fn change(a: &App, c: Change) -> Out {
     a.change(vec![c]).await?;
     Ok(Json(json!({ "ok": true })))
 }
-async fn put_user(State(a): S, Path(n): Path<String>, Json(r): Json<UserRule>) -> Out {
+async fn put_user(One(a): One, Path(n): Path<String>, Json(r): Json<UserRule>) -> Out {
     change(&a, Change::User(n, Some(r))).await
 }
-async fn del_user(State(a): S, Path(n): Path<String>) -> Out {
+async fn del_user(One(a): One, Path(n): Path<String>) -> Out {
     change(&a, Change::User(n, None)).await
 }
-async fn put_table(State(a): S, Path(n): Path<String>, Json(r): Json<TableRule>) -> Out {
+async fn put_table(One(a): One, Path(n): Path<String>, Json(r): Json<TableRule>) -> Out {
     change(&a, Change::Table(n, Some(r))).await
 }
-async fn del_table(State(a): S, Path(n): Path<String>) -> Out {
+async fn del_table(One(a): One, Path(n): Path<String>) -> Out {
     change(&a, Change::Table(n, None)).await
 }
-async fn put_query(State(a): S, Path(n): Path<String>, Json(mut r): Json<QueryRule>) -> Out {
+async fn put_query(One(a): One, Path(n): Path<String>, Json(mut r): Json<QueryRule>) -> Out {
     if r.note.is_none() {
         r.note = u64::from_str_radix(&n, 16)
             .ok()
@@ -239,7 +357,7 @@ async fn put_query(State(a): S, Path(n): Path<String>, Json(mut r): Json<QueryRu
     }
     change(&a, Change::Query(n, Some(r))).await
 }
-async fn del_query(State(a): S, Path(n): Path<String>) -> Out {
+async fn del_query(One(a): One, Path(n): Path<String>) -> Out {
     change(&a, Change::Query(n, None)).await
 }
 
@@ -251,7 +369,7 @@ struct FlushAsk {
     table: Option<String>,
     query: Option<String>,
 }
-async fn flush(State(a): S, Json(f): Json<FlushAsk>) -> Out {
+async fn flush(One(a): One, Json(f): Json<FlushAsk>) -> Out {
     let mut c = vec![];
     c.extend(f.all.then_some(Change::FlushAll));
     c.extend(f.table.map(Change::FlushTable));
@@ -263,25 +381,34 @@ async fn flush(State(a): S, Json(f): Json<FlushAsk>) -> Out {
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Prometheus text format.
+/// Prometheus text format. All lines of a metric must be together, also those of different server groups.
+#[derive(Default)]
 struct Page {
-    out: String,
+    metrics: Vec<String>,
+    /// Where each metric is.
+    at: HashMap<String, usize>,
+    /// The one to add lines to.
+    cur: usize,
     /// On every line, for proxies of several database clusters.
     cluster: String,
 }
 impl Page {
     fn head(&mut self, name: &str, kind: &str, help: &str) {
-        self.out += &format!("# HELP funcache_{name} {help}\n# TYPE funcache_{name} {kind}\n");
+        self.cur = *self.at.entry(name.into()).or_insert_with(|| {
+            self.metrics.push(format!("# HELP funcache_{name} {help}\n# TYPE funcache_{name} {kind}\n"));
+            self.metrics.len() - 1
+        });
     }
     fn line(&mut self, name: &str, labels: &[(&str, &str)], v: f64) {
-        self.out += "funcache_";
-        self.out += name;
+        let out = &mut self.metrics[self.cur];
+        *out += "funcache_";
+        *out += name;
         for (i, (k, x)) in [("db_cluster", self.cluster.as_str())].iter().chain(labels).enumerate() {
             let x = x.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
-            self.out += &format!("{}{k}=\"{x}\"", if i == 0 { '{' } else { ',' });
+            *out += &format!("{}{k}=\"{x}\"", if i == 0 { '{' } else { ',' });
         }
-        self.out += "} ";
-        self.out += &format!("{v}\n");
+        *out += "} ";
+        *out += &format!("{v}\n");
     }
     fn one(&mut self, name: &str, kind: &str, help: &str, v: f64) {
         self.head(name, kind, help);
@@ -310,8 +437,16 @@ fn secs(us: u64) -> f64 {
     us as f64 / 1e6
 }
 
-async fn metrics(State(a): S) -> impl IntoResponse {
-    let mut p = Page { out: String::new(), cluster: a.cfg.cluster.clone() };
+async fn metrics(State(all): S) -> impl IntoResponse {
+    let mut p = Page::default();
+    for a in all.iter() {
+        p.cluster = a.cfg.cluster.clone();
+        metrics_of(a, &mut p);
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], p.metrics.concat())
+}
+
+fn metrics_of(a: &App, p: &mut Page) {
     let t = a.reg.stripes.totals();
     let answers = [t.hit_local, t.hit_shared, t.coalesced, t.miss, t.bypass];
     let by_source = |v: [f64; stats::SOURCES]| -> Vec<(&str, f64)> { SOURCE_NAMES.into_iter().zip(v).collect() };
@@ -368,9 +503,15 @@ async fn metrics(State(a): S) -> impl IntoResponse {
     );
     p.count("too_large_total", "Results larger than cache.max_result.", t.too_large);
 
-    p.one("local_cache_bytes", "gauge", "Memory used by the local cache.", a.local.map.weight() as f64);
-    p.one("local_cache_max_bytes", "gauge", "cache.local_size", a.local.map.capacity() as f64);
-    p.one("local_cache_entries", "gauge", "Results in the local cache.", a.local.map.len() as f64);
+    p.one("local_cache_bytes", "gauge", "Memory used by the results of this server group.", t.local_bytes as f64);
+    p.one("local_cache_entries", "gauge", "Results of this server group in the local cache.", t.local_entries as f64);
+    p.head(
+        "local_cache_max_bytes",
+        "gauge",
+        "Space for these results. Groups with the same value of the label cache use the same space.",
+    );
+    let cache = if a.own_local() { a.cfg.cluster.as_str() } else { "common" };
+    p.line("local_cache_max_bytes", &[("cache", cache)], a.local.map.capacity() as f64);
     p.split(
         "local_cache_removed_total",
         "reason",
@@ -386,7 +527,15 @@ async fn metrics(State(a): S) -> impl IntoResponse {
     if let Some(s) = &a.shared {
         p.one("shared_cache_available", "gauge", "1 if the shared cache answers.", !s.down.load(Relaxed) as u8 as f64);
         p.one("shared_cache_bytes", "gauge", "Size of the shared cache, compressed.", s.bytes.load(Relaxed) as f64);
-        p.one("shared_cache_max_bytes", "gauge", "fdb.max_size", a.cfg.fdb.max_size.0 as f64);
+        p.one(
+            "shared_cache_max_bytes",
+            "gauge",
+            "fdb.max_size, for all server groups together.",
+            a.cfg.fdb.max_size.0 as f64,
+        );
+        if let Some(q) = a.cfg.quota.shared_size {
+            p.one("shared_cache_quota_bytes", "gauge", "quota.shared_size of this server group.", q.0 as f64);
+        }
         p.split(
             "shared_lookups_total",
             "result",
@@ -450,8 +599,44 @@ async fn metrics(State(a): S) -> impl IntoResponse {
 
     p.one("connections_open", "gauge", "Client connections.", a.reg.open.load(Relaxed) as f64);
     p.count("connections_total", "Client connections since the start.", t.connections);
+    let max = a.cfg.quota.max_connections.unwrap_or(a.cfg.max_connections);
+    p.one(
+        "connections_max",
+        "gauge",
+        "Limit of client connections: the quota of the group, or max_connections.",
+        max as f64,
+    );
+    p.count("connections_refused_total", "Clients refused because of too many connections.", t.too_many_connections);
     p.count("login_failures_total", "Refused logins.", t.auth_failed);
     p.one("pool_idle_connections", "gauge", "Database connections waiting in the pool.", a.backend.idle_len() as f64);
+    let v = a.backend.servers.now();
+    let servers = a.backend.servers.servers.load();
+    let is = |x: &Arc<Server>, s: &Arc<Server>| Arc::ptr_eq(x, s);
+    let mut each = |name: &str, kind: &str, help: &str, f: &dyn Fn(&Arc<Server>) -> Option<f64>| {
+        p.head(name, kind, help);
+        servers.iter().for_each(|s| f(s).into_iter().for_each(|x| p.line(name, &[("server", &s.address)], x)));
+    };
+    each("server_primary", "gauge", "1 for the server that takes the writes.", &|s| {
+        Some(v.primary.as_ref().is_some_and(|p| is(p, s)) as u8 as f64)
+    });
+    each("server_readable", "gauge", "1 for replicas that get sessions of the read port.", &|s| {
+        Some(v.reads.iter().any(|r| is(r, s)) as u8 as f64)
+    });
+    each("server_sessions", "gauge", "Client sessions on the server.", &|s| Some(s.sessions.load(Relaxed) as f64));
+    each("server_connects_total", "counter", "Connections opened to the server.", &|s| {
+        Some(s.connects.load(Relaxed) as f64)
+    });
+    if a.backend.servers.monitored() {
+        each("server_up", "gauge", "1 if the server answers the monitoring user.", &|s| {
+            Some(s.seen.load().facts.is_some() as u8 as f64)
+        });
+        each(
+            "server_lag_seconds",
+            "gauge",
+            "Replication lag towards the server's own source; none if unknown.",
+            &|s| Some(s.seen.load().facts.as_ref()?.lag_ms? as f64 / 1000.0),
+        );
+    }
     p.count("pool_reused_total", "Logins that used a pooled connection.", t.pool_reused);
     p.one("query_patterns", "gauge", "Query patterns seen.", a.reg.digests.len() as f64);
 
@@ -506,5 +691,4 @@ async fn metrics(State(a): S) -> impl IntoResponse {
             &[("yes", |c| c.refresh_used as f64), ("no", |c| c.refresh_unused as f64)],
         );
     }
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], p.out)
 }

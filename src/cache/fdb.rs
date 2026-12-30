@@ -51,6 +51,12 @@ mod stub {
         pub async fn size(&self) -> Result<u64> {
             match *self {}
         }
+        pub fn group(&self, _: &str) -> Self {
+            match *self {}
+        }
+        pub async fn size_of_all(&self) -> Result<u64> {
+            match *self {}
+        }
         pub async fn sweep(&self) -> Result<usize> {
             match *self {}
         }
@@ -87,14 +93,16 @@ mod real {
     use foundationdb::options::{MutationType, TransactionOption as O};
     use foundationdb::{Database, FdbError, RangeOption, Transaction};
     use futures_util::TryStreamExt;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
     const CHUNK: usize = 90_000;
     const LEASE_MS: u64 = 3_000;
     const BUCKET_MS: u64 = 5_000;
 
     pub struct Fdb {
-        db: Database,
+        db: Arc<Database>,
+        /// Of the installation, and of the server group within it.
+        root: String,
         prefix: String,
         node: u64,
         timeout_ms: i64,
@@ -130,7 +138,18 @@ mod real {
             });
             anyhow::ensure!(std::path::Path::new(cluster_file).exists(), "no cluster file at {cluster_file}");
             let db = Database::from_path(cluster_file).with_context(|| format!("opening {cluster_file}"))?;
-            Ok(Fdb { db, prefix: prefix.into(), node, timeout_ms: timeout_ms as i64 })
+            Ok(Fdb {
+                db: Arc::new(db),
+                root: prefix.into(),
+                prefix: prefix.into(),
+                node,
+                timeout_ms: timeout_ms as i64,
+            })
+        }
+
+        /// The part of one server group.
+        pub fn group(&self, name: &str) -> Self {
+            Fdb { db: self.db.clone(), prefix: format!("{}/{name}", self.root), root: self.root.clone(), ..*self }
         }
 
         fn trx(&self) -> R<Transaction> {
@@ -298,6 +317,13 @@ mod real {
         pub async fn size(&self) -> Result<u64> {
             let tr = self.trx()?;
             Ok(tr.get_estimated_range_size_bytes(&self.k("e/", b""), &self.k("e0", b"")).await? as u64)
+        }
+
+        /// The same for all server groups together, with rules and statistics.
+        pub async fn size_of_all(&self) -> Result<u64> {
+            let tr = self.trx()?;
+            let (b, e) = (format!("{}/", self.root), format!("{}0", self.root));
+            Ok(tr.get_estimated_range_size_bytes(b.as_bytes(), e.as_bytes()).await? as u64)
         }
 
         /// Remove expired results. Returns the number of index entries handled.

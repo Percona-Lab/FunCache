@@ -1,6 +1,7 @@
 # FunCache configuration. Every value shown is the default unless the comment says otherwise.
 
 # Name of the database behind the proxy. Proxies with the same name and the same fdb.prefix share results.
+# With several server groups, each has a name of its own; see [[group]] at the end.
 cluster = "default"
 listen = "127.0.0.1:3307"
 # Worker threads; 0 = one per CPU.
@@ -8,11 +9,44 @@ threads = 0
 max_connections = 10000
 
 [backend]
+# One server, or a list of the servers of a replication group: ["db1:3306", "db2:3306"]. The list needs [monitor].
 address = "127.0.0.1:3306"
 # disabled, preferred, required (both encrypt without checking the certificate), or verify (needs ca).
 tls = "preferred"
 # ca = "/etc/funcache/ca.pem"
 connect_timeout = "5s"
+
+[monitor]
+# An account that finds out which server is the primary, and which replicas can be read. FunCache follows changes,
+# but never makes any. MySQL:   GRANT REPLICATION CLIENT ON *.* and GRANT SELECT ON performance_schema.*
+#                     MariaDB: GRANT SLAVE MONITOR, REPLICATION MASTER ADMIN, PROCESS ON *.*
+# user = "funcache_mon"
+# password = "..."
+interval = "1s"
+# Find the servers that are not in backend.address.
+discover = true
+# A different account for one server:
+# [monitor.servers."db3:3306"]
+# user = "..."
+# password = "..."
+
+[reads]
+# Sessions that connect to this address are placed on replicas, spread by the number of sessions.
+# listen = "127.0.0.1:3308"
+# Replicas that are further behind are left out until they are less than half of this behind.
+max_lag = "10s"
+# If no replica can be used: primary, or refuse.
+fallback = "primary"
+# Results read from replicas may be used for all sessions. The lag counts as part of their age.
+share_results = true
+
+[quota]
+# For server groups that share a proxy. None is set by default.
+# A part of cache.local_size for this group alone; groups without it share the rest.
+# local_size = "64MB"
+# Limit in the shared cache, over all proxies.
+# shared_size = "200MB"
+# max_connections = 1000
 
 [tls]
 # TLS towards clients: on or off. Without cert and key a self-signed certificate is made at start.
@@ -89,3 +123,21 @@ sample = 8
 history = true
 # Show this many query patterns one by one in /metrics. 0 = totals only.
 metrics_queries = 20
+
+# Several server groups in one proxy, each with its own port, servers, rules, results and statistics. listen, backend,
+# reads, policy and quota are then set per group; monitor and prefetch can be. Everything else is common.
+# [[group]]
+# name = "shop"
+# listen = "0.0.0.0:3307"
+# [group.backend]
+# address = ["shop-db1:3306", "shop-db2:3306"]
+# [group.reads]
+# listen = "0.0.0.0:3308"
+# [group.quota]
+# local_size = "128MB"
+#
+# [[group]]
+# name = "blog"
+# listen = "0.0.0.0:3317"
+# [group.backend]
+# address = "blog-db:3306"

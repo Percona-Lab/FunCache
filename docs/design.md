@@ -89,9 +89,22 @@ Every stored result gets a refresh time: 10% of the TTL before expiry, earlier f
 At that time the proxy refreshes it if it was used at least `min_hits` times. A miss costs one query per TTL as well,
 so refreshing popular results adds little load. A result nobody uses is not refreshed again.
 
+## Server groups and roles of servers
+
+A group is one `App`: servers, rules, sessions, statistics. `Common` holds what all groups in a process share. Every result
+belongs to a group through its key, and counts itself in and out of the group's memory.
+
+`topology.rs` asks each server about itself and decides in one function without side effects, `decide()`, that is tested
+with made-up servers. Rules we settled on:
+
+- The primary must say so itself (writable, not replicating). Nobody is promoted for lack of another.
+- A change needs evidence: another server replicates from the new primary, or it was a replica before. Otherwise a
+  former primary with old data could take over as soon as the current one is out of sight.
+- Sessions move by ending. Moving them silently would lose their state, or need the clients' passwords.
+
 ## FoundationDB
 
-Rules, flush times, the list of proxies and their statistics live under `s/`; a version key is watched, so changes
+Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies and their statistics live under `s/`; a version key is watched, so changes
 reach all proxies at once. Results live under `e/`, compressed with LZ4 and split into 90 kB values.
 `l/` holds leases and `x/` an index by expiry time that every proxy helps to sweep.
 

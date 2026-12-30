@@ -148,11 +148,15 @@ impl Login {
         b.extend_from_slice(&a);
     }
 
+    /// CONNECT_WITH_DB must be set only if there is a database.
+    pub fn handshake_caps(&self) -> u32 {
+        use super::wire::cap::CONNECT_WITH_DB as DB;
+        if self.db.is_empty() { self.caps & !DB } else { self.caps | DB }
+    }
     pub fn handshake_response(&self, auth: &[u8], plugin: &str, client: &str) -> BytesMut {
         use super::wire::cap;
         let mut b = BytesMut::new();
-        let caps =
-            if self.db.is_empty() { self.caps & !cap::CONNECT_WITH_DB } else { self.caps | cap::CONNECT_WITH_DB };
+        let caps = self.handshake_caps();
         b.put_u32_le(caps);
         b.put_u32_le(self.max_packet);
         b.put_u8(self.charset as u8);

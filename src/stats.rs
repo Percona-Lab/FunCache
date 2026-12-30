@@ -146,6 +146,11 @@ counters!(
         backend_errors: AtomicU64,
         saved_us: AtomicU64,
         too_large: AtomicU64,
+        /// Refused because of max_connections or the quota.
+        too_many_connections: AtomicU64,
+        /// In the local cache now, for this group. Results still being sent to a client are included.
+        local_entries: AtomicU64,
+        local_bytes: AtomicU64,
         /// Results that left the local cache to make room, and at the end of their TTL.
         evicted: AtomicU64,
         expired: AtomicU64,

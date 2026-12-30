@@ -9,6 +9,7 @@ use crate::policy::{Change, Policy, Rules};
 use crate::prefetch::Scheduler;
 use crate::report::History;
 use crate::stats::{Registry, add, inc, now_ms};
+use crate::topology::Server;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -17,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
 /// A refresh handed to an idle client session.
 pub struct Job {
@@ -25,59 +26,135 @@ pub struct Job {
     pub reply: oneshot::Sender<Exec>,
 }
 
+/// For a client session, handled when it is idle.
+pub enum Msg {
+    Refresh(Job),
+    /// Its server is no longer the right one.
+    Leave,
+}
+
+/// A client session, for KILL and for changes of the servers.
+pub struct Open {
+    /// Connection id on the server.
+    pub id: u32,
+    pub server: Arc<Server>,
+    /// Connected to read from replicas.
+    pub reads: bool,
+    pub to: mpsc::Sender<Msg>,
+    /// ms since epoch; 0 = the session is on the right server.
+    pub wrong_since: AtomicU64,
+    /// `Leave` was sent.
+    pub told: AtomicBool,
+    /// End the session, whatever it is doing.
+    pub cut: Arc<Notify>,
+}
+
 /// How the prefetcher sees a client session.
 pub struct Handle {
     /// ms since epoch when the session became idle outside a transaction; 0 = busy.
     pub idle_since: AtomicU64,
-    pub jobs: mpsc::Sender<Job>,
+    pub jobs: mpsc::Sender<Msg>,
 }
 
+/// What all server groups in this process share.
+pub struct Common {
+    pub node: String,
+    pub started: u64,
+    pub cfg: Config,
+    state: Option<Fdb>,
+    shared: Option<Fdb>,
+    /// For groups without a part of their own.
+    local: Arc<Local>,
+    pub rsa: Rsa,
+    pub tls: Option<tokio_rustls::TlsAcceptor>,
+    /// Client connections of all groups.
+    pub open: AtomicU64,
+    next_conn: AtomicU32,
+}
+
+impl Common {
+    #[cfg_attr(not(feature = "fdb"), allow(unreachable_code))]
+    pub fn new(cfg: Config) -> Result<Self> {
+        let mut b = [0u8; 8];
+        aws_lc_rs::rand::fill(&mut b).ok().context("random numbers")?;
+        let node = u64::from_be_bytes(b);
+        let open = |f: &str| Fdb::open(f, &cfg.fdb.prefix, node, cfg.fdb.timeout.0);
+        let state = cfg.fdb.cluster_file.as_deref().map(open).transpose()?;
+        let shared = match (&state, &cfg.fdb.cache_cluster_file) {
+            (Some(_), Some(f)) if cfg.fdb.cache => Some(open(f)?),
+            (Some(s), None) if cfg.fdb.cache => Some(s.group("")),
+            _ => None,
+        };
+        let own: u64 = cfg.groups().iter().filter_map(|g| g.quota.local_size).map(|s| s.0).sum();
+        Ok(Common {
+            node: format!("{node:016x}"),
+            started: now_ms(),
+            state,
+            shared,
+            local: Arc::new(Local::new(
+                cfg.cache.local_size.0.saturating_sub(own).max(1 << 20),
+                cfg.cache.max_result.0,
+            )),
+            rsa: Rsa::generate()?,
+            tls: crate::mysql::tls::acceptor(&cfg.tls)?,
+            open: AtomicU64::new(0),
+            next_conn: AtomicU32::new(0),
+            cfg,
+        })
+    }
+
+    pub fn conn_id(&self) -> u32 {
+        FIRST_CONN_ID | self.next_conn.fetch_add(1, Relaxed) & 0x7fff_ffff
+    }
+}
+
+/// One server group.
 pub struct App {
+    pub common: Arc<Common>,
     pub cfg: Config,
     pub node: String,
     pub started: u64,
     pub policy: ArcSwap<Policy>,
     pub reg: Registry,
     pub history: Option<History>,
-    pub local: Local,
+    pub local: Arc<Local>,
     pub shared: Option<Arc<Shared>>,
     /// Holds rules and statistics; may be a different cluster than `shared`.
     pub state: Option<Arc<Fdb>>,
-    pub backend: Backend,
+    pub backend: Arc<Backend>,
     pub dedicated: Dedicated,
     pub sched: Scheduler,
     pub refresh_slots: Arc<Semaphore>,
     /// Sessions that can run refreshes, by session state.
     pub sessions: DashMap<u128, HashMap<u64, Arc<Handle>>>,
-    /// Connection ids given to clients, and the matching ids on the server (for KILL).
-    pub conn_ids: DashMap<u32, u32>,
-    next_conn: AtomicU32,
-    pub rsa: Rsa,
-    pub tls: Option<tokio_rustls::TlsAcceptor>,
+    /// By the connection ids given to clients.
+    pub conn_ids: DashMap<u32, Open>,
     change_lock: Mutex<()>,
 }
+
+/// A server that has not answered for this long, and has been replaced, will not answer its sessions either.
+const GONE_MS: u64 = 5_000;
+/// Sessions stay this long on a replica that is not good enough any more.
+const READS_GRACE_MS: u64 = 2_000;
 
 /// Client connection ids start here, far above the ids a server hands out.
 pub const FIRST_CONN_ID: u32 = 0x8000_0000;
 
 impl App {
-    pub fn new(cfg: Config) -> Result<Self> {
-        let mut b = [0u8; 8];
-        aws_lc_rs::rand::fill(&mut b).ok().context("random numbers")?;
-        let node = u64::from_be_bytes(b);
-        let open = |f: &str| Fdb::open(f, &cfg.fdb.prefix, node, cfg.fdb.timeout.0).map(Arc::new);
-        let state = cfg.fdb.cluster_file.as_deref().map(open).transpose()?;
-        let shared = match (&state, &cfg.fdb.cache_cluster_file) {
-            (Some(_), Some(f)) if cfg.fdb.cache => Some(open(f)?),
-            (Some(s), None) if cfg.fdb.cache => Some(s.clone()),
-            _ => None,
+    pub fn new(common: &Arc<Common>, cfg: Config) -> Result<Self> {
+        let state = common.state.as_ref().map(|s| Arc::new(s.group(&cfg.cluster)));
+        let shared = common.shared.as_ref().map(|s| Arc::new(s.group(&cfg.cluster)));
+        let local = match cfg.quota.local_size {
+            Some(s) => Arc::new(Local::new(s.0, cfg.cache.max_result.0)),
+            None => common.local.clone(),
         };
         let reg = Registry::new(cfg.stats.sample);
         Ok(App {
-            node: format!("{node:016x}"),
-            started: now_ms(),
+            common: common.clone(),
+            node: common.node.clone(),
+            started: common.started,
             policy: Default::default(),
-            local: Local::new(cfg.cache.local_size.0, cfg.cache.max_result.0, &reg.stripes),
+            local,
             history: cfg.stats.history.then(Default::default),
             reg,
             shared: shared.map(|fdb| {
@@ -89,22 +166,83 @@ impl App {
                 })
             }),
             state,
-            backend: Backend::new(&cfg.backend, &cfg.pool)?,
+            backend: Arc::new(Backend::new(&cfg)?),
             dedicated: Default::default(),
             sched: Default::default(),
             refresh_slots: Arc::new(Semaphore::new(cfg.prefetch.concurrency)),
             sessions: DashMap::new(),
             conn_ids: DashMap::new(),
-            next_conn: AtomicU32::new(0),
-            rsa: Rsa::generate()?,
-            tls: crate::mysql::tls::acceptor(&cfg.tls)?,
             change_lock: Mutex::new(()),
             cfg,
         })
     }
 
-    pub fn conn_id(&self) -> u32 {
-        FIRST_CONN_ID | self.next_conn.fetch_add(1, Relaxed) & 0x7fff_ffff
+    /// Has this group a part of the local cache for itself?
+    pub fn own_local(&self) -> bool {
+        self.cfg.quota.local_size.is_some()
+    }
+
+    /// Is a session where it belongs? Reading from the primary is always correct, so sessions that were placed there
+    /// for lack of a replica stay.
+    pub fn right_server(&self, c: &Open) -> bool {
+        if !self.backend.servers.monitored() {
+            return true;
+        }
+        let v = self.backend.servers.now();
+        let is = |s: &Arc<Server>| Arc::ptr_eq(s, &c.server);
+        // While there is no primary, there is no better place to go.
+        let Some(p) = &v.primary else { return true };
+        if c.reads {
+            v.reads.iter().any(is) || is(p) && self.cfg.reads.fallback == crate::config::NoReplica::Primary
+        } else {
+            is(p)
+        }
+    }
+
+    /// Send sessions away from servers that are no longer right for them. They end when they are idle outside a
+    /// transaction, or at once if the server is gone; clients connect again.
+    async fn follow_servers(self: Arc<Self>) {
+        let mut rx = self.backend.servers.view.subscribe();
+        let mut waiting = false;
+        loop {
+            tokio::select! {
+                r = rx.changed() => if r.is_err() { return },
+                _ = tokio::time::sleep(Duration::from_secs(1)), if waiting => {}
+            }
+            let (mut told, mut cut) = (0, 0);
+            waiting = false;
+            for c in &self.conn_ids {
+                if self.right_server(&c) {
+                    c.wrong_since.store(0, Relaxed);
+                    continue;
+                }
+                waiting = true;
+                let now = now_ms();
+                let since = match c.wrong_since.load(Relaxed) {
+                    0 => now,
+                    t => t,
+                };
+                c.wrong_since.store(since, Relaxed);
+                // The lag of a replica can be unknown for a moment.
+                if c.reads && now < since + READS_GRACE_MS {
+                    continue;
+                }
+                let down = c.server.seen.load().down_since;
+                if down > 0 && down + GONE_MS < now {
+                    cut += 1;
+                    c.cut.notify_one();
+                } else if !c.told.load(Relaxed) && c.to.try_send(Msg::Leave).is_ok() {
+                    told += 1;
+                    c.told.store(true, Relaxed);
+                }
+            }
+            if told + cut > 0 {
+                let n = &self.cfg.cluster;
+                tracing::info!(
+                    "{n}: servers have changed: {told} sessions end when idle, {cut} ended with their server"
+                );
+            }
+        }
     }
 
     pub fn set_policy(&self, mut p: Policy) {
@@ -319,6 +457,10 @@ impl Drop for Lease {
 
 /// Background work: follow rule changes, sweep the shared tier, publish statistics.
 pub fn start_tasks(app: &Arc<App>) {
+    app.backend.start_monitoring();
+    if app.backend.servers.monitored() {
+        tokio::spawn(app.clone().follow_servers());
+    }
     let a = app.clone();
     tokio::spawn(crate::prefetch::run(a));
     let a = app.clone();
@@ -369,12 +511,14 @@ pub fn start_tasks(app: &Arc<App>) {
         let a = app.clone();
         tokio::spawn(async move {
             loop {
-                if let Ok(n) = s.fdb.size().await {
+                if let (Ok(n), Ok(all)) = (s.fdb.size().await, s.fdb.size_of_all().await) {
                     s.bytes.store(n, Relaxed);
-                    let full = n > a.cfg.fdb.max_size.0;
+                    let over = a.cfg.quota.shared_size.is_some_and(|q| n > q.0);
+                    let full = over || all > a.cfg.fdb.max_size.0;
                     if full != s.full.swap(full, Relaxed) {
                         tracing::warn!(
-                            "shared cache is {} ({n} bytes)",
+                            "{}: shared cache is {} ({n} bytes)",
+                            a.cfg.cluster,
                             if full { "full, storing nothing new" } else { "accepting results again" }
                         );
                     }

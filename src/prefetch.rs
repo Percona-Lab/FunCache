@@ -1,6 +1,6 @@
 //! Refreshes popular results shortly before they expire, so nobody has to wait for them.
 
-use crate::app::{Acquired, App, Job};
+use crate::app::{Acquired, App, Job, Msg};
 use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
 use crate::mysql::backend::{Exec, replay, rerun, reset};
 use crate::stats::{add, inc, now_ms};
@@ -59,7 +59,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     let at = if want { (e.s.expires - lead(&e.s)).max(now) } else { e.s.expires };
     e.wanted.store(want, Relaxed);
     app.sched.at(at, &e);
-    app.local.map.insert(e.key, e);
+    app.local.insert(e);
 }
 
 pub async fn run(app: Arc<App>) {
@@ -68,7 +68,7 @@ pub async fn run(app: Arc<App>) {
     loop {
         tick.tick().await;
         let now = now_ms();
-        if app.sched.len() > 2 * app.local.map.len() + 1000 {
+        if app.sched.len() > 2 * app.reg.stripes.totals().local_entries as usize + 1000 {
             app.sched.clean(|(_, created, key)| app.local.map.peek(key).is_some_and(|e| e.s.created == *created));
         }
         for (_, created, key) in app.sched.due(now) {
@@ -154,11 +154,14 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
             return Next::LetExpire;
         }
     };
-    let Some(stored) = storable(&x, created, grant.ttl_ms, e.s.client_run) else {
+    // From a replica: older by its lag.
+    let created = created.saturating_sub(x.behind_ms);
+    let useful = created > e.s.created && created + grant.ttl_ms > now_ms();
+    let Some(stored) = storable(&x, created, grant.ttl_ms, e.s.client_run).filter(|_| useful) else {
         inc(&app.reg.t().refresh_failed);
         return Next::LetExpire;
     };
-    let new = Entry::refreshed(e.key, stored, spec.clone(), &app.reg.stripes);
+    let new = Entry::refreshed(e.key, stored, spec.clone());
     let (t, c, same) = (app.reg.t(), &spec.digest.c, (new.s.wire == e.s.wire) as u64);
     app.reg.backend(&spec.digest, x.us, x.bytes, false);
     inc(&t.refresh);
@@ -194,9 +197,10 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
     let max = app.cfg.cache.max_result.0 as usize;
     if spec.ctx.replayable {
         if let (Some(u), Some(p)) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password) {
-            let (mut b, state) = match app.dedicated.take(spec.ctx.caps, spec.ctx.id) {
+            let Some(server) = app.backend.servers.now().primary.clone() else { return Ok(None) };
+            let (mut b, state) = match app.dedicated.take(&server, spec.ctx.caps, spec.ctx.id) {
                 Some(c) => c,
-                None => (app.backend.login(u, p, spec.ctx.caps).await?, 0),
+                None => (app.backend.login(&server, u, p, spec.ctx.caps).await?, 0),
             };
             if state != spec.ctx.id {
                 if state != 0 {
@@ -225,7 +229,7 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
     });
     let Some(h) = pick else { return Ok(None) };
     let (reply, rx) = tokio::sync::oneshot::channel();
-    if h.jobs.try_send(Job { spec: spec.clone(), reply }).is_err() {
+    if h.jobs.try_send(Msg::Refresh(Job { spec: spec.clone(), reply })).is_err() {
         return Ok(None);
     }
     Ok(rx.await.ok())

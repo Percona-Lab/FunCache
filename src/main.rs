@@ -13,6 +13,7 @@ mod prefetch;
 mod report;
 mod sql;
 mod stats;
+mod topology;
 
 use anyhow::{Context, Result, bail};
 use app::App;
@@ -31,6 +32,9 @@ struct Cli {
     admin: String,
     #[arg(long, global = true, env = "FUNCACHE_TOKEN", hide_env_values = true)]
     token: Option<String>,
+    /// Which server group, if the proxy has several
+    #[arg(short = 'g', long, global = true, env = "FUNCACHE_SERVER_GROUP")]
+    server_group: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -44,6 +48,16 @@ enum Cmd {
     },
     /// Show the state of a proxy
     Status,
+    /// Compare the server groups: load, savings and what they use of memory, storage and connections
+    Groups {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the database servers with their role, lag and sessions
+    Servers {
+        #[arg(long)]
+        json: bool,
+    },
     /// Is the cache worth it, and what could be better?
     Report {
         /// Look at the last 10m, 1h, 1d, ...; without it, everything since the proxy started
@@ -152,55 +166,88 @@ fn main() -> Result<()> {
 }
 
 async fn serve(cfg: config::Config) -> Result<()> {
-    let app = Arc::new(App::new(cfg)?);
-    app.load_rules().await?;
-    let sql = TcpListener::bind(&app.cfg.listen).await.with_context(|| format!("listening on {}", app.cfg.listen))?;
-    let adm = TcpListener::bind(&app.cfg.admin.listen)
-        .await
-        .with_context(|| format!("listening on {}", app.cfg.admin.listen))?;
-    app::start_tasks(&app);
-    if let Err(e) = app.backend.server().await {
-        tracing::warn!("{e:#}; will keep trying");
+    let common = Arc::new(app::Common::new(cfg)?);
+    let mut groups = vec![];
+    let mut ports = vec![];
+    for g in common.cfg.groups() {
+        let name = g.cluster.clone();
+        let app = Arc::new(App::new(&common, g).with_context(|| format!("server group {name}"))?);
+        app.load_rules().await?;
+        for (addr, reads) in [(Some(&app.cfg.listen), false), (app.cfg.reads.listen.as_ref(), true)] {
+            let Some(addr) = addr else { continue };
+            let l = TcpListener::bind(addr).await.with_context(|| format!("listening on {addr}"))?;
+            ports.push((l, app.clone(), reads));
+        }
+        groups.push(app);
     }
-    tracing::info!("node {} serves MySQL on {}, admin on {}", app.node, app.cfg.listen, app.cfg.admin.listen);
-    let r = admin::router(app.clone());
+    let admin = &common.cfg.admin.listen;
+    let adm = TcpListener::bind(admin).await.with_context(|| format!("listening on {admin}"))?;
+    for app in &groups {
+        app::start_tasks(app);
+        // With monitoring, that finds out more.
+        if !app.backend.servers.monitored() {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let r = match app.backend.servers.primary(Default::default()).await {
+                    Ok(s) => app.backend.info(&s).await.map(drop),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = r {
+                    tracing::warn!("{e:#}; will keep trying");
+                }
+            });
+        }
+        let reads = app.cfg.reads.listen.as_ref().map(|l| format!(", reads on {l}")).unwrap_or_default();
+        tracing::info!("server group {}: MySQL on {}{reads}", app.cfg.cluster, app.cfg.listen);
+    }
+    tracing::info!("node {}, admin on {admin}", common.node);
+    for (l, app, reads) in ports {
+        tokio::spawn(accept(l, app, reads));
+    }
+    let r = admin::router(groups.clone());
     tokio::spawn(async move { axum::serve(adm, r).await });
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    loop {
-        tokio::select! {
-            c = sql.accept() => match c {
-                Ok((s, _)) => {
-                    let app = app.clone();
-                    let t = app.reg.t();
-                    stats::inc(&t.connections);
-                    stats::inc(&app.reg.open);
-                    tokio::spawn(async move {
-                        // Counts down even if the session panics.
-                        struct Open(Arc<App>);
-                        impl Drop for Open {
-                            fn drop(&mut self) {
-                                self.0.reg.open.fetch_sub(1, Relaxed);
-                            }
-                        }
-                        let open = Open(app);
-                        mysql::session::serve(open.0.clone(), s).await;
-                    });
-                }
-                Err(e) => {
-                    // Typically out of file descriptors.
-                    tracing::warn!("accept: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            },
-            _ = term.recv() => break,
-            _ = tokio::signal::ctrl_c() => break,
-        }
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
     tracing::info!("stopping");
-    if let Some(s) = &app.state {
-        let _ = s.forget_node(&app.node).await;
+    for app in &groups {
+        if let Some(s) = &app.state {
+            let _ = s.forget_node(&app.node).await;
+        }
     }
     Ok(())
+}
+
+async fn accept(l: TcpListener, app: Arc<App>, reads: bool) {
+    loop {
+        match l.accept().await {
+            Ok((s, _)) => {
+                let app = app.clone();
+                stats::inc(&app.reg.t().connections);
+                stats::inc(&app.reg.open);
+                stats::inc(&app.common.open);
+                tokio::spawn(async move {
+                    // Counts down even if the session panics.
+                    struct Open(Arc<App>);
+                    impl Drop for Open {
+                        fn drop(&mut self) {
+                            self.0.reg.open.fetch_sub(1, Relaxed);
+                            self.0.common.open.fetch_sub(1, Relaxed);
+                        }
+                    }
+                    let open = Open(app);
+                    mysql::session::serve(open.0.clone(), s, reads).await;
+                });
+            }
+            Err(e) => {
+                // Typically out of file descriptors.
+                tracing::warn!("accept: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
 }
 
 fn ctl(cli: &Cli) -> Result<()> {
@@ -215,7 +262,13 @@ fn ctl(cli: &Cli) -> Result<()> {
             })
             .collect::<String>()
     };
-    let call = |m: &str, p: &str, b: Option<Value>| http(&cli.admin, cli.token.as_deref(), m, p, b);
+    let call = |m: &str, p: &str, b: Option<Value>| {
+        let g = cli
+            .server_group
+            .as_ref()
+            .map(|g| format!("{}server_group={}", if p.contains('?') { '&' } else { '?' }, enc(g)));
+        http(&cli.admin, cli.token.as_deref(), m, &format!("{p}{}", g.unwrap_or_default()), b)
+    };
     let show = |v: Value| -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         Ok(())
@@ -224,6 +277,15 @@ fn ctl(cli: &Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Serve { .. } => unreachable!(),
         Cmd::Status => show(call("GET", "/v1/status", None)?),
+        Cmd::Groups { json } | Cmd::Servers { json } => {
+            let groups = matches!(cli.cmd, Cmd::Groups { .. });
+            let v = call("GET", if groups { "/v1/groups" } else { "/v1/servers" }, None)?;
+            if *json {
+                return show(v);
+            }
+            print!("{}", if groups { report::groups_text(&v) } else { report::servers_text(&v) });
+            Ok(())
+        }
         Cmd::Report { since, json } => {
             let format = if *json { "json" } else { "text" };
             let since = since.as_ref().map(|s| format!("&since={}", enc(s))).unwrap_or_default();

@@ -19,6 +19,9 @@ proxies share. FoundationDB is optional.
   work on the proxy.
 - **Shows whether it helps**: database time saved, response times, what each tier and each refresh contributed, and
   which other queries are worth caching. With Prometheus metrics and a Grafana dashboard.
+- **Follows the primary and reads from replicas** with MySQL and MariaDB replication, Group Replication and Galera, after
+  setting nothing but a monitoring account. The lag of a replica counts as part of a result's age.
+- **Serves many databases** with one set of proxies: a port, rules, optional quotas and usage figures for each server group.
 - **Keeps rules in one place.** With FoundationDB a rule or flush made on one proxy applies to all of them.
 
 ## Quick start
@@ -76,9 +79,6 @@ The database worked 79.9 s, instead of 6.3 min without the cache: 78.9% saved.
   database, not in cache    20,082  11.2%   8.9 MB  3.88 ms    11 ms    20 ms
   database, not cacheable   49,485  27.7%  11.5 MB  1.36 ms  4.47 ms  4.93 ms
 
-Advice
-  - The local cache is too small: 3.2% of cacheable queries asked for a result that had been removed to make room. ...
-
 Refreshes ahead of expiry
   531 done, 189 ms of database time; 97.4% returned the same result as before
   Used:   329 (66.9%). They gave 903 answers and saved clients 121 ms of waiting
@@ -94,7 +94,7 @@ Worth caching
 [Reports and monitoring](docs/monitoring.md) explains the numbers, the Prometheus metrics and the
 [Grafana dashboard](contrib/grafana/funcache.json).
 
-Other commands: `status`, `rules`, `unset`, `flush --all | --table db.t | --query id`. They use the HTTP interface
+Other commands: `status`, `servers`, `groups`, `rules`, `unset`, `flush --all | --table db.t | --query id`. They use the HTTP interface
 on `admin.listen`.
 
 ## What to expect from cached results
@@ -126,6 +126,22 @@ Prefetching needs a connection with the right privileges and no password. It use
 for queries up to `borrow_max`. A client that sends a query while its connection is borrowed waits for the
 refresh to finish.
 
+## Replicas, failover, several databases
+
+```toml
+[backend]
+address = ["db1:3306", "db2:3306"]
+[monitor]                     # an account that sees the replication status
+user = "funcache_mon"
+password = "..."
+[reads]
+listen = "0.0.0.0:3308"       # sessions on this port read from replicas
+```
+
+The normal port always leads to the primary. When another server becomes the primary, FunCache follows, and clients connect
+again. It does not do the failover itself, and it does not split one session between servers. `[[group]]` adds more databases to the
+same proxy. See [several servers, replicas and server groups](docs/server-groups.md).
+
 ## Connection pooling
 
 By default every client connection has its own server connection. With `pool.enabled = true`, server connections of
@@ -135,7 +151,7 @@ implemented.
 
 ## Not there yet
 
-PostgreSQL; several servers, failover and read/write splitting; multiplexing; removing results from the cache when
+PostgreSQL; keeping client connections through a failover; multiplexing; removing results from the cache when
 any client writes; compression and query attributes in the client protocol.
 
 ## Tests
@@ -144,10 +160,12 @@ any client writes; compression and query attributes in the client protocol.
 cargo test
 # A throw-away server: the suite creates and drops users and schemas.
 MYSQL=127.0.0.1:3306 MYSQL_ROOT=root:pw FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster tests/integration/run.py
+# Real replication in Docker: classic (MySQL), mariadb, group or galera
+tests/integration/topology.py classic
 ```
 
 The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
 
-More: [reports and monitoring](docs/monitoring.md), [design](docs/design.md), [all settings](funcache.example.toml).
+More: [reports and monitoring](docs/monitoring.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
 
 Licensed under [Apache 2.0](LICENSE).

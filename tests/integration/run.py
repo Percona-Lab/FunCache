@@ -208,6 +208,13 @@ def login_tls_backend(P):
     login_matrix(P)
 
 
+@test("tlsback")
+def login_tls_backend_without_database(P):
+    user("nodb_tls", warm=False)
+    for _ in range(2):  # full authentication, then the fast path
+        eq(one(P.connect("nodb_tls", "nodb_tls-pw", None), "select database()"), None)
+
+
 @test("pool")
 def login_pooled(P):
     login_matrix(P)
@@ -955,6 +962,98 @@ def shared_prefetch(A, B):
 
 FD = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "fctest-{RUN}"\n'
 PLAIN = '[backend]\ntls = "disabled"\n'
+def group_proxy(name):
+    """A proxy with two server groups, a and b, in front of the same server."""
+    p = Proxy.__new__(Proxy)
+    p.name, p.port, p.port_b, p.admin = name, free_port(), free_port(), free_port()
+    p.log, p.conf = f"{TMP}/{name}.log", f"{TMP}/{name}.toml"
+    back = f'[group.backend]\naddress = "{HOST}:{PORT}"\ntls = "disabled"\n'
+    with open(p.conf, "w") as f:
+        f.write(f'threads = 2\n{FD}[cache]\nlocal_size = "40MB"\n[admin]\nlisten = "127.0.0.1:{p.admin}"\n'
+                f'[[group]]\nname = "a"\nlisten = "127.0.0.1:{p.port}"\n{back}[group.quota]\nlocal_size = "8MB"\nshared_size = "2MB"\n'
+                f'[[group]]\nname = "b"\nlisten = "127.0.0.1:{p.port_b}"\n{back}[group.quota]\nmax_connections = 3\n')
+    p.start()
+    return p
+
+
+@test("fdb1")
+def server_groups(_):
+    P, Q = group_proxy("groups1"), group_proxy("groups2")
+    v = table("sg")
+    r = direct(db=DB)
+    q(r, "create table sg_big (id int primary key, b mediumblob)")
+    q(r, "insert into sg_big select id, random_bytes(1000) from sg")
+    for i in range(1, 6):
+        q(r, f"update sg_big set b=concat({','.join(['random_bytes(1000)'] * 250)}) where id={i}")
+    at = lambda p, port: pymysql.connect(host="127.0.0.1", port=port, user="app", password="app-pw", database=DB, autocommit=True, ssl_disabled=True, read_timeout=15)
+    use = lambda: {g["server_group"]: g for g in json.loads(P.ctl("groups", "--json"))}
+
+    # Rules and results of one group mean nothing to the other.
+    code, err = P.ctl("rules", ok=False)
+    assert code and "a, b" in err, err
+    P.ctl("-g", "a", "set", "user", "app", "--ttl", "60s")
+    eq(json.loads(P.ctl("-g", "b", "rules"))["rules"]["users"], {})
+    a, b = at(P, P.port), at(P, P.port_b)
+    s = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
+    ua, ub = one(a, s), one(b, s)
+    ne(ua, ub, "groups share a result")
+    eq((one(a, s), one(b, s)), (ua, ub), "from the cache")
+    # Other proxies share results within the group.
+    time.sleep(0.5)
+    a2, b2 = at(Q, Q.port), at(Q, Q.port_b)
+    eq((one(a2, s), one(b2, s)), (ua, ub), "through the shared cache")
+    P.ctl("-g", "a", "flush", "--all")
+    ne(one(a, s), ua, "flushed"); eq(one(b, s), ub, "not flushed")
+
+    # Connections: the quota of b does not touch a.
+    more = [at(P, P.port_b) for _ in range(2)]
+    raises(1040, lambda: at(P, P.port_b))
+    at(P, P.port).close()
+    [c.close() for c in more]
+    # KILL finds the session by the number the client knows, in its own group.
+    c = at(P, P.port)
+    q(a, f"kill {c.thread_id()}")
+    try:
+        one(c, "select 1"); raise AssertionError("not killed")
+    except pymysql.err.MySQLError:
+        pass
+
+    # Memory and storage: a fills its part, b keeps what it has.
+    for i in range(80):
+        q(a, f"/* sqlcache: ttl=60s */ select b, {i} from sg_big where id={i % 5 + 1}")
+    g = use()
+    assert 5e6 < g["a"]["local_bytes"] <= 8 << 20 and g["a"]["evicted"] > 30, g["a"]
+    assert g["b"]["local_entries"] == 1 and g["b"]["evicted"] == 0, g["b"]
+    eq(one(b, s), ub, "still cached")
+    eq((g["a"]["local_quota_bytes"], g["b"]["local_quota_bytes"], g["b"]["local_max_bytes"]), (8 << 20, None, 32 << 20))
+    eq((g["b"]["connections_refused"], g["b"]["connections"], g["b"]["connections_quota"]), (1, 1, 3))
+    assert g["a"]["sent_bytes"] > 80 * 250000 and g["a"]["database_ms"] > 0
+    full = lambda n: json.loads(P.ctl("-g", n, "status"))["shared_cache"]["full"]
+    t = time.time()
+    while not full("a"):
+        assert time.time() - t < 20, "the quota of the shared cache has no effect"
+        time.sleep(0.3)
+    eq(full("b"), False)
+    for text in ("server group", "8.0 MB", "of 3"):
+        assert text in P.ctl("groups"), P.ctl("groups")
+    P.ctl("-g", "a", "flush", "--all")
+
+    # Prometheus wants all lines of a metric together.
+    m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode().splitlines()
+    names = [x.split()[2] for x in m if x.startswith("# TYPE")]
+    eq(len(names), len(set(names)), "repeated metrics")
+    cur = ""
+    for x in m:
+        if x.startswith("# TYPE"):
+            cur = x.split()[2]
+        elif not x.startswith("#"):
+            assert x.startswith(cur), f"{x} under {cur}"
+    for x in ('funcache_local_cache_max_bytes{db_cluster="a",cache="a"} 8388608', 'funcache_local_cache_max_bytes{db_cluster="b",cache="common"} 33554432',
+              'funcache_connections_max{db_cluster="b"} 3', 'funcache_shared_cache_quota_bytes{db_cluster="a"} 2097152',
+              f'funcache_server_primary{{db_cluster="b",server="{HOST}:{PORT}"}} 1'):
+        assert x in m, x
+
+
 CONFIGS = {
     "local": PLAIN,
     "tlsback": '[backend]\ntls = "required"\n',
@@ -1014,4 +1113,5 @@ def main():
     sys.exit(bool(bad))
 
 
-main()
+if __name__ == "__main__":
+    main()

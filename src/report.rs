@@ -188,6 +188,7 @@ struct Reason {
 #[derive(Serialize)]
 pub struct Report {
     node: String,
+    server_group: String,
     from: u64,
     to: u64,
     queries: u64,
@@ -334,10 +335,13 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
         .filter_map(|(id, c)| Some(Row { c: *c, ..a.reg.digests.get(id)?.row() }))
         .filter(|r| r.c.calls > 0 || r.c.refresh > 0)
         .collect();
-    let shared = a.shared.as_ref().map(|x| (!x.down.load(Relaxed), x.bytes.load(Relaxed), a.cfg.fdb.max_size.0));
-    let local = (a.local.map.len(), a.local.map.weight(), a.local.map.capacity());
+    let max = a.cfg.quota.shared_size.map_or(a.cfg.fdb.max_size.0, |q| q.0.min(a.cfg.fdb.max_size.0));
+    let shared = a.shared.as_ref().map(|x| (!x.down.load(Relaxed), x.bytes.load(Relaxed), max));
+    let t = a.reg.stripes.totals();
+    let local = (t.local_entries as usize, t.local_bytes, a.local.map.capacity());
     let mut r = make(&s, rows, local, shared, a.cfg.prefetch.enabled);
     r.node = a.node.clone();
+    r.server_group = a.cfg.cluster.clone();
     Ok(r)
 }
 
@@ -487,6 +491,7 @@ fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<
 
     Report {
         node: String::new(),
+        server_group: String::new(),
         from: s.from,
         to: s.to,
         queries: t.queries,
@@ -633,7 +638,8 @@ impl Report {
     }
 
     fn write(&self, o: &mut String) -> std::fmt::Result {
-        writeln!(o, "FunCache report for the last {} of proxy {}\n", d((self.to - self.from) as f64), self.node)?;
+        let (time, group) = (d((self.to - self.from) as f64), &self.server_group);
+        writeln!(o, "FunCache report for the last {time} of server group {group}, proxy {}\n", self.node)?;
         if self.queries == 0 {
             return writeln!(o, "No queries.");
         }
@@ -835,6 +841,88 @@ fn why(reason: &str) -> &str {
         "session_state" => "unusual session state",
         x => x,
     }
+}
+
+/// The table of `funcache groups`.
+pub fn groups_text(v: &Value) -> String {
+    let list: Vec<&Value> = v.as_array().into_iter().flatten().collect();
+    let num = |r: &Value, k: &str| r[k].as_u64().unwrap_or(0);
+    let total = |k: &str| list.iter().map(|r| num(r, k)).sum::<u64>();
+    let share = |r: &Value, k: &str| p(pct(num(r, k), total(k)));
+    // Used, and the limit of this group if it has one.
+    let of = |used: String, limit: Option<String>| limit.map_or(used.clone(), |l| format!("{used} of {l}"));
+    let mut t = vec![row(&[
+        "server group",
+        "queries",
+        "from cache",
+        "database time",
+        "share",
+        "saved",
+        "sent",
+        "local cache",
+        "evicted",
+        "shared cache",
+        "connections",
+        "refused",
+    ])];
+    for r in &list {
+        t.push(vec![
+            r["server_group"].as_str().unwrap_or("").into(),
+            n(num(r, "queries")),
+            p(pct(num(r, "from_cache"), num(r, "queries"))),
+            d(num(r, "database_ms") as f64),
+            share(r, "database_ms"),
+            d(num(r, "saved_ms") as f64),
+            size(num(r, "sent_bytes")),
+            of(size(num(r, "local_bytes")), r["local_quota_bytes"].as_u64().map(size)),
+            n(num(r, "evicted")),
+            r["shared_bytes"].as_u64().map_or("-".into(), |b| of(size(b), r["shared_quota_bytes"].as_u64().map(size))),
+            of(n(num(r, "connections")), r["connections_quota"].as_u64().map(n)),
+            n(num(r, "connections_refused")),
+        ]);
+    }
+    let mut o = String::new();
+    table(&mut o, &t, true);
+    o
+}
+
+/// The table of `funcache servers`.
+pub fn servers_text(v: &Value) -> String {
+    let mut t = vec![row(&["server group", "server", "used as", "lag", "sessions", "version", "state"])];
+    for r in v.as_array().into_iter().flatten() {
+        let s = |v: &Value| v.as_str().unwrap_or("-").to_string();
+        let f = &r["state"];
+        let state = if let Some(e) = r["error"].as_str() {
+            e.into()
+        } else if r["monitored"] == false {
+            "not monitored".into()
+        } else if f.is_null() {
+            "not seen yet".into()
+        } else {
+            let mut v = vec![if f["read_only"] == true { "read-only" } else { "writable" }.to_string()];
+            if let Some(m) = f["member"].as_array() {
+                v.extend(m.iter().map(|x| s(x).to_lowercase()));
+            }
+            v.extend(f["galera"].as_bool().map(|g| if g { "synced".into() } else { "not synced".into() }));
+            if f["source"].is_object() {
+                let on = if f["source"]["running"] == true { "" } else { ", stopped" };
+                v.push(format!("replicates from {}{on}", s(&f["source"]["address"])));
+            }
+            v.join(", ")
+        };
+        t.push(vec![
+            s(&r["server_group"]),
+            s(&r["address"]),
+            s(&r["role"]),
+            f["lag_ms"].as_u64().map_or("-".into(), |l| d(l as f64)),
+            n(r["sessions"].as_u64().unwrap_or(0)),
+            s(&r["version"]),
+            cut(&state, 120),
+        ]);
+    }
+    let mut o = String::new();
+    table(&mut o, &t, true);
+    o
 }
 
 /// The table of `funcache queries`.

@@ -32,6 +32,25 @@ impl<'d> Deserialize<'d> for Size {
     }
 }
 
+/// One address or a list of them.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(from = "OneOrMore")]
+pub struct Addresses(pub Vec<String>);
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMore {
+    One(String),
+    More(Vec<String>),
+}
+impl From<OneOrMore> for Addresses {
+    fn from(a: OneOrMore) -> Self {
+        Addresses(match a {
+            OneOrMore::One(a) => vec![a],
+            OneOrMore::More(a) => a,
+        })
+    }
+}
+
 macro_rules! section {
     ($name:ident { $($(#[$m:meta])* $f:ident : $t:ty = $d:expr),* $(,)? }) => {
         #[derive(Clone, Debug, Deserialize)]
@@ -41,10 +60,12 @@ macro_rules! section {
     };
 }
 
+const LISTEN: &str = "127.0.0.1:3307";
+
 section!(Config {
     /// Name of the database behind the proxy. Proxies with the same name and prefix share cached results.
     cluster: String = "default".into(),
-    listen: String = "127.0.0.1:3307".into(),
+    listen: String = LISTEN.into(),
     threads: usize = 0,
     max_connections: usize = 10_000,
     backend: Backend = Backend::default(),
@@ -56,6 +77,11 @@ section!(Config {
     policy: Policy = Policy::default(),
     admin: Admin = Admin::default(),
     stats: Stats = Stats::default(),
+    monitor: Monitor = Monitor::default(),
+    reads: Reads = Reads::default(),
+    quota: Quota = Quota::default(),
+    /// Several server groups in one process. Without any, the settings above describe the only one.
+    group: Vec<Group> = vec![],
 });
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -70,10 +96,61 @@ pub enum BackendTls {
 }
 
 section!(Backend {
-    address: String = "127.0.0.1:3306".into(),
+    address: Addresses = Addresses(vec!["127.0.0.1:3306".into()]),
     tls: BackendTls = BackendTls::Preferred,
     ca: Option<String> = None,
     connect_timeout: Ms = Ms(5_000),
+});
+
+// One server group: what is different from the settings outside of the groups.
+section!(Group {
+    name: String = String::new(),
+    listen: String = String::new(),
+    backend: Backend = Backend::default(),
+    monitor: Option<Monitor> = None,
+    reads: Reads = Reads::default(),
+    prefetch: Option<Prefetch> = None,
+    policy: Policy = Policy::default(),
+    quota: Quota = Quota::default(),
+});
+
+section!(Account { user: String = String::new(), password: String = String::new() });
+
+section!(Monitor {
+    /// An account that may look at the replication status. Needed for more than one server.
+    user: Option<String> = None,
+    password: String = String::new(),
+    interval: Ms = Ms(1_000),
+    /// Find the other servers of the group.
+    discover: bool = true,
+    /// Different accounts for some servers, by address.
+    servers: std::collections::BTreeMap<String, Account> = Default::default(),
+});
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoReplica {
+    Primary,
+    Refuse,
+}
+
+section!(Reads {
+    /// Sessions that connect here are placed on replicas.
+    listen: Option<String> = None,
+    /// Replicas further behind get no sessions.
+    max_lag: Ms = Ms(10_000),
+    /// If there is no usable replica.
+    fallback: NoReplica = NoReplica::Primary,
+    /// Results read from replicas may be given to all sessions. Their age includes the lag.
+    share_results: bool = true,
+});
+
+section!(Quota {
+    /// A part of cache.local_size for this group alone. Without it, the group shares the rest with others.
+    local_size: Option<Size> = None,
+    /// Limit in the shared cache.
+    shared_size: Option<Size> = None,
+    max_connections: Option<usize> = None,
 });
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -161,11 +238,54 @@ impl Config {
         c.check()?;
         Ok(c)
     }
+    /// The settings of each server group.
+    pub fn groups(&self) -> Vec<Config> {
+        if self.group.is_empty() {
+            return vec![self.clone()];
+        }
+        let one = |g: &Group| Config {
+            cluster: g.name.clone(),
+            listen: g.listen.clone(),
+            backend: g.backend.clone(),
+            monitor: g.monitor.clone().unwrap_or(self.monitor.clone()),
+            reads: g.reads.clone(),
+            prefetch: g.prefetch.clone().unwrap_or(self.prefetch.clone()),
+            policy: g.policy.clone(),
+            quota: g.quota.clone(),
+            group: vec![],
+            ..self.clone()
+        };
+        self.group.iter().map(one).collect()
+    }
+
     fn check(&self) -> Result<()> {
+        let mut names = std::collections::HashSet::new();
+        let mut reserved = 0;
+        let groups = self.groups();
+        for g in &groups {
+            let ok = !g.cluster.is_empty() && g.cluster.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+            ensure!(ok, "name of a cluster or group: letters, digits, '-', '_' and '.', not {:?}", g.cluster);
+            ensure!(names.insert(g.cluster.clone()), "two groups are called {}", g.cluster);
+            ensure!(!g.listen.is_empty(), "group {}: set listen", g.cluster);
+            g.check_group().with_context(|| format!("group {}", g.cluster))?;
+            reserved += g.quota.local_size.map_or(0, |s| s.0);
+        }
+        if !self.group.is_empty() {
+            let d = Config::default();
+            ensure!(
+                self.listen == d.listen
+                    && self.cluster == d.cluster
+                    && self.backend.address == d.backend.address
+                    && self.reads.listen.is_none(),
+                "with groups, set listen, name, backend and reads in each group"
+            );
+        }
+        let common = groups.iter().any(|g| g.quota.local_size.is_none());
         ensure!(
-            self.prefetch.user.is_some() == self.prefetch.password.is_some(),
-            "prefetch: set both user and password"
+            reserved + if common { 1 << 20 } else { 0 } <= self.cache.local_size.0.max(1 << 20) || reserved == 0,
+            "the groups' quota.local_size together must fit into cache.local_size, and leave something for groups without"
         );
+        ensure!(self.stats.sample < 1 << 32, "stats.sample is too large");
         ensure!(self.tls.cert.is_some() == self.tls.key.is_some(), "tls: set both cert and key");
         ensure!(self.cache.max_result.0 <= 8 << 20, "cache.max_result: at most 8MB (one FoundationDB transaction)");
         ensure!(!self.fdb.prefix.is_empty() && !self.fdb.prefix.contains('/'), "fdb.prefix: not empty, no '/'");
@@ -175,6 +295,25 @@ impl Config {
         ensure!(
             local || self.admin.token.is_some(),
             "admin.token is required when admin.listen is not a local address"
+        );
+        Ok(())
+    }
+
+    fn check_group(&self) -> Result<()> {
+        ensure!(
+            self.prefetch.user.is_some() == self.prefetch.password.is_some(),
+            "prefetch: set both user and password"
+        );
+        let n = self.backend.address.0.len();
+        ensure!(n > 0, "backend.address: no server");
+        ensure!(self.monitor.interval.0 >= 100, "monitor.interval: at least 100ms");
+        ensure!(
+            self.monitor.user.is_some() || n == 1,
+            "several servers need monitor.user, to find out which one is the primary"
+        );
+        ensure!(
+            self.monitor.user.is_some() || self.reads.listen.is_none(),
+            "reads.listen needs monitor.user, to find the replicas and how far they are behind"
         );
         Ok(())
     }
@@ -194,5 +333,23 @@ mod tests {
         let c: Config = toml::from_str("[admin]\nlisten = \"0.0.0.0:3380\"").unwrap();
         assert!(c.check().is_err());
         assert!(toml::from_str::<Config>("[cache]\nlocal_sise = \"1GB\"").is_err());
+    }
+    #[test]
+    fn groups() {
+        let ok = |s: &str| {
+            toml::from_str::<Config>(s)
+                .map_err(|e| e.to_string())
+                .and_then(|c| c.check().map(|_| c).map_err(|e| format!("{e:#}")))
+        };
+        let two = "[monitor]\nuser = \"m\"\n[[group]]\nname = \"a\"\nlisten = \":1\"\n[group.quota]\nlocal_size = \"64MB\"\n\
+                   [[group]]\nname = \"b\"\nlisten = \":2\"\n[group.backend]\naddress = [\"x:1\", \"y:1\"]\n";
+        let g = ok(two).unwrap().groups();
+        assert_eq!((g[0].cluster.as_str(), g[1].backend.address.0.len()), ("a", 2));
+        assert_eq!(g[1].monitor.user.as_deref(), Some("m"));
+        assert!(ok(&two.replace("\"b\"", "\"a\"")).unwrap_err().contains("two groups"));
+        assert!(ok(&two.replace("user = \"m\"", "")).unwrap_err().contains("monitor.user"));
+        assert!(ok(&two.replace("64MB", "256MB")).unwrap_err().contains("local_size"));
+        assert!(ok(&format!("listen = \":3\"\n{two}")).unwrap_err().contains("in each group"));
+        assert_eq!(ok("").unwrap().groups().len(), 1);
     }
 }
