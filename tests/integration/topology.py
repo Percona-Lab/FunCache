@@ -172,6 +172,21 @@ class Follower:
             eq(one(c, SQL), self.n, "result")
             c.close()
 
+    def reset_log(self, to):
+        """Somebody resets the binary log: what is read from it then can't be continued. MariaDB refuses this while the log is being read."""
+        c = self.P.connect()
+        for i in range(8):
+            one(c, SQL)
+            for _ in range(i % 4 + 1):
+                self.write(to)
+            to.run("reset binary logs and gtids")
+            time.sleep(i % 3 * 0.3)
+            self.write(to)
+            wait(lambda: one(c, SQL) == self.n, 7, f"change seen after reset {i}")
+        c.close()
+        self.working()
+        self.check(to, reads=False)
+
     def after_switch(self, to, before):
         """A result from before the switch, and a change that was made while nobody was looking."""
         c = self.P.connect()
@@ -362,6 +377,9 @@ def classic():
     time.sleep(1)
     eq((one(keep, "select @@port") - BASE, P.where()), (3, 3), "without monitoring")
     say("broken monitoring does not stop the service")
+    c.run("alter user funcache_mon@'%' identified by 'mon-pw'")
+    F.reset_log(c)
+    say("changes are followed after the binary log was reset")
 
 
 def mariadb():

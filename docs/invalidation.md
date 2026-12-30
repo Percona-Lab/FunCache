@@ -153,6 +153,8 @@ change ended them: if most were younger than 1 s, the cache helps little for the
   is not recognized as one of them.
 - **What the database changes on the side.** A session sees its own `INSERT`, `UPDATE` and `DELETE` at once. But if such a statement changes *other* tables, by a trigger,
   `ON DELETE CASCADE` or the like, or through a view, FunCache learns it from the log, like the changes of others: about 10 ms later, or after the minimum TTL.
+- **After the log of MySQL has been reset** with `RESET BINARY LOGS AND GTIDS`. FunCache notices within about 2 s and then uses no result from before.
+  MariaDB refuses `RESET MASTER` while FunCache reads the log.
 - **If the log cannot be read** for 5 s, because the server or the reader is gone, results are used for at most `fallback_ttl`. With `fallback_ttl = "0s"`
   they are not used at all until the log can be read again, apart from their minimum TTL. That is the strictest setting, and it sends all queries to the
   database when the reader has a problem.

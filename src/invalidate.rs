@@ -28,6 +28,8 @@ use tokio::sync::Notify;
 pub const ALL: &str = "*";
 /// Without a sign that all changes are known for this long, results are trusted for `fallback_ttl` only.
 const LATE: Duration = Duration::from_secs(5);
+/// So long can a change be in the log before others see it. Then look at everything again.
+const VISIBLE: Duration = Duration::from_secs(30);
 /// More tables than this are not listed one by one.
 const MAX_LIST: usize = 500;
 const MAX_TABLES: usize = 100_000;
@@ -429,7 +431,10 @@ impl Announcer {
         let mut servers = app.backend.servers.view.subscribe();
         let server = app.backend.servers.primary(Duration::from_secs(5)).await?;
         let (user, pw) = app.cfg.invalidation_account(&server.address);
-        let login = || app.backend.login(&server, &user, &pw, 0);
+        let login = async || {
+            let l = app.backend.login(&server, &user, &pw, 0);
+            tokio::time::timeout(Duration::from_secs(20), l).await.map_err(|_| anyhow!("no answer to the login"))?
+        };
         let mut side = login().await?;
         let kind = Kind::find(&mut side, &server).await?;
         let (now, end) = kind.position(&mut side).await?;
@@ -583,6 +588,8 @@ struct Kind {
     local: bool,
     /// If there is no way to find out when a change is visible: tell again after these times.
     margins: Vec<Duration>,
+    /// Where the log of this server was when we looked last. It never goes back, unless somebody resets it.
+    seen: Mutex<Vec<Position>>,
 }
 
 impl Kind {
@@ -612,7 +619,14 @@ impl Kind {
         if id.is_empty() {
             id = format!("{}:{}:{}", v("hostname"), v("port"), v("server_id"));
         }
-        let mut k = Kind { id, maria, gtid: maria || v("gtid_mode") == "ON", local: maria && galera, margins: vec![] };
+        let mut k = Kind {
+            id,
+            maria,
+            gtid: maria || v("gtid_mode") == "ON",
+            local: maria && galera,
+            margins: vec![],
+            seen: Default::default(),
+        };
         let s = k.status(c).await?;
         let system = ["", "mysql", "sys", "information_schema", "performance_schema"];
         let some = get(&s, "binlog_ignore_db").split(',').any(|d| !system.contains(&d.trim()));
@@ -650,6 +664,16 @@ impl Kind {
 
     /// The end of the log now: as the position to follow, and in the file.
     async fn position(&self, c: &mut BackConn) -> Result<(Position, Option<Position>)> {
+        let (now, file) = self.end(c).await?;
+        let new: Vec<_> = [Some(now.clone()), file.clone()].into_iter().flatten().collect();
+        let mut seen = self.seen.lock();
+        if !new.iter().zip(&*seen).all(|(n, s)| n.reached(s)) {
+            return Err(Reset("the binary log has been reset".into()).into());
+        }
+        *seen = new;
+        Ok((now, file.filter(|_| self.maria)))
+    }
+    async fn end(&self, c: &mut BackConn) -> Result<(Position, Option<Position>)> {
         let s = self.status(c).await?;
         let file = Position::File(get(&s, "file"), get(&s, "position").parse().context("bad position")?);
         if self.maria {
@@ -665,7 +689,7 @@ impl Kind {
         }
         let r = ask(c, "select @@global.gtid_executed as g").await?;
         let g = get(r.first().context("no position")?, "g");
-        Ok((Position::Gtids(GtidSet::parse(&g).ok_or_else(|| Reset("GTIDs with tags".into()))?), None))
+        Ok((Position::Gtids(GtidSet::parse(&g).ok_or_else(|| Reset("GTIDs with tags".into()))?), Some(file)))
     }
 
     /// Ask for the log from a position on.
@@ -690,8 +714,14 @@ impl Kind {
     /// Changes are written to the log before other sessions can see them. A query that started in between would bring
     /// old data under a new number. Wait until they are visible.
     async fn wait_visible(&self, c: &mut BackConn, b: &Batch) -> Result<()> {
-        let mut pause = 0;
+        let (mut pause, start, mut looked) = (0, Instant::now(), Instant::now());
         loop {
+            // After a reset of the log, it never becomes visible.
+            if looked.elapsed() > Duration::from_secs(1) {
+                self.position(c).await?;
+                looked = Instant::now();
+            }
+            ensure!(start.elapsed() < VISIBLE, "a change is in the binary log, but other sessions still don't see it");
             if self.maria {
                 let Some(end) = &b.end else { return Ok(()) };
                 // What a snapshot taken now contains.
