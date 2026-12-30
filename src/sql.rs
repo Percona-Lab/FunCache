@@ -166,6 +166,9 @@ pub fn scan(sql: &[u8], nobs: bool) -> Scan {
                 while i < n && sql[i] != b'\n' {
                     i += 1;
                 }
+                // Entity Framework writes its tags like this.
+                let dir = std::str::from_utf8(&sql[s + 2..i]).ok().and_then(parse_directive);
+                out.directive = dir.or(out.directive);
                 drop_comment!(s, i);
                 continue;
             }
@@ -1016,6 +1019,9 @@ mod tests {
         let s = scan(b"select /*+ MAX_EXECUTION_TIME(5) */ 1", false);
         assert_eq!((s.directive, s.canon.len()), (None, 1));
         assert_eq!(scan(b"/* sqlcache: off */ select 1", false).directive.unwrap().ttl_ms, Some(0));
+        let q = "-- sqlcache: ttl=2s\n\nselect a -- other\nfrom t";
+        let s = scan(q.as_bytes(), false);
+        assert_eq!((s.directive.unwrap().ttl_ms, s.cut.len()), (Some(2000), 0));
     }
 
     #[test]

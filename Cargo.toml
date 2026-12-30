@@ -24,6 +24,7 @@ clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
 foundationdb = { version = "0.12", default-features = false, features = ["fdb-7_4", "embedded-fdb-include"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
 lz4_flex = "0.11"
 parking_lot = "0.12"
 postcard = { version = "1", features = ["use-std"] }
@@ -37,6 +38,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 toml = "0.8"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

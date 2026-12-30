@@ -15,6 +15,9 @@ address = "127.0.0.1:3306"
 tls = "preferred"
 # ca = "/etc/funcache/ca.pem"
 connect_timeout = "5s"
+# Local addresses to connect from, in turn. Every client has a connection to the server, and one local address has ports
+# for about 28,000 of them with the usual settings of Linux.
+# source = ["10.0.0.5", "10.0.0.6"]
 
 [monitor]
 # An account that finds out which server is the primary, and which replicas can be read. FunCache follows changes,
@@ -131,6 +134,10 @@ timeout = "500ms"
 listen = "127.0.0.1:3380"
 # Required if listen is not a local address.
 # token = "..."
+# Allows looking, but no changes. For dashboards, and AI assistants that should not change anything.
+# read_token = "..."
+# Tools for AI assistants at /mcp: full, read (no changes, whatever the token), off.
+mcp = "full"
 
 [stats]
 # Counting is always on. These parts cost a little more and can be switched off.

@@ -1,0 +1,73 @@
+---
+name: funcache-troubleshooting
+description: Diagnose problems with the FunCache proxy for MySQL and MariaDB. Queries that are not cached although they should be, results that are too old, slow answers, refused logins, lost connections, errors that come from FunCache. Use when an application behind FunCache shows wrong or old data, connection errors, or no benefit from caching.
+license: Apache-2.0
+compatibility: Works best with the FunCache MCP server or the funcache command with access to the admin interface.
+metadata:
+  source: https://github.com/Percona-Lab/FunCache
+---
+
+# Problems with FunCache
+
+First find out whether FunCache is involved: run the same statement directly on the database and through the proxy, with the same user. Then
+look at `overview` (MCP) or `funcache status` and `funcache servers`; lines with PROBLEM or errors there come first.
+
+## A query is not cached
+
+`explain_query` (MCP), or `funcache explain "SELECT ..." --user USER --database DB`. Give the statement as the application sends it, with comments.
+
+| Reason | Meaning and remedy |
+|---|---|
+| `no_rule` | Neither a comment nor a rule allows it. The result may also depend on the user: give the right one |
+| `nondeterministic` | `NOW()`, `RAND()` and similar are not cached by table or user rules. Use a comment or a rule for the pattern |
+| `rule_off`, `comment_off`, `table_limit` | A rule or comment with TTL 0 forbids it |
+| `in_transaction` | In a transaction or with autocommit off. See the skill `funcache-in-code` for each framework |
+| `session_state` | The connection has temporary tables, locks, or ran `CALL`. A new or reset connection helps |
+| `session_variable`, `session_function` | Uses `@x`, `LAST_INSERT_ID()` or similar, so the result belongs to the connection |
+| `locking_read`, `select_into`, `not_select`, `multi_statement` | Always goes to the database |
+| `tables_unknown`, `unparsed` | FunCache could not analyse it, so table rules do not apply. Use a rule for the pattern |
+
+`explain` looks at the statement, not at the connection: it cannot see `in_transaction` or `session_state`. If it says `cached: true` and there are still
+no hits, look at `not_cached` in `list_queries` for that pattern, and check:
+
+- Is the application really connected to the proxy? The pattern must appear in `list_queries` with growing `calls`.
+- Did the driver or client remove the comment? `mysql --skip-comments` does. Use `/*+ sqlcache: ttl=30s */`.
+- Do the values differ in every call, such as a time with milliseconds? Then every call is another result.
+- Do connections differ? Results are separate for each user, default schema, character set, time zone, SQL mode and other session settings, and for text and
+  prepared statements.
+- Is the result larger than `cache.max_result`, or does the query give warnings? Neither is stored.
+- Is the TTL shorter than the time between two calls?
+
+## A result is too old
+
+1. Up to the TTL is intended. `explain_query` shows the TTL and what set it.
+2. A connection sees its own writes, other connections may not. With a connection pool, "I saved it and the old value is still there" is this case. Read with
+   `/* sqlcache: off */` after the write, or shorten the TTL.
+3. Writes by triggers, and through a view to its base tables, are not noticed.
+4. On the port for replicas, results also depend on the lag: `funcache servers`.
+5. As a first aid, `flush` the table or query. If the result is still old, it does not come from FunCache: check caches in the application
+   and the lag of the replica.
+
+## It is slow
+
+- Compare `Answers from` in `report`: median and 95% for local, shared and database. If the database itself is slow, caching other queries is the
+  only thing FunCache can do.
+- `usage` shows `waiting` queries: a limit of request units was reached. They wait instead of failing. Raise the limit if it is not intended.
+- Slow answers from the shared cache: FoundationDB is far away or busy. `overview` says if it does not answer; the proxy then goes on without it.
+- Slow login: the proxy opens a connection to the server for each client. Use a connection pool in the application, or `[pool]` in FunCache.
+
+## Connections
+
+| What the client sees | Cause |
+|---|---|
+| 1045 with a mention of FunCache | The user belongs to no server group of this port |
+| 1045 without | The server refused the login. It sees the address of the proxy, so `'app'@'10.0.0.5'` must allow that one |
+| 1203 with "(FunCache)" | `max_connections` of a user or group, see `list_rules` and `usage` |
+| 1040 | `max_connections` of the server or of the proxy |
+| 3118 with "suspended (FunCache)" | An administrator suspended the user or the group, see `list_rules` |
+| Connection lost | Idle connections are closed when another server becomes the primary. Applications must connect again; pools should test connections |
+| "no local port is free" in the log | More than about 28,000 connections from one address: set `backend.source` |
+| "Too many open files" in the log | The limit for the process is too low, two files are needed per client |
+
+When reporting a problem at https://github.com/Percona-Lab/FunCache/issues, include `funcache status`, the version of the server and the statement. Remove
+passwords, addresses and data from them first.

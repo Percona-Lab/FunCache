@@ -1,0 +1,12 @@
+{
+  "name": "funcache",
+  "description": "Skills for FunCache, a caching proxy for MySQL and MariaDB",
+  "owner": { "name": "Percona Lab", "url": "https://github.com/Percona-Lab" },
+  "plugins": [
+    {
+      "name": "funcache",
+      "source": "./",
+      "description": "Use, tune, troubleshoot and operate the FunCache database cache"
+    }
+  ]
+}

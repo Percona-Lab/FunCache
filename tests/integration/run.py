@@ -9,7 +9,7 @@
 Every execution on the server is visible to the tests: they read views that contain UUID(), so two answers
 with the same id came from one execution.
 """
-import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.request
+import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request
 import faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
 
@@ -53,7 +53,8 @@ class Proxy:
         self.start()
 
     def start(self):
-        self.p = subprocess.Popen([BIN, "serve", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
+        # With few files allowed at first, as login shells often have it: the proxy has to raise the limit itself.
+        self.p = subprocess.Popen(["sh", "-c", 'ulimit -Sn 256; exec "$0" "$@"', BIN, "serve", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
         procs[self.name] = self
         for _ in range(200):
             try:
@@ -1344,6 +1345,142 @@ def shared_port(_):
     p.p.terminate(); p.p.wait(10)
 
 
+def http(P, method, path, body=None, token=None, headers={}):
+    """Status and answer of the admin interface."""
+    h = {"Content-Type": "application/json", **headers, **({"Authorization": f"Bearer {token}"} if token else {})}
+    r = urllib.request.Request(f"http://127.0.0.1:{P.admin}{path}", json.dumps(body).encode() if body is not None else None, h, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=15) as f:
+            s, b = f.status, f.read()
+    except urllib.error.HTTPError as e:
+        s, b = e.code, e.read()
+    try:
+        return s, json.loads(b)
+    except ValueError:
+        return s, b.decode()
+
+
+def tool(P, tool_, token=None, fail=False, **args):
+    s, v = http(P, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool_, "arguments": args}}, token)
+    eq((s, v["result"]["isError"]), (200, fail), str(v))
+    return v["result"]["content"][0]["text"]
+
+
+@test("local")
+def assistant_finds_and_caches_a_query(P):
+    """What an AI assistant does over MCP, from the question to the rule and back."""
+    v = table("mcp1")
+    c = P.connect()
+    sql = f"select u from {v} where id = 1"
+    ne(one(c, sql), one(c, sql))
+    row = json.loads(tool(P, "list_queries", search=v, limit=5).splitlines()[0])
+    eq((row["not_cached"], row["calls"]), ("no_rule", 2))
+    e = json.loads(tool(P, "explain_query", sql=f"select u from {v} where id = 77", user="app", database=DB))
+    eq((e["cached"], e["reason"], e["id"], e["seen"]["calls"]), (False, "no_rule", row["id"], 2))
+    done = tool(P, "set_query_rule", id=row["id"], ttl="20s")
+    assert "Before: null" in done and '"ttl":"20s"' in done, done
+    eq(one(c, sql), one(c, sql))
+    done = tool(P, "set_query_rule", id=row["id"], prefetch=False)
+    assert '"ttl":"20s"' in done.split("Now:")[1], "the time should have stayed: " + done
+    e = json.loads(tool(P, "explain_query", sql=sql, user="app", database=DB))
+    eq((e["cached"], e["ttl_ms"], e["refreshed_before_expiry"]), (True, 20000, False))
+    x = one(c, sql)
+    tool(P, "flush", query=row["id"])
+    ne(one(c, sql), x)
+    tool(P, "remove_rule", kind="query", name=row["id"])
+    assert "there is no query rule" in tool(P, "remove_rule", fail=True, kind="query", name=row["id"])
+    ne(one(c, sql), one(c, sql))
+    # Never cached, whatever the rules; and nothing is run or remembered by asking.
+    for bad, why, note in ((f"update {v} set a = 1", ["not_select"], "which database"), (f"select now() from {DB}.{v}", ["no_rule", "nondeterministic"], "NOW()"),
+                           (f"select a from {DB}.{v} for update", ["locking_read"], None)):
+        e = json.loads(tool(P, "explain_query", sql=bad))
+        # Other tests set rules for tables meanwhile, and then the function is the reason.
+        assert e["reason"] in why, e
+        assert note in str(e["notes"]) if note else "notes" not in e, e
+    eq(tool(P, "list_queries", search="now ( ) from " + v), "No query patterns.")
+    eq(json.loads(P.ctl("explain", sql, "--user", "app", "--database", DB))["reason"], "no_rule")
+    for name, args in (("overview", {}), ("report", {}), ("usage", {}), ("usage", {"by": "user"}), ("list_rules", {}), ("list_queries", {"sort": "saved"})):
+        assert len(tool(P, name, **args)) > 20, name
+    log = open(P.log).read()
+    assert "called set_query_rule" in log and "called list_queries" not in log, "changes should be in the log"
+
+
+@test("local")
+def assistant_limits_and_suspends(P):
+    user("mcp_u")
+    done = tool(P, "set_limits", user="mcp_u", max_connections=1)
+    assert '"max_connections":1' in done.split("Now:")[1], done
+    c = P.connect("mcp_u", "mcp_u-pw")
+    raises(1203, lambda: P.connect("mcp_u", "mcp_u-pw"))
+    tool(P, "suspend", user="mcp_u", suspended=True)
+    try:
+        one(c, "select 1")
+        raise AssertionError("the session should have ended")
+    except pymysql.err.MySQLError:
+        pass
+    done = tool(P, "suspend", user="mcp_u", suspended=False)
+    assert '"max_connections":1' in done.split("Now:")[1], "the limit should have stayed: " + done
+    P.connect("mcp_u", "mcp_u-pw").close()
+    tool(P, "set_limits", user="mcp_u", max_connections=None)
+    assert "mcp_u" not in tool(P, "list_rules")
+
+
+@test("local")
+def assistant_on_standard_input(P):
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
+    ask = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}},
+           {"method": "notifications/initialized"},
+           {"id": 2, "method": "tools/list"},
+           {"id": 3, "method": "tools/call", "params": {"name": "overview", "arguments": {}}},
+           {"id": 4, "method": "tools/call", "params": {"name": "flush", "arguments": {"all": True}}},
+           {"id": 5, "method": "server/discover", "params": {"_meta": meta}},
+           {"id": 6, "method": "resources/read", "params": {"uri": "funcache://docs/configuration"}}]
+    r = subprocess.run([BIN, "--admin", f"127.0.0.1:{P.admin}", "mcp", "--read-only"], capture_output=True, text=True, timeout=30,
+                       input="".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in ask))
+    out = {m["id"]: m["result"] for m in map(json.loads, r.stdout.splitlines())}
+    eq((r.returncode, sorted(out)), (0, [1, 2, 3, 4, 5, 6]), r.stderr)
+    assert not [t["name"] for t in out[2]["tools"] if not t["annotations"]["readOnlyHint"]], "only reading was allowed"
+    assert "local cache" in out[3]["content"][0]["text"] and not out[3]["isError"]
+    eq(out[4]["isError"], True)
+    eq(out[5]["supportedVersions"], ["2026-07-28"])
+    assert "[backend]" in out[6]["contents"][0]["text"]
+
+
+@test("tokens")
+def token_that_only_reads(P):
+    lst = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    eq([http(P, "GET", "/v1/status", token=t)[0] for t in (None, "wrong", "reader", "admin")], [401, 401, 200, 200])
+    eq([http(P, "POST", "/mcp", lst, token=t)[0] for t in (None, "wrong", "reader", "admin")], [401, 401, 200, 200])
+    n = [len(http(P, "POST", "/mcp", lst, token=t)[1]["result"]["tools"]) for t in ("reader", "admin")]
+    assert 0 < n[0] < n[1], n
+    for method, path, body in (("POST", "/v1/flush", {"all": True}), ("PATCH", "/v1/rules/tables/a.b", {"ttl": "1s"}),
+                               ("PUT", "/v1/rules/users/a", {"ttl": "1s"}), ("DELETE", "/v1/rules/users/a", None)):
+        eq(http(P, method, path, body, "reader")[0], 403, path)
+    eq(http(P, "POST", "/v1/explain", {"sql": "select 1"}, "reader")[0], 200)
+    assert "only read" in tool(P, "flush", token="reader", fail=True, all=True)
+    tool(P, "flush", token="admin", all=True)
+
+
+@test("tokens")
+def many_connections_settings(P):
+    """Addresses for connections to the server, and the number of open files."""
+    cs = [P.connect() for _ in range(6)]
+    mine = {os.stat(f"/proc/{P.p.pid}/fd/{f}").st_ino for f in os.listdir(f"/proc/{P.p.pid}/fd")}
+    used = {}
+    for l in open("/proc/net/tcp").readlines()[1:]:
+        f = l.split()
+        if int(f[9]) in mine and int(f[2].split(":")[1], 16) == PORT:
+            ip = socket.inet_ntoa(bytes.fromhex(f[1].split(":")[0])[::-1])
+            used[ip] = used.get(ip, 0) + 1
+    # The proxy itself has a connection for watching the server.
+    eq(sorted(used), ["127.0.0.2", "127.0.0.3"])
+    assert min(used.values()) >= 3, used
+    for c in cs:
+        c.close()
+    soft, hard = re.search(r"Max open files +(\d+) +(\d+)", open(f"/proc/{P.p.pid}/limits").read()).groups()
+    eq(soft, hard, "open files")
+
+
 CONFIGS = {
     "local": PLAIN,
     "tlsback": '[backend]\ntls = "required"\n',
@@ -1352,6 +1489,7 @@ CONFIGS = {
     "untilwrite": PLAIN + '[cache]\nin_transaction = "until_write"\n',
     "prefetchuser": PLAIN + '[prefetch]\nuser = "prefetcher"\npassword = "prefetcher-pw"\n',
     "statsonly": PLAIN,
+    "tokens": 'max_connections = 100000\n' + PLAIN + '[backend]\nsource = ["127.0.0.2", "127.0.0.3"]\n[admin]\ntoken = "admin"\nread_token = "reader"\n',
     "quiet": PLAIN + "[stats]\ntiming = false\nsample = 0\nhistory = false\nmetrics_queries = 0\n",
     "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
     **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[user_quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[user_quotas.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},

@@ -819,7 +819,29 @@ fn commands(o: &mut String, head: &str, l: &[Line]) -> std::fmt::Result {
     Ok(())
 }
 
-fn why(reason: &str) -> &str {
+/// What a person can do about it.
+pub fn remedy(reason: &str) -> &'static str {
+    match reason {
+        "no_rule" => {
+            "Add the comment /* sqlcache: ttl=30s */ to the query, or set a rule for its pattern, tables or user."
+        }
+        "rule_off" => "A rule has ttl 0. Change or remove it if results may be cached.",
+        "comment_off" => "The query says that it must not be cached. Remove the comment if it may.",
+        "table_limit" => "A table in it has a hard rule with ttl 0. Change that rule if the data may be cached.",
+        "nondeterministic" => {
+            "Let the application compute the value and pass it, rounded if possible, instead of NOW(). A comment in the query or a rule for its pattern caches it as it is."
+        }
+        "session_variable" => "Pass values instead of using variables.",
+        "calc_found_rows" => "Use a separate SELECT COUNT(*).",
+        "multi_statement" => "Send the statements one by one.",
+        "tables_unknown" => "Write a comment or a rule for the pattern: table rules cannot be used for this statement.",
+        "in_transaction" => "Read outside of the transaction, or allow it with in_transaction = until_write.",
+        "session_state" => "Avoid unusual session settings, temporary tables and locks on this connection.",
+        _ => "Nothing: a statement like this always goes to the database.",
+    }
+}
+
+pub fn why(reason: &str) -> &str {
     match reason {
         "not_select" => "not a SELECT",
         "multi_statement" => "several statements in one",

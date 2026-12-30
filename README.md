@@ -23,6 +23,9 @@ proxies share. FoundationDB is optional.
   setting nothing but a monitoring account. The lag of a replica counts as part of a result's age.
 - **Serves many databases** with one set of proxies: a port, rules, optional quotas and usage figures for each server group,
   or for each user of a shared server.
+- **Works with AI assistants**: a built-in [MCP server](docs/mcp.md) to look at the cache and change it, and skills that teach them to use it
+  in your code.
+- **Handles many connections**: tested with [100,000 clients](docs/connections.md) at 12 KB each. The server has to carry them too.
 - **Keeps rules in one place.** With FoundationDB a rule or flush made on one proxy applies to all of them.
 
 ## Quick start
@@ -57,6 +60,9 @@ Nothing is cached until a rule or a comment says so.
   tables. A comment or query rule can still cache those.
 - Never cached: locking reads, anything using session or user variables, `LAST_INSERT_ID()` and similar, results
   with warnings, and queries that the proxy cannot analyse.
+
+`-- sqlcache: ttl=30s` at the start of a line works as well. How to add such a comment with SQLAlchemy, Django, Rails, Laravel, TypeORM, GORM, Hibernate,
+Entity Framework and others is [here](skills/funcache-in-code/references/frameworks.md).
 
 There is no standard for such comments; `sqlcache:` is deliberately not tied to this product, and other tools are
 welcome to use it. Some clients and drivers remove ordinary comments, for example `mysql --skip-comments`. With those, write
@@ -95,7 +101,7 @@ Worth caching
 [Reports and monitoring](docs/monitoring.md) explains the numbers, the Prometheus metrics and the
 [Grafana dashboard](contrib/grafana/funcache.json).
 
-Other commands: `status`, `servers`, `groups`, `users`, `usage`, `rules`, `unset`, `suspend`, `flush --all | --table db.t | --query id`. They use the HTTP interface
+Other commands: `explain "SELECT ..."` (would it be cached, and why not), `status`, `servers`, `groups`, `users`, `usage`, `rules`, `unset`, `suspend`, `flush --all | --table db.t | --query id`. They use the HTTP interface
 on `admin.listen`.
 
 ## What to expect from cached results
@@ -147,6 +153,16 @@ Every server group and every user is counted: request units (what the cache does
 Nothing is limited by default. [Limits](docs/server-groups.md#tenants-usage-and-limits) can be set for groups, for users, or both, and changed while running;
 `funcache usage` has the records by hour.
 
+## AI assistants
+
+```sh
+claude mcp add --transport http funcache http://127.0.0.1:3380/mcp      # or: codex mcp add funcache --url http://127.0.0.1:3380/mcp
+npx skills add Percona-Lab/FunCache                                    # in the repository of your application
+```
+
+Then ask, for example, which queries are worth caching, or why one is not cached. In Claude Code, the skills are also a plugin:
+`/plugin install funcache --marketplace Percona-Lab/FunCache`. See [MCP server and skills](docs/mcp.md), also for giving an assistant read access only.
+
 ## Connection pooling
 
 By default every client connection has its own server connection. With `pool.enabled = true`, server connections of
@@ -167,10 +183,12 @@ cargo test
 MYSQL=127.0.0.1:3306 MYSQL_ROOT=root:pw FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster tests/integration/run.py
 # Real replication in Docker: classic (MySQL), mariadb, group or galera
 tests/integration/topology.py classic
+# Caching hints in frameworks, in Docker; the variables are explained in the file
+tests/frameworks/run.sh python node ruby php go java dotnet
 ```
 
 The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
 
-More: [reports and monitoring](docs/monitoring.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
+More: [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
 
 Licensed under [Apache 2.0](LICENSE).

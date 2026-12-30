@@ -8,6 +8,7 @@ mod app;
 mod cache;
 mod config;
 mod limiter;
+mod mcp;
 mod mysql;
 mod policy;
 mod prefetch;
@@ -120,6 +121,22 @@ enum Cmd {
     Unset(Unset),
     /// Discard cached results on all proxies
     Flush(Flush),
+    /// Would this statement be cached, and why not?
+    Explain {
+        sql: String,
+        /// The MySQL user that runs it
+        #[arg(long)]
+        user: Option<String>,
+        /// Its default schema
+        #[arg(long)]
+        database: Option<String>,
+    },
+    /// Model Context Protocol on standard input and output, for AI assistants. The proxy itself has the same at /mcp
+    Mcp {
+        /// Without the tools that change something
+        #[arg(long)]
+        read_only: bool,
+    },
 }
 
 #[derive(Args)]
@@ -231,6 +248,14 @@ fn main() -> Result<()> {
             Some(p) => config::Config::load(p)?,
             None => Default::default(),
         };
+        let files = raise_file_limit();
+        // A client and its server connection.
+        if files < 2 * cfg.max_connections as u64 + 100 {
+            tracing::warn!(
+                "only {files} open files are allowed: too few for max_connections = {}",
+                cfg.max_connections
+            );
+        }
         let mut b = tokio::runtime::Builder::new_multi_thread();
         if cfg.threads > 0 {
             b.worker_threads(cfg.threads);
@@ -238,6 +263,19 @@ fn main() -> Result<()> {
         return b.enable_all().build()?.block_on(serve(cfg));
     }
     ctl(&cli)
+}
+
+/// Up to what the system allows without special rights. Returns the limit.
+fn raise_file_limit() -> u64 {
+    unsafe {
+        let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) != 0 {
+            return u64::MAX;
+        }
+        let now = l.rlim_cur;
+        l.rlim_cur = l.rlim_max;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &l) == 0 { l.rlim_cur } else { now }
+    }
 }
 
 async fn serve(cfg: config::Config) -> Result<()> {
@@ -330,17 +368,7 @@ async fn accept(l: TcpListener, port: Arc<Port>) {
 }
 
 fn ctl(cli: &Cli) -> Result<()> {
-    let enc = |s: &str| {
-        s.bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect::<String>()
-    };
+    let enc = mcp::encode;
     let call = |m: &str, p: &str, b: Option<Value>| {
         let g = cli
             .server_group
@@ -456,6 +484,11 @@ fn ctl(cli: &Cli) -> Result<()> {
             Unset::Table { name } => call("DELETE", &format!("/v1/rules/tables/{}", enc(name)), None),
             Unset::Query { id } => call("DELETE", &format!("/v1/rules/queries/{}", enc(id)), None),
         }),
+        Cmd::Explain { sql, user, database } => {
+            let b = json!({ "sql": sql, "user": user.clone().unwrap_or_default(), "database": database.clone().unwrap_or_default() });
+            show(call("POST", "/v1/explain", Some(b))?)
+        }
+        Cmd::Mcp { read_only } => mcp::stdio(&cli.admin, cli.token.as_deref(), cli.server_group.as_deref(), *read_only),
         Cmd::Flush(f) => {
             done(call("POST", "/v1/flush", Some(json!({ "all": f.all, "table": f.table, "query": f.query }))))
         }

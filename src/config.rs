@@ -122,6 +122,7 @@ section!(Backend {
     tls: BackendTls = BackendTls::Preferred,
     ca: Option<String> = None,
     connect_timeout: Ms = Ms(5_000),
+    source: Vec<std::net::IpAddr> = vec![],
 });
 
 // One server group: what is different from the settings outside of the groups.
@@ -297,7 +298,19 @@ section!(Policy {
 section!(Admin {
     listen: String = "127.0.0.1:3380".into(),
     token: Option<String> = None,
+    /// Allows looking, but no changes.
+    read_token: Option<String> = None,
+    mcp: Mcp = Mcp::Full,
 });
+
+/// What AI assistants can do at /mcp.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mcp {
+    Full,
+    Read,
+    Off,
+}
 
 section!(Stats {
     /// Measure response times.
@@ -385,6 +398,10 @@ impl Config {
         ensure!(
             local || self.admin.token.is_some(),
             "admin.token is required when admin.listen is not a local address"
+        );
+        ensure!(
+            self.admin.read_token.is_none() || self.admin.token.is_some(),
+            "admin.read_token needs admin.token: without one, everybody may change everything"
         );
         Ok(())
     }

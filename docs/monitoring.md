@@ -6,6 +6,8 @@ Ways to look at the same numbers:
 |---|---|
 | `funcache report` | Does the cache help this application, and what should I change? Start here. |
 | `funcache queries` | All query patterns, sorted by `load`, `calls`, `repeat`, `hits`, `saved` or `refresh` |
+| `funcache explain "SELECT ..."` | Would this statement be cached, for how long and by which rule, or why not? |
+| [MCP server](mcp.md) | The same for AI assistants |
 | `/metrics` | Prometheus, with an [example dashboard](../contrib/grafana/funcache.json) for Grafana |
 | `funcache status` | All counters as JSON |
 | `funcache groups` | [Server groups](server-groups.md#who-uses-what) side by side: request units, load, savings, memory, storage, connections |

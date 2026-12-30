@@ -1,18 +1,19 @@
 //! HTTP interface for operators: status, query statistics, rules, flushes, Prometheus metrics.
 
 use crate::app::{App, NodeInfo};
-use crate::config::Quota;
+use crate::config::{Mcp, Quota};
 use crate::limiter::Limiter;
-use crate::policy::{Change, No, QueryRule, TableRule, UserRule};
+use crate::mcp::{self, Access};
+use crate::policy::{Change, InTransaction, No, QueryRule, Source, TableRule, UserRule};
 use crate::report::{self, pct};
-use crate::stats::{self, BUCKETS_US, HistCounts, Row, SOURCE_NAMES, now_ms};
+use crate::stats::{self, BUCKETS_US, Digest, HistCounts, Row, SOURCE_NAMES, now_ms};
 use crate::tenants::{Tenant, UsageCounts};
 use crate::topology::Server;
 use crate::usage::{Used, hour, hour_text};
 use anyhow::Result;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -70,7 +71,8 @@ impl FromRequestParts<Arc<Vec<Arc<App>>>> for One {
 
 pub fn router(all: Vec<Arc<App>>) -> Router {
     let app = Arc::new(all);
-    Router::new()
+    let mode = app[0].cfg.admin.mcp;
+    let api = Router::new()
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
         .route("/v1/groups", get(groups))
@@ -80,32 +82,128 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/v1/queries", get(queries))
         .route("/v1/report", get(show_report))
         .route("/v1/rules", get(rules))
-        .route("/v1/rules/users/{name}", put(put_user).delete(del_user))
-        .route("/v1/rules/tables/{name}", put(put_table).delete(del_table))
-        .route("/v1/rules/queries/{id}", put(put_query).delete(del_query))
+        .route("/v1/rules/users/{name}", put(put_user).patch(patch_user_rule).delete(del_user))
+        .route("/v1/rules/tables/{name}", put(put_table).patch(patch_table).delete(del_table))
+        .route("/v1/rules/queries/{id}", put(put_query).patch(patch_query).delete(del_query))
         .route("/v1/rules/quota", patch(patch_group).delete(del_group))
         .route("/v1/rules/quota/{user}", patch(patch_user).delete(del_user_quota))
+        .route("/v1/explain", post(explain))
         .route("/v1/flush", post(flush))
-        .layer(from_fn_with_state(app.clone(), auth))
-        .with_state(app)
+        .with_state(app.clone());
+    let all = match mode {
+        Mcp::Off => api,
+        _ => api.clone().merge(Router::new().route("/mcp", post(mcp::serve)).with_state(mcp::Inside(api))),
+    };
+    all.layer(from_fn_with_state(app, auth))
 }
 
-async fn auth(State(app): S, req: Request, next: Next) -> Response {
-    if let Some(t) = &app[0].cfg.admin.token {
+async fn auth(State(app): S, mut req: Request, next: Next) -> Response {
+    let cfg = &app[0].cfg.admin;
+    let mut access = Access::Full;
+    if let Some(t) = &cfg.token {
         let given = req
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
         // Compare hashes, so timing says nothing about the token.
-        if given.map(|g| blake3::hash(g.as_bytes())) != Some(blake3::hash(t.as_bytes())) {
-            return Fail(StatusCode::UNAUTHORIZED, "missing or wrong token".into()).into_response();
+        let is = |t: &str| given.map(|g| blake3::hash(g.as_bytes())) == Some(blake3::hash(t.as_bytes()));
+        if !is(t) {
+            if !cfg.read_token.as_ref().is_some_and(|t| is(t)) {
+                return Fail(StatusCode::UNAUTHORIZED, "missing or wrong token".into()).into_response();
+            }
+            access = Access::Read;
+            if req.method() != Method::GET && !["/mcp", "/v1/explain"].contains(&req.uri().path()) {
+                return Fail(StatusCode::FORBIDDEN, "this token does not allow changes".into()).into_response();
+            }
         }
     } else if req.headers().contains_key(header::ORIGIN) {
         // Without a token, do not let web pages in a local browser use the interface.
         return Fail(StatusCode::FORBIDDEN, "requests from browsers need a token".into()).into_response();
     }
+    if cfg.mcp == Mcp::Read {
+        access = Access::Read;
+    }
+    req.extensions_mut().insert(access);
     next.run(req).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskExplain {
+    sql: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    database: String,
+}
+/// Would the statement be cached? It is not run, and leaves no traces in the statistics.
+async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
+    let sc = crate::sql::scan(q.sql.as_bytes(), false);
+    let d = Digest::new(q.sql.as_bytes(), &sc);
+    let policy = a.policy.load();
+    let r = policy.decide(&q.user, &q.database, &d, sc.directive);
+    let known = a.reg.digests.get(&d.id).map(|k| k.row());
+    let mut v = json!({
+        "id": d.id_text,
+        "pattern": d.text,
+        "cached": r.is_ok(),
+        "tables": d.shape.tables.iter().map(|t| crate::policy::qualify(t, &q.database)).collect::<Vec<_>>(),
+    });
+    match r {
+        Ok(g) => {
+            v["ttl_ms"] = json!(g.ttl_ms);
+            v["because_of"] = json!(match g.source {
+                Source::Comment => "the comment in the query",
+                Source::Query => "the rule for this pattern",
+                Source::User => "the rule for the user",
+                Source::Table => "the rules for its tables",
+            });
+            v["refreshed_before_expiry"] = json!(g.prefetch.unwrap_or(a.cfg.prefetch.enabled));
+            let u = policy.rules.users.get(&q.user);
+            let shared = u.and_then(|u| u.group.as_ref());
+            v["results_shared_with"] = json!(
+                shared.map_or("nobody: every user has private results".into(), |g| format!("users of the group {g}"))
+            );
+            let t = u.and_then(|u| u.in_transaction).unwrap_or(a.cfg.cache.in_transaction);
+            v["in_a_transaction"] = json!(match t {
+                InTransaction::Never => "always asks the database, also with autocommit=0",
+                InTransaction::UntilWrite => "cached until the transaction writes",
+            });
+        }
+        Err(no) => {
+            v["reason"] = json!(no.name());
+            v["meaning"] = json!(report::why(&no.name()));
+            v["what_to_do"] = json!(report::remedy(&no.name()));
+        }
+    }
+    let mut notes = vec![];
+    if sc.directive.is_some_and(|d| d.ttl_ms.is_none() && !d.refresh && d.prefetch.is_none()) {
+        notes.push("The sqlcache comment has no time that can be understood. Example: /* sqlcache: ttl=30s */");
+    }
+    if d.shape.nondeterministic {
+        notes.push(
+            "It uses NOW(), RAND() or similar. Rules for tables or users do not cache it; a comment or a rule for the \
+             pattern does, and then the answer has the value from when it was stored.",
+        );
+    }
+    if q.user.is_empty() && policy.rules.users.values().any(|u| u.ttl.is_some()) {
+        notes.push("There are rules for users: say which user, the answer may differ.");
+    }
+    if q.database.is_empty() && d.shape.tables.iter().any(|t| !t.contains('.')) {
+        notes.push("Say which database: rules for tables need it.");
+    }
+    if !notes.is_empty() {
+        v["notes"] = json!(notes);
+    }
+    v["seen"] = known.map_or(Value::Null, |r| serde_json::to_value(row_report(r, &a)).unwrap_or_default());
+    if let Some(s) = v["seen"].as_object_mut() {
+        s.retain(|k, _| {
+            ["calls", "hit_pct", "avg_ms", "saved_ms", "would_hit_pct", "outdated_pct", "could_save_ms", "not_cached"]
+                .contains(&k.as_str())
+        });
+    }
+    Ok(Json(v))
 }
 
 /// Of one group; with several, a list.
@@ -377,10 +475,12 @@ struct Ask {
     limit: usize,
     /// Add up all proxies.
     all_nodes: bool,
+    /// In the text or the id.
+    search: String,
 }
 impl Default for Ask {
     fn default() -> Self {
-        Ask { sort: "load".into(), limit: 50, all_nodes: false }
+        Ask { sort: "load".into(), limit: 50, all_nodes: false, search: String::new() }
     }
 }
 
@@ -429,6 +529,8 @@ async fn queries(One(a): One, Query(q): Query<Ask>) -> Out {
         }
         rows = m.into_values().collect();
     }
+    let search = q.search.to_lowercase();
+    rows.retain(|r| r.id == search || r.text.to_lowercase().contains(&search));
     let mut out: Vec<Report> = rows.into_iter().map(|r| row_report(r, &a)).collect();
     let by: fn(&Report) -> f64 = match q.sort.as_str() {
         "load" => |r| r.row.c.backend_us as f64,
@@ -460,6 +562,46 @@ async fn del_user(One(a): One, Path(n): Path<String>) -> Out {
     change(&a, Change::User(n, None)).await
 }
 type Fields = Json<serde_json::Map<String, Value>>;
+/// The fields given replace those of `old`; null removes one.
+fn merged<T: Serialize + serde::de::DeserializeOwned>(
+    old: &Option<T>,
+    new: serde_json::Map<String, Value>,
+) -> Result<T> {
+    let mut v = old.as_ref().map(serde_json::to_value).transpose()?.unwrap_or(json!({}));
+    for (k, x) in new {
+        match (x, v.as_object_mut()) {
+            (Value::Null, Some(m)) => drop(m.remove(&k)),
+            (x, _) => v[k] = x,
+        }
+    }
+    Ok(serde_json::from_value(v)?)
+}
+/// Change what is given in a rule, and say what it was.
+async fn merge<T: Serialize + serde::de::DeserializeOwned>(
+    a: &App,
+    old: Option<T>,
+    new: serde_json::Map<String, Value>,
+    c: impl FnOnce(T) -> Change,
+) -> Out {
+    let now: T = merged(&old, new)?;
+    let v = json!({ "ok": true, "was": old, "now": now });
+    a.change(vec![c(now)]).await?;
+    Ok(Json(v))
+}
+async fn patch_user_rule(One(a): One, Path(n): Path<String>, Json(new): Fields) -> Out {
+    let old = a.policy.load().rules.users.get(&n).cloned();
+    merge(&a, old, new, |r| Change::User(n, Some(r))).await
+}
+async fn patch_table(One(a): One, Path(n): Path<String>, Json(new): Fields) -> Out {
+    let old = a.policy.load().rules.tables.get(&n).cloned();
+    merge(&a, old, new, |r| Change::Table(n, Some(r))).await
+}
+async fn patch_query(One(a): One, Path(n): Path<String>, Json(new): Fields) -> Out {
+    let old = a.policy.load().rules.queries.get(&n).cloned();
+    let note = note_for(&a, &n);
+    merge(&a, old, new, |r: QueryRule| Change::Query(n, Some(QueryRule { note: r.note.or(note), ..r }))).await
+}
+
 /// Change what is given. null = as configured.
 async fn patch_quota(a: &App, user: Option<String>, Json(new): Fields) -> Out {
     let rules = a.policy.load().rules.clone();
@@ -467,12 +609,7 @@ async fn patch_quota(a: &App, user: Option<String>, Json(new): Fields) -> Out {
         Some(u) => rules.user_quotas.get(u).cloned(),
         None => rules.quota,
     };
-    let mut v = serde_json::to_value(old.unwrap_or_default()).map_err(anyhow::Error::from)?;
-    for (k, x) in new {
-        v[k] = x;
-    }
-    let q: Quota = serde_json::from_value(v).map_err(anyhow::Error::from)?;
-    change(a, Change::Quota(user, Some(q).filter(|q| *q != Quota::default()))).await
+    merge(a, old, new, |q: Quota| Change::Quota(user, Some(q).filter(|q| *q != Quota::default()))).await
 }
 async fn patch_user(One(a): One, Path(u): Path<String>, new: Fields) -> Out {
     patch_quota(&a, Some(u), new).await
@@ -492,12 +629,13 @@ async fn put_table(One(a): One, Path(n): Path<String>, Json(r): Json<TableRule>)
 async fn del_table(One(a): One, Path(n): Path<String>) -> Out {
     change(&a, Change::Table(n, None)).await
 }
+/// So that people recognize the query in the rules.
+fn note_for(a: &App, id: &str) -> Option<String> {
+    let i = u64::from_str_radix(id, 16).ok()?;
+    a.reg.digests.get(&i).map(|d| d.text.chars().take(200).collect())
+}
 async fn put_query(One(a): One, Path(n): Path<String>, Json(mut r): Json<QueryRule>) -> Out {
-    if r.note.is_none() {
-        r.note = u64::from_str_radix(&n, 16)
-            .ok()
-            .and_then(|i| a.reg.digests.get(&i).map(|d| d.text.chars().take(200).collect()));
-    }
+    r.note = r.note.or_else(|| note_for(&a, &n));
     change(&a, Change::Query(n, Some(r))).await
 }
 async fn del_query(One(a): One, Path(n): Path<String>) -> Out {

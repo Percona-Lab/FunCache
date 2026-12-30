@@ -10,10 +10,26 @@ use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
+
+/// For a helpful message.
+static PORTS_USED: AtomicBool = AtomicBool::new(false);
+
+/// Choose the port when the destination is known. Otherwise a port could be used for one connection only, whatever
+/// its destination.
+fn port_when_connecting(s: &TcpSocket) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let (on, level, name): (libc::c_int, _, _) = (1, libc::SOL_IP, libc::IP_BIND_ADDRESS_NO_PORT);
+        libc::setsockopt(s.as_raw_fd(), level, name, (&raw const on).cast(), size_of::<libc::c_int>() as u32);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = s;
+}
 
 /// What the server says about itself before login.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +62,7 @@ pub struct Backend {
     pub servers: Arc<Topology>,
     idle: Mutex<Vec<Idle>>,
     pub connects: AtomicU64,
+    next_source: AtomicU64,
 }
 
 impl Backend {
@@ -66,6 +83,7 @@ impl Backend {
             servers,
             idle: Mutex::new(vec![]),
             connects: AtomicU64::new(0),
+            next_source: AtomicU64::new(0),
         })
     }
 
@@ -95,10 +113,38 @@ impl Backend {
         self.servers.primary(self.cfg.connect_timeout.get()).await
     }
 
+    /// Connect, from the local addresses in turn. Each has at most 64,000 ports for one server.
+    async fn dial(&self, to: &str) -> std::io::Result<TcpStream> {
+        use std::io::{Error, ErrorKind};
+        let used = |e: Error| {
+            PORTS_USED.fetch_or(e.kind() == ErrorKind::AddrNotAvailable, Relaxed);
+            e
+        };
+        if self.cfg.source.is_empty() {
+            return TcpStream::connect(to).await.map_err(used);
+        }
+        let mut last = Error::new(ErrorKind::AddrNotAvailable, "no address of the same kind in backend.source");
+        for a in tokio::net::lookup_host(to).await? {
+            let from: Vec<_> = self.cfg.source.iter().filter(|f| f.is_ipv4() == a.is_ipv4()).collect();
+            if from.is_empty() {
+                continue;
+            }
+            let from = *from[self.next_source.fetch_add(1, Relaxed) as usize % from.len()];
+            let s = if a.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+            port_when_connecting(&s);
+            s.bind((from, 0).into())?;
+            match s.connect(a).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = used(e),
+            }
+        }
+        Err(last)
+    }
+
     async fn greet(&self, s: &Server) -> Result<(Conn, u32, u8)> {
         let t = self.cfg.connect_timeout.get();
         let go = async {
-            let mut c = Conn::new(TcpStream::connect(&s.address).await?);
+            let mut c = Conn::new(self.dial(&s.address).await?);
             let (seq, p) = c.packet().await?;
             Ok::<_, std::io::Error>((c, seq, p))
         };
@@ -106,7 +152,10 @@ impl Backend {
             .await
             .map_err(|_| anyhow!("timeout"))
             .and_then(|r| Ok(r?))
-            .with_context(|| format!("connecting to {}", s.address))?;
+            .with_context(|| match PORTS_USED.swap(false, Relaxed) {
+                true => format!("connecting to {}: no local port is free; add addresses to backend.source", s.address),
+                false => format!("connecting to {}", s.address),
+            })?;
         self.connects.fetch_add(1, Relaxed);
         s.connects.fetch_add(1, Relaxed);
         if p.first() == Some(&0xff) {

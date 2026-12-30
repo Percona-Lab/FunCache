@@ -1,0 +1,74 @@
+---
+name: funcache-operations
+description: Install, configure and run the FunCache proxy for MySQL and MariaDB. Configuration file, monitoring user, replicas and failover, several databases (server groups), limits for users and groups, FoundationDB as shared cache, Prometheus and Grafana, large numbers of connections. Use when asked to set up or change a FunCache deployment.
+license: Apache-2.0
+metadata:
+  source: https://github.com/Percona-Lab/FunCache
+---
+
+# Running FunCache
+
+FunCache is experimental: tell people so before it goes in front of a production database.
+
+The settings with their defaults are in `funcache.example.toml` of the repository, or the MCP resource `funcache://docs/configuration`. Do not invent settings; FunCache
+does not start with unknown ones.
+
+## Set up
+
+1. Build it, or without FoundationDB: `cargo build --release --no-default-features`.
+2. The smallest configuration:
+
+   ```toml
+   listen = "0.0.0.0:3307"
+   [backend]
+   address = "db1:3306"
+   [policy]
+   file = "/var/lib/funcache/rules.toml"   # keeps rules without FoundationDB
+   ```
+3. `funcache serve -c funcache.toml`, then connect with the usual user and password: `mysql -h PROXY -P 3307 -u app -p`.
+4. Accounts limited to a host must allow the address of the proxy. FunCache stores no passwords of applications.
+5. Nothing is cached yet. Go on with the skill `funcache-tuning`.
+
+## Decisions
+
+| Question | Answer |
+|---|---|
+| Where to run it | Next to the application for the shortest way to the cache, or a few central ones that share more. Both work |
+| With FoundationDB? | With several proxies: they share results, rules and limits, and results survive a restart. With one proxy, local memory and a rules file are enough |
+| `cache.local_size` | As much as the results in use need, plus about 1 KB for each. `report` says if results had to be removed too early |
+| Replicas | List all servers in `backend.address`, give `[monitor]` an account, and set `[reads] listen` for a port that reads from replicas |
+| Several databases | One `[[group]]` each, with its own port. Rules, results and figures are separate |
+| Limits | None by default. Look at `funcache usage --since 7d` first; then `funcache set quota --user '*' --max-connections 100` |
+
+FunCache follows the primary. It never promotes a server: something else must do the failover. Clients connect again after it.
+
+## Protect the admin interface
+
+It listens on 127.0.0.1:3380 only. For any other address a token is required:
+
+```toml
+[admin]
+listen = "0.0.0.0:3380"
+token = "..."          # may change everything
+read_token = "..."     # may only look; for dashboards, and assistants that should not change anything
+mcp = "full"           # or "read", "off"
+```
+
+It speaks plain HTTP. Across untrusted networks, use a tunnel or a proxy with TLS in front. Do not put tokens into the repository of an application; use an environment variable.
+
+## Watch it
+
+- Prometheus: `GET /metrics`, dashboard in `contrib/grafana/funcache.json`.
+- Alert on: no primary server, FoundationDB not answering, shared cache full, queries waiting for a limit, database time saved near zero or negative.
+- After every change: `funcache report --since 10m`.
+
+## Many connections
+
+- Every client has a connection of its own to the server, active or not. The server must allow as many (`max_connections`), and pays for each:
+  MySQL 8.4 took about 360 KB for an idle one in a test. FunCache itself needs about 12 KB.
+- The proxy allows 10,000 clients by default: `max_connections`.
+- Above about 28,000 connections from one proxy, set `backend.source` to several local addresses.
+- Two open files per client. FunCache raises its limit as far as the system allows (`LimitNOFILE` in systemd).
+- `[pool]` reuses connections of clients that left. It helps applications that connect for every request, not those with many idle connections.
+
+More in `docs/connections.md` of the repository.
