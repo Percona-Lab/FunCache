@@ -4,6 +4,7 @@ use crate::cache::fdb::{Fdb, Got};
 use crate::cache::{Key, Local, Spec, Stored};
 use crate::config::Config;
 use crate::config::Quota;
+use crate::invalidate::Changes;
 use crate::limiter::{Limiter, Work};
 use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
@@ -140,6 +141,8 @@ pub struct App {
     pub node: String,
     pub started: u64,
     pub policy: ArcSwap<Policy>,
+    /// What happens to the tables in the database.
+    pub changes: Changes,
     pub reg: Registry,
     pub tenants: Tenants,
     /// Of the whole group.
@@ -184,6 +187,7 @@ impl App {
             node: common.node.clone(),
             started: common.started,
             policy: Default::default(),
+            changes: Changes::new(&cfg),
             local: ArcSwap::new(common.local.clone()),
             quota: Default::default(),
             tenants: Tenants::new(&cfg, state.clone()),
@@ -471,11 +475,11 @@ impl App {
         Ok(())
     }
 
-    /// Ask the shared tier. `wait_until` = how long to wait for another proxy that runs the query now.
+    /// Ask the shared tier for a result that is `good`. `wait_until` = how long to wait for another proxy that runs the query now.
     pub async fn acquire(
         self: &Arc<Self>,
         key: Key,
-        newer_than: u64,
+        good: impl Fn(&Stored) -> bool,
         ttl_ms: u64,
         wait_until: Option<Instant>,
     ) -> Acquired {
@@ -489,7 +493,7 @@ impl App {
                 return Acquired::Run(None);
             }
             let start = self.cfg.stats.timing.then(Instant::now);
-            let got = s.fdb.acquire(key, newer_than).await;
+            let got = s.fdb.acquire(key, &good).await;
             let t = self.reg.t();
             if let Some(start) = start {
                 if matches!(got, Ok(Got::Hit(_))) { &t.times.found } else { &t.times.missing }
@@ -631,6 +635,7 @@ impl Drop for Lease {
 /// Background work: follow rule changes, sweep the shared tier, publish statistics.
 pub fn start_tasks(app: &Arc<App>) {
     app.backend.start_monitoring();
+    crate::invalidate::start(app);
     if app.backend.servers.monitored() {
         tokio::spawn(app.clone().follow_servers());
     }

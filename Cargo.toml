@@ -31,6 +31,7 @@ postcard = { version = "1", features = ["use-std"] }
 quick_cache = "0.6"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"

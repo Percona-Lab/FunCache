@@ -33,7 +33,7 @@ class Server:
         net = [NET, "--ip", self.host] if MARIADB else ["host"]
         sh("docker", "run", "-d", "--name", self.name, "--network", *net, "--tmpfs", "/var/lib/mysql", *[x for e in env for x in ("-e", e)], IMAGE,
            f"--bind-address={self.host}", f"--port={self.port}", f"--server-id={n}", f"--report-host={self.host}", f"--report-port={self.port}",
-           "--log-bin=binlog", "--innodb-buffer-pool-size=64M", *(["--slave-net-timeout=4"] if MARIADB else []), *own, *args)
+           "--log-bin=binlog", *(["--binlog-format=ROW", "--log-slave-updates=ON"] if MARIADB else []), "--innodb-buffer-pool-size=64M", *(["--slave-net-timeout=4"] if MARIADB else []), *own, *args)
 
     @property
     def address(self):
@@ -133,6 +133,53 @@ def lost(c):
     return False
 
 
+INV = MON + '[invalidation]\nenabled = true\nuser = "binlog"\npassword = "log-pw"\n[reads]\nlisten = READS\n'
+READER = ["create user binlog@'%' identified by 'log-pw'", "grant select, show view, replication slave, " + ("binlog monitor" if MARIADB else "replication client") + " on *.* to binlog@'%'"]
+SQL = "/* sqlcache: ttl=10m, prefetch=off */ select v from inv"
+
+
+class Follower:
+    """A proxy that ends results when their data changes. Its servers change under it."""
+    def __init__(self, address):
+        self.P = Proxy("follower", f'[backend]\naddress = "{address}"\n{INV}')
+        self.n = 0
+        self.working()
+
+    def state(self):
+        return json.loads(self.P.ctl("changes", "--json"))[0]
+
+    def working(self, limit=20):
+        return wait(lambda: self.state()["working"], limit, "changes are followed: " + self.P.ctl("changes"))
+
+    def write(self, to):
+        self.n += 1
+        to.run("create table if not exists test1.inv (id int primary key, v int)", f"replace into test1.inv values (1, {self.n})")
+
+    def hits(self):
+        t = json.loads(self.P.ctl("status"))["totals"]
+        return t["hit_local"]
+
+    def check(self, to, reads=True, limit=5):
+        """Everybody sees what is written now, and then it comes from the cache again."""
+        for port in (False, True) if reads else (False,):
+            c = self.P.connect(port)
+            for _ in range(3):
+                self.write(to)
+                wait(lambda: one(c, SQL) == self.n, limit, f"change {self.n} seen, reads={port}")
+            h = self.hits()
+            wait(lambda: (one(c, SQL), self.hits() > h + 5)[1], 10, "cached again")
+            eq(one(c, SQL), self.n, "result")
+            c.close()
+
+    def after_switch(self, to, before):
+        """A result from before the switch, and a change that was made while nobody was looking."""
+        c = self.P.connect()
+        wait(lambda: one(c, SQL) == before, 10, "change during the switch")
+        c.close()
+        self.working()
+        self.check(to, reads=False)
+
+
 def say(s):
     print(f"ok    {KIND}: {s} ({time.time() - T0:.0f} s)", flush=True)
 
@@ -177,6 +224,11 @@ def classic():
     eq(sorted(one(x, "select @@port") - BASE for x in many), [2, 2, 2, 3, 3, 3], "sessions on replicas")
     [x.close() for x in many]
     say("found all servers, sessions spread over the replicas")
+    a.run(*READER)
+    F = Follower(a.address)
+    F.check(a)
+    eq(len(F.P.servers()), 3, "a proxy that reads the log is not a server")
+    say("results end when data changes, also those read from replicas")
 
     # Lag: results from a replica that is 3 s behind, kept for 5 s, must never be older than 5 s.
     P.ctl("set", "user", "app", "--ttl", "5s")
@@ -236,12 +288,26 @@ def classic():
     wait(lambda: P.roles() == (1, [2, 3]), 10, "replicas are back")
     say("without a replica: primary, or refused, as configured")
 
+    # A replica 2 s behind must not bring old data back.
+    b.run("stop replica sql_thread", "change replication source to source_delay=2", "start replica sql_thread")
+    c.run("stop replica sql_thread", "change replication source to source_delay=2", "start replica sql_thread")
+    F.write(a); x = F.P.connect(True); end = time.time() + 1.5
+    while time.time() < end:
+        one(x, SQL); time.sleep(0.02)
+    wait(lambda: one(x, SQL) == F.n, 6, "change seen through a slow replica")
+    y = F.P.connect(); eq((one(y, SQL), one(x, SQL)), (F.n, F.n), "new data on both ports")
+    b.run("stop replica sql_thread", "change replication source to source_delay=0", "start replica sql_thread")
+    c.run("stop replica sql_thread", "change replication source to source_delay=0", "start replica sql_thread")
+    F.check(a)
+    say("replicas behind the primary: no result from before a change stays")
+
     # Planned switch to b. Idle sessions end; a transaction may finish.
     idle, trx = P.connect(), P.connect()
     one(idle, "select 1")
     trx.query("start transaction"); one(trx, "select count(*) from t")
     b.run("stop replica", "reset replica all", "set global read_only=0")
     follow(a, b); follow(c, b)
+    F.write(b)
     took = wait(lambda: P.roles() == (2, [1, 3]), 10, "roles after the switch")
     wait(lambda: lost(idle), 3, "idle session ends")
     eq(one(trx, "select @@port"), a.port, "transaction goes on")
@@ -250,6 +316,9 @@ def classic():
     eq(P.where(), 2, "new sessions")
     P.connect().query("insert into t values (100, 1)")
     say(f"planned switch followed after {took:.1f} s")
+    F.after_switch(b, F.n)
+    assert "from now on" not in open(F.P.log).read().split("from now on", 1)[1], "the position should be valid on the new primary"
+    say("changes are followed on the new primary, without a gap")
 
     # The primary hangs, somebody promotes c. Until then nothing is a primary: no guess.
     stuck = P.connect()
@@ -272,6 +341,7 @@ def classic():
     eq(P.where(), 3, "new sessions")
     th.join()
     assert end[0][0] in (2006, 2013), end
+    F.write(c); F.after_switch(c, F.n)
     say(f"failover followed; a query on the hanging primary was ended after {end[0][1]:.0f} s")
 
     # The old primary returns, still writable. It must not be used: the one with a replica wins.
@@ -316,6 +386,9 @@ def mariadb():
     wait(lambda: P.roles() == (1, [2, 3]), 10, "roles")
     eq((P.where(), sorted({P.where(True) for _ in range(8)})[0] in (2, 3)), (1, True), "sessions")
     say("found all servers")
+    a.run(*READER)
+    F = Follower(a.address); F.check(a)
+    say("results end when data changes, also those read from replicas")
     b.run("stop slave", "change master to master_delay=60", "start slave")
     for i in range(12):
         a.run(f"insert into test1.t values ({i}, 0)"); time.sleep(0.5)
@@ -327,8 +400,11 @@ def mariadb():
     wait(lambda: P.roles()[0] is None, 10, "primary missing is noticed")
     c.run("stop slave", "reset slave all", "set global read_only=0")
     took = wait(lambda: P.roles()[0] == 3, 10, "promoted replica")
+    F.write(c)
     follow(b, c)
     wait(lambda: P.roles() == (3, [2]), 10, "roles after the failover")
+    F.after_switch(c, F.n)
+    say("changes are followed on the new primary: " + ("started anew" if open(F.P.log).read().count("from now on") > 1 else "without a gap"))
     P.connect().query("insert into t values (100, 1)")
     say(f"failover followed {took:.1f} s after the promotion")
 
@@ -356,6 +432,9 @@ def group():
     wait(lambda: P.roles() == (1, [2, 3]), 10, "roles")
     eq((P.where(), sorted(P.where(True) for _ in range(2))[0] in (2, 3)), (1, True), "sessions")
     say("found all members and the primary")
+    a.run(*READER)
+    F = Follower(a.address); F.check(a)
+    say("results end when data changes, also those read from other members")
     # A planned change of the primary.
     idle = P.connect(); one(idle, "select 1")
     uuid = s[1].run("select @@server_uuid")[0][0]
@@ -363,6 +442,7 @@ def group():
     took = wait(lambda: P.roles() == (2, [1, 3]), 10, "roles after the change")
     wait(lambda: lost(idle), 3, "idle session ends")
     P.connect().query("insert into t values (100, 1)")
+    F.write(s[1]); F.after_switch(s[1], F.n)
     say(f"planned change followed after {took:.1f} s")
     # The primary dies; the group elects another one by itself.
     t = time.time()
@@ -376,6 +456,7 @@ def group():
     took = time.time() - t
     p, r = P.roles()
     assert p in (1, 3) and r == [4 - p], (p, r)
+    F.write(s[p - 1]); F.after_switch(s[p - 1], F.n)
     say(f"crash of the primary: writes through the proxy again after {took:.1f} s")
     # One of the remaining two dies: no majority, so no primary and no reads from an isolated member.
     sh("docker", "kill", s[p - 1].name)
@@ -387,7 +468,7 @@ def galera():
     lib = "--wsrep-provider=/usr/lib/galera/libgalera_smm.so"
     s = []
     for n in (1, 2, 3):
-        s.append(Server(n, "--wsrep-on=ON", lib, "--binlog-format=ROW", "--innodb-autoinc-lock-mode=2", "--wsrep-cluster-name=fctopo",
+        s.append(Server(n, "--wsrep-on=ON", lib, "--innodb-autoinc-lock-mode=2", "--wsrep-cluster-name=fctopo",
                         "--wsrep-cluster-address=gcomm://" + ("" if n == 1 else s[0].name),
                         f"--wsrep-node-name=n{n}", f"--wsrep-node-incoming-address={SUBNET}.{10 + n}:{BASE + n}", "--wsrep-sst-method=rsync"))
         s[-1].ready()
@@ -400,6 +481,9 @@ def galera():
     wait(lambda: P.roles() == (1, [2, 3]), 10, "roles")
     eq((P.where(), {P.where(True) for _ in range(6)} <= {2, 3}), (1, True), "sessions")
     say("found all nodes; all writes go to one")
+    s[0].run(*READER)
+    F = Follower(s[0].address); F.check(s[0]); F.check(s[2])
+    say("results end when data changes, on whatever node")
     # A node that is taken out for maintenance.
     s[1].run("set global wsrep_desync=ON")
     wait(lambda: P.roles() == (1, [3]), 10, "desynced node not used")
@@ -415,6 +499,8 @@ def galera():
 
     wait(write, 40, "writes work again")
     say(f"crash of the node in use: writes through the proxy again after {time.time() - t:.1f} s")
+    F.write(s[2]); F.after_switch(s[2], F.n)
+    say("changes are followed on another node")
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

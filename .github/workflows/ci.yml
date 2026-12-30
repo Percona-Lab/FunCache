@@ -29,7 +29,7 @@ jobs:
       - name: Database
         run: |
           docker run -d --name db -p 3306:3306 -e MYSQL_ROOT_PASSWORD=pw -e MARIADB_ROOT_PASSWORD=pw ${{ matrix.db }} \
-            ${{ startsWith(matrix.db, 'mariadb') && '--plugin-load-add=auth_ed25519' || (matrix.db == 'mysql:8.4' && '--mysql-native-password=ON' || '') }}
+            ${{ startsWith(matrix.db, 'mariadb') && '--plugin-load-add=auth_ed25519 --log-bin --binlog-format=ROW' || (matrix.db == 'mysql:8.4' && '--mysql-native-password=ON' || '') }}
           pip install --break-system-packages pymysql mysql-connector-python cryptography pynacl
           for i in $(seq 60); do python3 -c "import pymysql; pymysql.connect(host='127.0.0.1',user='root',password='pw')" 2>/dev/null && break; sleep 2; done
       - run: cargo fmt --check

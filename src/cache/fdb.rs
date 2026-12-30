@@ -8,9 +8,11 @@
 //!   s/v                    version, watched by all proxies
 //!   s/u/{g,u/<user>}       saved request units     s/t/<node>  its connections by user
 //!   s/h/<hour><user>       usage: sums; s/m/{s,c}/<hour><user>: highest shared size and connections
+//!   s/i/...                changes in the database, see `follow` and `announce`
 //!   s/n/<node>             proxies      s/q/<node>/<digest> their statistics
 
 use super::{Key, Stored};
+use crate::invalidate::News;
 use crate::limiter::{Rate, Savings};
 use crate::policy::{Change, Flushes, Rules};
 use crate::usage::{Hours, Used};
@@ -41,7 +43,7 @@ mod stub {
         pub fn open(_: &str, _: &str, _: u64, _: u64) -> Result<Self> {
             anyhow::bail!("this binary was built without FoundationDB support")
         }
-        pub async fn acquire(&self, _: Key, _: u64) -> Result<Got> {
+        pub async fn acquire(&self, _: Key, _: impl Fn(&Stored) -> bool) -> Result<Got> {
             match *self {}
         }
         pub async fn renew(&self, _: Key) -> Result<()> {
@@ -99,6 +101,18 @@ mod stub {
             match *self {}
         }
         pub async fn forget_node(&self, _: &str) -> Result<()> {
+            match *self {}
+        }
+        pub async fn lead(&self) -> Result<bool> {
+            match *self {}
+        }
+        pub async fn reader_place(&self) -> Result<Option<Vec<u8>>> {
+            match *self {}
+        }
+        pub async fn announce(&self, _: &[String], _: Option<&[u8]>, _: &[u8]) -> Result<bool> {
+            match *self {}
+        }
+        pub async fn follow(&self, _: u64) -> Result<(News, Changed)> {
             match *self {}
         }
     }
@@ -223,7 +237,7 @@ mod real {
 
         /// Fetch the result with as little work as possible: most results fit into one value, and the lease does not
         /// matter if there is one. May overlook a result stored in the last moment.
-        async fn look(&self, key: Key, newer_than: u64) -> R<Option<Stored>> {
+        async fn look(&self, key: Key, good: impl Fn(&Stored) -> bool) -> R<Option<Stored>> {
             let tr = self.trx()?;
             tr.set_option(O::CausalReadRisky)?;
             let Some(first) = tr.get(&self.chunk(key, 0), true).await? else { return Ok(None) };
@@ -232,13 +246,13 @@ mod real {
                 rows = self.range(&tr, self.chunk(key, 1), self.chunk(key, u16::MAX), 0).await?;
             }
             let all = std::iter::once(first.to_vec()).chain(rows.into_iter().map(|r| r.1));
-            Ok(decode(all).filter(|s| s.expires > now_ms() && s.created > newer_than))
+            Ok(decode(all).filter(|s| s.expires > now_ms() && good(s)))
         }
 
-        /// Fetch the result, or become the one who produces it. Results created up to `newer_than` are ignored.
-        pub async fn acquire(&self, key: Key, newer_than: u64) -> Result<Got> {
+        /// Fetch the result, or become the one who produces it. Results that are not `good` are ignored.
+        pub async fn acquire(&self, key: Key, good: impl Fn(&Stored) -> bool) -> Result<Got> {
             // Errors are handled by the full version below.
-            if let Ok(Some(s)) = self.look(key, newer_than).await {
+            if let Ok(Some(s)) = self.look(key, &good).await {
                 return Ok(Got::Hit(s));
             }
             let lease = self.lease(key);
@@ -253,7 +267,7 @@ mod real {
                 // The lease is read with conflict checking, so only one proxy can take it.
                 let (rows, held) = tokio::try_join!(self.range(&tr, b, e, 0), async { tr.get(&lease, false).await })?;
                 let now = now_ms();
-                match decode(rows.into_iter().map(|r| r.1)).filter(|s| s.expires > now && s.created > newer_than) {
+                match decode(rows.into_iter().map(|r| r.1)).filter(|s| s.expires > now && good(s)) {
                     Some(s) => Ok(Step::Hit(s)),
                     None => {
                         let live = held.as_deref().is_some_and(|v| {
@@ -336,7 +350,7 @@ mod real {
             let body = lz4_flex::compress_prepend_size(&s.wire);
             let lz = body.len() < s.wire.len();
             let mut v = Vec::with_capacity(head.len() + body.len() + 5);
-            v.push(1 + lz as u8);
+            v.push(3 + lz as u8);
             v.extend_from_slice(&(head.len() as u16).to_be_bytes());
             v.extend_from_slice(&head);
             v.extend_from_slice(if lz { &body } else { &s.wire });
@@ -576,6 +590,90 @@ mod real {
             })
         }
 
+        /// Become, or stay, the one who reads the binary log.
+        pub async fn lead(&self) -> Result<bool> {
+            let k = self.k("s/i/lead", b"");
+            retry!(self, tr, {
+                let held = tr.get(&k, false).await?;
+                let other = held.as_deref().is_some_and(|v| {
+                    v.len() == 16
+                        && v[..8] != self.node.to_be_bytes()
+                        && u64::from_be_bytes(v[8..].try_into().unwrap()) > now_ms()
+                });
+                if !other {
+                    tr.set(&k, &self.lease_value());
+                }
+                Ok(!other)
+            })
+        }
+        /// Up to where the binary log has been read, as stored by `announce`.
+        pub async fn reader_place(&self) -> Result<Option<Vec<u8>>> {
+            let k = self.k("s/i/p", b"");
+            retry!(self, tr, Ok(tr.get(&k, false).await?.map(|v| v.to_vec())))
+        }
+        /// A batch of changes: these tables, or `*` for everything. False if another proxy reads the log now.
+        ///
+        /// Keys: `s/i/v` number of the last batch, `s/i/l/<number>` its tables, `s/i/t/<table>` number of the last
+        /// change, `s/i/p` position in the binary log, `s/i/b` sign of life.
+        pub async fn announce(&self, tables: &[String], place: Option<&[u8]>, beat: &[u8]) -> Result<bool> {
+            let (vkey, lead) = (self.k("s/i/v", b""), self.k("s/i/lead", b""));
+            let list = postcard::to_stdvec(tables)?;
+            retry!(self, tr, {
+                if !tr.get(&lead, false).await?.is_some_and(|v| v[..8.min(v.len())] == self.node.to_be_bytes()) {
+                    return Ok(false);
+                }
+                if !tables.is_empty() {
+                    // Never a number that was used before, even if all keys have been removed.
+                    let seq = tr.get(&vkey, false).await?.map_or(now_ms(), |v| number(&v)) + 1;
+                    if tables.iter().any(|t| t == crate::invalidate::ALL) {
+                        tr.clear_range(&self.k("s/i/t/", b""), &self.k("s/i/t0", b""));
+                    }
+                    for t in tables {
+                        tr.set(&self.k("s/i/t/", t.as_bytes()), &seq.to_be_bytes());
+                    }
+                    tr.set(&self.k("s/i/l/", &seq.to_be_bytes()), &list);
+                    let old = (seq - LOG.min(seq)).to_be_bytes();
+                    tr.clear_range(&self.k("s/i/l/", b""), &self.k("s/i/l/", &old));
+                    tr.set(&vkey, &seq.to_be_bytes());
+                }
+                if let Some(p) = place {
+                    tr.set(&self.k("s/i/p", b""), p);
+                }
+                tr.set(&self.k("s/i/b", b""), beat);
+                Ok(true)
+            })
+        }
+        /// The changes after this number. The returned future resolves when there are more.
+        pub async fn follow(&self, since: u64) -> Result<(News, Changed)> {
+            let (vkey, bkey) = (self.k("s/i/v", b""), self.k("s/i/b", b""));
+            retry!(self, tr, {
+                let (seq, beat) =
+                    tokio::try_join!(async { tr.get(&vkey, true).await }, async { tr.get(&bkey, true).await })?;
+                let seq = seq.map_or(0, |v| number(&v));
+                let after = |n: u64| self.k("s/i/l/", &n.to_be_bytes());
+                let mut marks = vec![];
+                if since > 0 && since < seq && seq - since < LOG {
+                    let rows = self.range(&tr, after(since + 1), after(seq + 1), 0).await?;
+                    let one = |(k, v): &(Vec<u8>, Vec<u8>)| (number(&k[k.len() - 8..]), postcard::from_bytes(v).ok());
+                    marks = rows.iter().map(one).filter_map(|(n, t)| Some((n, t?))).collect();
+                }
+                // Too far behind for the list of batches.
+                if since != seq && marks.len() as u64 != seq.wrapping_sub(since) {
+                    let base = self.k("s/i/t/", b"");
+                    let rows = self.range(&tr, base.clone(), self.k("s/i/t0", b""), 0).await?;
+                    let name = |k: &[u8]| String::from_utf8_lossy(&k[base.len()..]).into_owned();
+                    marks = rows.iter().map(|(k, v)| (number(v), vec![name(k)])).collect();
+                }
+                let w = tr.watch(&vkey);
+                let w: Changed = Box::pin(async move {
+                    if w.await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                });
+                Ok((News { seq, marks, beat: beat.map(|b| b.to_vec()) }, w))
+            })
+        }
+
         pub async fn publish(&self, node: &str, info: Vec<u8>, stats: Vec<(String, Vec<u8>)>) -> Result<()> {
             retry!(self, tr, {
                 tr.set(&self.k("s/n/", node.as_bytes()), &info);
@@ -608,11 +706,18 @@ mod real {
         }
     }
 
+    /// So many batches of changes are kept.
+    const LOG: u64 = 5_000;
+    fn number(v: &[u8]) -> u64 {
+        v.try_into().map_or(0, u64::from_be_bytes)
+    }
+
     /// (header, compressed, offset of the body)
     fn header(v: &[u8]) -> Option<(Stored, bool, usize)> {
         let lz = match v.first()? {
-            1 => false,
-            2 => true,
+            // 1 and 2 were used by versions without `Stored::pos`.
+            3 => false,
+            4 => true,
             _ => return None,
         };
         let n = u16::from_be_bytes([*v.get(1)?, *v.get(2)?]) as usize;

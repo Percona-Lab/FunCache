@@ -552,6 +552,7 @@ def read_your_writes(P):
     q(c, "update ryw set a='new' where id=1")
     eq(one(o, s), "row 1", "others may see the old value within the TTL")
     eq(one(c, s), "new", "the writer sees its write")
+    time.sleep(0.05)  # the writer has its answer a moment before the result is in the cache
     eq(one(o, s), "new", "and refreshed it for all")
     # In a transaction, other sessions must not get a result from before the commit once it is committed.
     q(c, "begin"); q(c, "update ryw set a='trx' where id=1")
@@ -1465,7 +1466,12 @@ def token_that_only_reads(P):
 def many_connections_settings(P):
     """Addresses for connections to the server, and the number of open files."""
     cs = [P.connect() for _ in range(6)]
-    mine = {os.stat(f"/proc/{P.p.pid}/fd/{f}").st_ino for f in os.listdir(f"/proc/{P.p.pid}/fd")}
+    mine = set()
+    for f in os.listdir(f"/proc/{P.p.pid}/fd"):
+        try:
+            mine.add(os.stat(f"/proc/{P.p.pid}/fd/{f}").st_ino)
+        except FileNotFoundError:
+            pass  # closed in the meantime
     used = {}
     for l in open("/proc/net/tcp").readlines()[1:]:
         f = l.split()
@@ -1481,6 +1487,281 @@ def many_connections_settings(P):
     eq(soft, hard, "open files")
 
 
+# ---------------------------------------------------------------- changes in the database
+
+def keeps(c, s, what, tries=8, gap=0.4):
+    """The answer comes from the cache. Other tests change tables of their own, and sometimes that counts for all."""
+    for _ in range(tries):
+        a = one(c, s); time.sleep(gap)
+        if one(c, s) == a:
+            return a
+    raise AssertionError(f"{what}: not cached")
+
+
+def renewed(c, s, a, what):
+    until(lambda: one(c, s) != a, f"{what}: still the old result", 4)
+
+
+def working(P, limit=15):
+    until(lambda: json.loads(P.ctl("changes", "--json"))[0]["working"], "changes are not followed: " + P.ctl("changes"), limit)
+
+
+def cached_view(tables, name):
+    r = direct(db=DB)
+    q(r, f"create view {name} as select (select uuid()) u, {', '.join(f'(select count(*) from {t}) as n{i}' for i, t in enumerate(tables))}")
+    r.close()
+    return f"/* sqlcache: ttl=5m, prefetch=off */ select u from {name}"
+
+
+def follow_changes(P, n):
+    working(P)
+    r, c = direct(db=DB), P.connect()
+    for t in ("a", "b", "other"):
+        q(r, f"create table {n}{t} (id int primary key, x int) engine=innodb")
+        q(r, f"insert into {n}{t} values (1,1),(2,2),(3,3)")
+    q(r, f"create table {n}child (id int primary key, p int, foreign key (p) references {n}a (id) on delete cascade)")
+    q(r, f"insert into {n}child values (1,1),(2,3)")
+    q(r, f"create table {n}log (id int auto_increment primary key, x int)")
+    q(r, f"create trigger {n}trg after insert on {n}b for each row insert into {n}log (x) values (new.x)")
+    a, b, child, log = (cached_view([n + t], f"{n}v_{t}") for t in ("a", "b", "child", "log"))
+    both = cached_view([n + "a", n + "b"], f"{n}v_both")
+    q(r, f"create view {n}outer as select * from {n}v_a")
+    outer = f"/* sqlcache: ttl=5m, prefetch=off */ select u from {n}outer"
+    direct_ = f"/* sqlcache: ttl=5m, prefetch=off */ select (select u from {n}v_other) from {n}a limit 1"
+    cached_view([n + "other"], f"{n}v_other")
+    time.sleep(1)
+
+    def go(what, change, *queries, stays=()):
+        old = [keeps(c, s, what) for s in queries]
+        kept = [keeps(c, s, what) for s in stays]
+        change()
+        for s, o in zip(queries, old):
+            renewed(c, s, o, what)
+        time.sleep(0.3)
+        for s, k in zip(stays, kept):
+            if one(c, s) != k:
+                keeps(c, s, what + ", other tables")
+
+    go("insert", lambda: q(r, f"insert into {n}a values (10,1)"), a, both, outer, direct_, stays=(log,))
+    go("update", lambda: q(r, f"update {n}a set x=x+1 where id=2"), a, both)
+    go("trigger", lambda: q(r, f"insert into {n}b values (11,1)"), b, log, both, stays=(a,))
+    go("foreign key", lambda: q(r, f"delete from {n}a where id=1"), a, child, stays=(b,))
+    go("truncate", lambda: q(r, f"truncate table {n}log"), log)
+    go("alter", lambda: q(r, f"alter table {n}other add y int"), direct_)
+
+    def swap():
+        q(r, f"create table {n}new like {n}b"); q(r, f"rename table {n}b to {n}old, {n}new to {n}b")
+    go("rename", swap, b)
+
+    def batch():
+        q(r, "begin"); q(r, f"update {n}a set x=0"); q(r, f"insert into {n}log (x) values (5)"); q(r, "commit")
+    go("transaction", batch, a, log)
+
+    def xa():
+        for s in ("start", "end", "prepare", "commit"):
+            q(r, f"xa {s} '{n}'")
+            if s == "start":
+                q(r, f"update {n}a set x=7")
+    go("two-phase commit", xa, a)
+    q(r, f"set {'' if MARIADB else 'session '}binlog_format=statement")
+    go("statement in the log", lambda: q(r, f"update {n}a set x=8"), a)
+    q(r, "set binlog_format=row")
+    if not MARIADB:
+        q(r, "set session binlog_transaction_compression=on")
+        go("compressed", lambda: q(r, f"update {n}a set x=x+1"), a)
+
+    # Not committed, or without any change: nothing happens.
+    k = keeps(c, a, "rollback")
+    q(r, "begin"); q(r, f"update {n}a set x=99"); q(r, "rollback"); q(r, f"update {n}a set x=x where id=2")
+    time.sleep(0.5)
+    if one(c, a) != k:
+        keeps(c, a, "rollback")
+    # Prepared statements.
+    pc = P.connector(); p = pc.cursor(prepared=True)
+    def run():
+        p.execute(a, ()); return p.fetchall()[0][0]
+    until(lambda: run() == run(), "prepared statement not cached", 3)
+    old = run()
+    q(r, f"update {n}a set x=x+1")
+    until(lambda: run() != old, "prepared statement: still the old result", 4)
+    return f"{P.totals()['changed']} results given up"
+
+
+@test("inv")
+def changes_with_local_cache(P):
+    return follow_changes(P, "il_")
+
+
+@test("inv1", "inv2")
+def changes_with_shared_cache(A, B):
+    note = follow_changes(A, "is_")
+    working(B)
+    # Both know, whoever reads the log.
+    r, a, b = direct(db=DB), A.connect(), B.connect()
+    s = "/* sqlcache: ttl=5m, prefetch=off */ select u from is_v_a"
+    for _ in range(3):
+        old = keeps(a, s, "first proxy")
+        until(lambda: one(b, s) == one(a, s), "the second proxy should find the result", 3)
+        old = one(a, s)
+        q(r, "update is_a set x=x+1")
+        renewed(b, s, old, "second proxy"); renewed(a, s, old, "first proxy")
+    readers = {json.loads(P.ctl("changes", "--json"))[0]["read_by_proxy"] for P in (A, B)}
+    eq(len(readers), 1, "one proxy reads the log")
+    return note
+
+
+@test("inv")
+def minimum_ttl(P):
+    working(P)
+    t = table("mint"); r, c = direct(db=DB), P.connect()
+    s = f"/* sqlcache: ttl=5m, min_ttl=2s, prefetch=off */ select u from {t} where id=1"
+    a = one(c, s); t0 = time.time()
+    n = 0
+    while time.time() - t0 < 1.7:
+        q(r, "update mint set a=uuid() where id=1"); n += 1
+        eq(one(c, s), a, "young enough"); time.sleep(0.1)
+    time.sleep(0.5)
+    ne(one(c, s), a, "too old now")
+    # The session's own writes always count.
+    own = "/* sqlcache: ttl=5m, min_ttl=1m, prefetch=off */ select uuid() from mint where id=1"
+    a = keeps(c, own, "own write")
+    q(c, "update mint set a='mine' where id=1")
+    ne(one(c, own), a, "own write")
+    # Without changes, the result stays after the minimum.
+    time.sleep(2.5); one(c, s); a = keeps(c, s, "after the minimum"); time.sleep(2.3); eq(one(c, s), a)
+    # By rules.
+    sql = f"select u from {t} where id=2"
+    id_ = json.loads(tool(P, "explain_query", sql=sql, user="app", database=DB))["id"]
+    P.ctl("set", "query", id_, "--ttl", "5m", "--prefetch", "false")
+    e = json.loads(tool(P, "explain_query", sql=sql, user="app", database=DB))
+    eq((e["min_ttl_ms"], e["ends_early"]), (0, "when one of its tables changes"))
+    done = tool(P, "set_query_rule", id=id_, min_ttl="10m")
+    assert '"min_ttl":"600s"' in done and '"ttl":"300s"' in done, done
+    a = one(c, sql); q(r, "update mint set a='x'"); time.sleep(0.6); eq(one(c, sql), a, "minimum from the rule")
+    P.ctl("set", "query", id_, "--ttl", "5m", "--prefetch", "false")
+    until(lambda: one(c, sql) != a, "the rule has no minimum any more", 3)
+    P.ctl("set", "table", f"{DB}.{t}", "--ttl", "5m", "--min-ttl", "0", "--hard")
+    a = keeps(c, s, "limit of the table"); q(r, "update mint set a='y'"); renewed(c, s, a, "limit of the table")
+    text = P.ctl("changes")
+    assert "Changes are followed" in text and f"{DB}.mint" in text, text
+    assert "asked again because of changes" in P.ctl("report"), P.ctl("report")
+    m = metrics(P)
+    assert m['funcache_changes_followed{db_cluster="inv"}'] == 1 and m['funcache_changed_total{db_cluster="inv"}'] > 0
+
+
+@test("invfast")
+def prefetch_at_the_minimum_ttl(P):
+    """Data that changes all the time: refreshed when the minimum TTL ends, so that nobody waits."""
+    working(P)
+    v = table("minp", rows=1, slow=0.2); r = direct(db=DB)
+    s = f"/* sqlcache: ttl=5m, min_ttl=1s */ select u from {v}"
+    cs = [P.connect() for _ in range(6)]
+    for c in cs:
+        one(c, s)
+    ids, slow, end = set(), [], time.time() + 6
+    def go(i):
+        while time.time() < end:
+            if i == 0:
+                q(r, "update minp set a=uuid()"); time.sleep(0.05); continue
+            t = time.time(); ids.add(one(cs[i], s))
+            if time.time() - t > 0.15:
+                slow.append(time.time() - end)
+            time.sleep(0.02)
+    parallel(5, go)
+    assert 5 <= len(ids) <= 10, f"{len(ids)} executions"
+    assert len(slow) <= 4, slow
+
+
+@test("inv")
+def prefetch_not_too_early_for_changes(P):
+    """Many writers and readers at once: when the writing ends, no old result may be left in the cache."""
+    working(P)
+    r = direct(db=DB)
+    q(r, "create table race (id int primary key, n int)"); q(r, "insert into race select 1,0 union select 2,0 union select 3,0")
+    cs, ws = [P.connect() for _ in range(6)], [direct(db=DB) for _ in range(2)]
+    s = "/* sqlcache: ttl=5m, prefetch=off */ select n from race where id=%d"
+    for round_ in range(15):
+        end = time.time() + 0.3
+        def go(i):
+            while time.time() < end:
+                k = random.randint(1, 3)
+                if i < 2:
+                    q(ws[i], f"update race set n=n+1 where id={k}"); time.sleep(random.random() / 50)
+                else:
+                    one(cs[i - 2], s % k)
+        parallel(8, go)
+        time.sleep(0.6)
+        for k in (1, 2, 3):
+            eq(one(cs[0], s % k), one(r, f"select n from race where id={k}"), f"round {round_}")
+
+
+@test("invbad")
+def changes_not_known(P):
+    """Without the privilege, results are used for a short time, and operators can see why."""
+    t = table("nk"); c = P.connect(); r = direct()
+    s = f"/* sqlcache: ttl=5m, prefetch=off */ select u from {t} where id=1"
+    a = one(c, s); eq(one(c, s), a); time.sleep(1.2); ne(one(c, s), a, "older than fallback_ttl")
+    until(lambda: "PROBLEM: changes are not known" in P.ctl("changes") and "denied" in P.ctl("changes"), "no reason given: " + P.ctl("changes"), 5)
+    assert "PROBLEM: changes in the database are not known" in tool(P, "overview")
+    q(r, f"grant replication slave, {'binlog monitor' if MARIADB else 'replication client'} on *.* to nobinlog@'%'")
+    until(lambda: "GRANT SELECT" in P.ctl("changes"), "views are hidden: " + P.ctl("changes"), 5)
+    q(r, "grant select on *.* to nobinlog@'%'")
+    working(P)
+    # It may not see what the view reads, so writes of all other tests count until they pause for a moment.
+    a = keeps(c, s, "followed now", tries=200, gap=0.1)
+    assert "views: the account may not see" in P.ctl("changes")
+    q(direct(db=DB), "create table nk_other (id int)")
+    renewed(c, s, a, "view of unknown content")
+
+
+@test("inv3", "inv4")
+def proxy_crash_while_reading_changes(A, B):
+    working(A); working(B)
+    who = json.loads(A.ctl("changes", "--json"))[0]["read_by_proxy"]
+    dies, stays = (A, B) if json.loads(A.ctl("status"))["node"] == who else (B, A)
+    v = table("crash_inv"); r, c = direct(db=DB), stays.connect()
+    s = f"/* sqlcache: ttl=5m, prefetch=off */ select u from {v} where id=1"
+    a = keeps(c, s, "before")
+    dies.p.send_signal(signal.SIGKILL); dies.p.wait()
+    q(r, "update crash_inv set a='nobody saw it' where id=1")
+    until(lambda: one(c, s) != a, "the change was missed", 10)
+    working(stays)
+    ne(json.loads(stays.ctl("changes", "--json"))[0]["read_by_proxy"], who)
+    a = keeps(c, s, "after"); q(r, "update crash_inv set a='seen' where id=1"); renewed(c, s, a, "new reader")
+    # All proxies gone for a while: the next one continues where they stopped.
+    a = keeps(c, s, "last"); time.sleep(1.5)
+    stays.p.terminate(); stays.p.wait()
+    q(r, "update crash_inv set a='while all were down' where id=1")
+    dies.start(); working(dies)
+    c = dies.connect()
+    ne(one(c, s), a, "a change while no proxy was running")
+    assert "from now on" not in open(dies.log).read().split("stopping")[-1].split("node ")[-1], "should continue, not start anew"
+
+
+@test("fdb1")
+def changes_by_server_group(_):
+    p = Proxy.__new__(Proxy)
+    p.name, p.port, p.port_b, p.admin = "invgroups", free_port(), free_port(), free_port()
+    p.log, p.conf = f"{TMP}/invgroups.log", f"{TMP}/invgroups.toml"
+    back = f'[group.backend]\naddress = "{HOST}:{PORT}"\ntls = "disabled"\n'
+    with open(p.conf, "w") as f:
+        f.write(f'threads = 2\n{FD}[admin]\nlisten = "127.0.0.1:{p.admin}"\n'
+                f'[[group]]\nname = "follows"\nlisten = "127.0.0.1:{p.port}"\n{back}[group.invalidation]\nenabled = true\nuser = "binlog"\npassword = "binlog-pw"\n'
+                f'[[group]]\nname = "does-not"\nlisten = "127.0.0.1:{p.port_b}"\n{back}')
+    p.start()
+    get = lambda: {g["server_group"]: g for g in json.loads(p.ctl("changes", "--json"))}
+    until(lambda: get()["follows"]["working"], "not followed")
+    eq(get()["does-not"]["enabled"], False)
+    v = table("ig")
+    at = lambda port: pymysql.connect(host="127.0.0.1", port=port, user="app", password="app-pw", database=DB, autocommit=True, ssl_disabled=True, read_timeout=15)
+    a, b = at(p.port), at(p.port_b)
+    s = f"/* sqlcache: ttl=5m, prefetch=off */ select u from {v} where id=1"
+    x, y = keeps(a, s, "follows"), keeps(b, s, "does not")
+    q(direct(db=DB), "update ig set a='x'")
+    renewed(a, s, x, "follows"); eq(one(b, s), y, "the other group has its own rules")
+
+
+INV = '[invalidation]\nenabled = true\nuser = "binlog"\npassword = "binlog-pw"\n'
 CONFIGS = {
     "local": PLAIN,
     "tlsback": '[backend]\ntls = "required"\n',
@@ -1494,6 +1775,10 @@ CONFIGS = {
     "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
     **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[user_quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[user_quotas.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},
     **{k: PLAIN + FD for k in ("rates1", "rates2")},
+    "inv": 'cluster = "inv"\n' + PLAIN + INV, "invfast": PLAIN + INV,
+    "invbad": PLAIN + INV.replace("binlog", "nobinlog") + 'fallback_ttl = "1s"\n',
+    **{k: 'cluster = "inv12"\n' + PLAIN + FD + INV for k in ("inv1", "inv2")},
+    **{k: 'cluster = "inv34"\n' + PLAIN + FD + INV for k in ("inv3", "inv4")},
     "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
 
@@ -1503,7 +1788,7 @@ MARIADB = "MariaDB" in one(direct(), "select version()")
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "inv1", "inv3")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):
@@ -1511,7 +1796,9 @@ def main():
     q(r, f"create database {DB}")
     for (u,) in q(r, "select distinct user from mysql.user where host='%' and user not in ('root', '', 'PUBLIC')"):
         q(r, f"drop user '{u}'@'%'")
-    user("app"); user("prefetcher")
+    user("app"); user("prefetcher"); user("binlog"); user("nobinlog")
+    q(r, f"grant select, show view, replication slave, {'binlog monitor' if MARIADB else 'replication client'} on *.* to binlog@'%'")
+    q(r, "revoke all privileges, grant option from nobinlog@'%'")
     need = {n for _, ns in todo for n in ns}
     list(cf.ThreadPoolExecutor(4).map(lambda n: Proxy(n, CONFIGS[n]), need))
     bad = []

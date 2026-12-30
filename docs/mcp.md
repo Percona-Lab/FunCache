@@ -50,6 +50,7 @@ For programs that start MCP servers themselves, `funcache mcp` does the same on 
 | `explain_query` | Would this statement be cached, and why not? The statement is not run |
 | `usage` | What server groups and users take |
 | `list_rules` | Rules and limits |
+| `changes` | Is the binary log followed, and which tables end the most results: like `funcache changes` |
 
 | Change something | |
 |---|---|

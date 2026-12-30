@@ -40,13 +40,20 @@ no hits, look at `not_cached` in `list_queries` for that pattern, and check:
 
 ## A result is too old
 
-1. Up to the TTL is intended. `explain_query` shows the TTL and what set it.
+1. Up to the TTL is intended. `explain_query` shows the TTL and what set it. If changes are followed (`changes`, `funcache changes`), up to the minimum TTL is
+   intended, or `fallback_ttl` while there is a `PROBLEM`.
 2. A connection sees its own writes, other connections may not. With a connection pool, "I saved it and the old value is still there" is this case. Read with
    `/* sqlcache: off */` after the write, or shorten the TTL.
-3. Writes by triggers, and through a view to its base tables, are not noticed.
+3. Writes by triggers, and through a view to its base tables, are not recognized as the connection's own.
+   With changes followed, look whether the table is in the list of `changes`. Not there: written with `sql_log_bin = 0`, on another server, or read by a stored function.
 4. On the port for replicas, results also depend on the lag: `funcache servers`.
 5. As a first aid, `flush` the table or query. If the result is still old, it does not come from FunCache: check caches in the application
    and the lag of the replica.
+
+## Cached, but often asked again
+
+If changes are followed, every write to a table ends all results of that table. `changes` shows which tables do this most. A `min_ttl` helps if results may be
+that old: ask first. If nothing is cached longer than 10 s, look for a `PROBLEM` in `changes`.
 
 ## It is slow
 

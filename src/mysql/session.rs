@@ -4,16 +4,18 @@ use super::auth::{Login, Verdict, relay};
 use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, exchange, rerun};
 use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Msg, Open};
-use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, exact, wait};
+use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, exact, wait};
+use crate::invalidate::Old;
 use crate::limiter::Work;
-use crate::policy::{Grant, InTransaction, No, Policy, qualify};
+use crate::policy::{Grant, InTransaction, Mins, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
-use crate::stats::{Digest, Source, add, inc, now_ms};
+use crate::stats::{Digest, Source, TTLS_MS, add, inc, now_ms};
 use crate::tenants::{Refused, Seat};
 use crate::topology::Server;
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -37,6 +39,7 @@ struct Stmt {
 struct Plan {
     grant: Result<Grant, No>,
     tables: Arc<[String]>,
+    mins: Mins,
 }
 
 struct Session {
@@ -961,6 +964,24 @@ impl Session {
         }
     }
 
+    /// A result was there, but outdated.
+    fn count_old(&self, d: &Digest, tables: &[String], why: Option<Old>) {
+        let t = self.app.reg.t();
+        match why {
+            Some(Old::Changed(age, table)) => {
+                inc(&t.changed);
+                inc(&d.c.changed);
+                for i in (0..TTLS_MS.len()).filter(|i| age < TTLS_MS[*i]) {
+                    inc(&t.changed_age[i]);
+                    inc(&d.c.changed_age[i]);
+                }
+                table.into_iter().for_each(|i| self.app.changes.spoiled(&tables[i]));
+            }
+            Some(Old::Unconfirmed) => inc(&t.unconfirmed),
+            None => {}
+        }
+    }
+
     /// Before a query: wait if the user or the server group has used up its request units.
     /// Not in a transaction or with locked tables, where others may be waiting for this session.
     async fn wait_for_units(&mut self, d: &Digest) {
@@ -1033,9 +1054,12 @@ impl Session {
                 return p.clone();
             }
         }
+        let (user, tables) = (&self.login.user, d.shape.tables.iter().map(|t| qualify(t, &self.db)));
+        let tables: Arc<[String]> = tables.collect();
         let p = Plan {
-            grant: self.policy.decide(&self.login.user, &self.db, d, dir),
-            tables: d.shape.tables.iter().map(|t| qualify(t, &self.db)).collect(),
+            grant: self.policy.decide(user, &self.db, d, dir),
+            mins: self.policy.mins(user, d, &tables, dir, self.app.changes.min_ttl),
+            tables,
         };
         if dir.is_none() {
             if self.plans.len() > 1000 {
@@ -1132,7 +1156,18 @@ impl Session {
         // Inside a transaction the result may come from an old snapshot, which must not be given to others.
         let may_fill = self.status & status::IN_TRANS == 0;
         // The rules may allow a shorter age now than when the result was stored.
-        let fresh = |e: &Entry| e.s.expires.min(e.s.created + grant.ttl_ms) > now_ms() && e.s.created > floor;
+        let young = |s: &Stored| s.expires.min(s.created + grant.ttl_ms) > now_ms() && s.created > floor;
+        // Found, but the data has changed since.
+        let (changes, tables, mins) = (&app.changes, &r.plan.tables, &r.plan.mins);
+        let old = Mutex::new(None);
+        let current = |x: Result<(), Old>| match x {
+            Ok(()) => true,
+            Err(why) => {
+                *old.lock() = Some(why);
+                false
+            }
+        };
+        let fresh = |e: &Entry| young(&e.s) && current(changes.check_entry(e, tables, mins));
         if r.digest.ttl_ms.load(Relaxed) != grant.ttl_ms {
             r.digest.ttl_ms.store(grant.ttl_ms, Relaxed);
         }
@@ -1154,7 +1189,9 @@ impl Session {
                         break; // waiting would most likely be for nothing
                     }
                     match tokio::time::timeout_at(deadline.into(), wait(w.rx)).await {
-                        Ok(Outcome::Done(e)) if e.s.created > floor => {
+                        Ok(Outcome::Done(e))
+                            if e.s.created > floor && changes.check_entry(&e, tables, mins).is_ok() =>
+                        {
                             return self.reply(&e, Source::Waited).await;
                         }
                         Ok(Outcome::Error(b)) => {
@@ -1179,10 +1216,11 @@ impl Session {
                 digest: r.digest.clone(),
                 tables: r.plan.tables.clone(),
                 directive: r.directive,
+                mins: r.plan.mins.clone(),
             });
             let early = local.evictions.early(r.key);
-            let min_created = floor.max(now_ms().saturating_sub(grant.ttl_ms));
-            let lease = match app.acquire(r.key, min_created, grant.ttl_ms, Some(deadline)).await {
+            let good = |s: &Stored| young(s) && current(changes.check(s, tables, mins));
+            let lease = match app.acquire(r.key, good, grant.ttl_ms, Some(deadline)).await {
                 Acquired::Hit(s) => {
                     let e = Entry::new(r.key, s, spec);
                     insert(&app, e.clone(), grant.prefetch);
@@ -1196,8 +1234,11 @@ impl Session {
             inc(&r.digest.c.miss);
             inc(&app.reg.t().miss);
             add(&app.reg.t().early_miss, early as u64);
+            let why = old.lock().take();
+            self.count_old(r.digest, tables, why);
             let started = now_ms();
             let created = started - behind;
+            let from = (created, changes.position(created, behind));
             // Shared between the callback for oversized results and the normal end.
             let mut hold = Some((flight, lease));
             let mut too_large = || {
@@ -1218,7 +1259,7 @@ impl Session {
                 app.reg.sample(r.digest, r.key, Some(x.hash));
             }
             if let Some((flight, lease)) = hold {
-                match (storable(&x, created, grant.ttl_ms, started), x.error, x.wire) {
+                match (storable(&x, from, grant.ttl_ms, started), x.error, x.wire) {
                     (Some(s), ..) => {
                         r.digest.not_cacheable.store(0, Relaxed);
                         let e = Entry::new(r.key, s, spec);

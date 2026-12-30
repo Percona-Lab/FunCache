@@ -91,6 +91,20 @@ read_your_writes = true
 # until_write: use the cache until the first write of the transaction. Can also be set per user.
 in_transaction = "never"
 
+[invalidation]
+# Follow the binary log of the primary, and stop using a result when one of its tables has changed. See docs/invalidation.md.
+# Needs binlog_format=ROW, and an account:
+#   MySQL:   GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, REPLICATION CLIENT ON *.*
+#   MariaDB: GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, BINLOG MONITOR ON *.*
+enabled = false
+# Without user: the account in [monitor].
+# user = "funcache_log"
+# password = "..."
+# Use a result for this long although its data has changed. Rules and comments can set their own.
+min_ttl = "0s"
+# When it is not known whether data has changed, because the log cannot be read: use results up to this age.
+fallback_ttl = "10s"
+
 [prefetch]
 enabled = true
 # Refresh a result ahead of time if it was used at least this often since it was stored.
@@ -153,7 +167,7 @@ metrics_queries = 20
 metrics_users = 20
 
 # Several server groups in one proxy, each with its own port, servers, rules, results and statistics. listen, backend,
-# reads, policy, quota, user_quota and user_quotas are then set per group; monitor and prefetch can be. Everything else is common.
+# reads, policy, quota, user_quota and user_quotas are then set per group; monitor, invalidation and prefetch can be. Everything else is common.
 # [[group]]
 # name = "shop"
 # listen = "0.0.0.0:3307"

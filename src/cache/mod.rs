@@ -2,7 +2,7 @@
 
 pub mod fdb;
 
-use crate::policy::Policy;
+use crate::policy::{Mins, Policy};
 use crate::sql::Directive;
 use crate::stats::{Digest, Stripes, add, inc, now_ms};
 use crate::tenants::Tenant;
@@ -44,6 +44,8 @@ pub struct Spec {
     /// With their databases.
     pub tables: Arc<[String]>,
     pub directive: Option<Directive>,
+    /// When changes of the tables matter.
+    pub mins: Mins,
 }
 
 pub enum Cmd {
@@ -76,6 +78,8 @@ pub struct Stored {
     /// Start of the query that produced the result, ms since epoch. Age is counted from here.
     pub created: u64,
     pub expires: u64,
+    /// The changes in the database up to this number are in it. See `invalidate`.
+    pub pos: u64,
     pub runtime_us: u64,
     /// When a client (not a refresh) last ran the query.
     pub client_run: u64,
@@ -92,6 +96,8 @@ pub struct Entry {
     /// `hits` when the quota of the tenant was enforced last.
     seen: AtomicU32,
     pub spec: Arc<Spec>,
+    /// Not touched by changes up to this number.
+    pub checked: AtomicU64,
     /// To be refreshed before it expires, if popular.
     pub wanted: AtomicBool,
     /// This proxy ran the query ahead of time: count how often the result was used.
@@ -150,6 +156,7 @@ impl Entry {
         s.status_at.shrink_to_fit();
         Arc::new(Entry {
             key,
+            checked: AtomicU64::new(s.pos),
             s,
             hits: AtomicU32::new(0),
             seen: AtomicU32::new(0),
@@ -466,11 +473,18 @@ mod tests {
             tenant: crate::tenants::Tenants::default().seat("a").unwrap().0.clone(),
         };
         let digest = reg.digest(&sql, &crate::sql::scan(&sql, false));
-        let spec =
-            Arc::new(Spec { ctx: Arc::new(ctx), cmd: Cmd::Query(sql), digest, tables: vec![].into(), directive: None });
+        let spec = Arc::new(Spec {
+            ctx: Arc::new(ctx),
+            cmd: Cmd::Query(sql),
+            digest,
+            tables: vec![].into(),
+            directive: None,
+            mins: Mins { each: Arc::new([]), least: 0, unknown: false },
+        });
         let l = Local::new(1 << 20, 100 << 10);
         let put = |k: u128| {
             let s = Stored {
+                pos: 0,
                 created: now_ms(),
                 expires: now_ms() + 60_000,
                 wire: vec![0; 10_000].into(),

@@ -58,9 +58,21 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     }
     let want = app.cfg.prefetch.enabled && prefetch != Some(false);
     let at = if want { (e.s.expires - lead(&e.s)).max(now) } else { e.s.expires };
+    // If the data has changed by then, the result ends at the minimum TTL: refresh it for that.
+    let at = if want { min_end(app, &e).map_or(at, |m| m.min(at).max(now)) } else { at };
     e.wanted.store(want, Relaxed);
     app.sched.at(at, &e);
     app.local().insert(&e);
+}
+
+/// Shortly before the end of the minimum TTL.
+fn min_end(app: &App, e: &Entry) -> Option<u64> {
+    let min = e.spec.mins.least;
+    (app.changes.on && min > 0).then(|| {
+        // Not earlier than necessary: this decides how often the query runs.
+        let lead = (min / 10).max(3 * e.s.runtime_us / 2000 + 20).min(min / 2);
+        e.s.created + min - lead
+    })
 }
 
 pub async fn run(app: Arc<App>) {
@@ -86,6 +98,9 @@ pub async fn run(app: Arc<App>) {
                     add(&t.refresh_missed_us, e.s.runtime_us);
                     add(&e.spec.digest.c.refresh_missed_us, e.s.runtime_us);
                 }
+            } else if now + TICK_MS < e.s.expires - lead(&e.s) && !app.changes.any(&e.s, &e.spec.tables, &e.spec.mins) {
+                // Looked at for its minimum TTL, but nothing has changed.
+                app.sched.at(e.s.expires - lead(&e.s), &e);
             } else if app.cfg.prefetch.enabled
                 && e.hits.load(Relaxed) >= app.cfg.prefetch.min_hits
                 && now.saturating_sub(e.s.client_run) < app.cfg.prefetch.max_age.0
@@ -136,7 +151,8 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     let Join::Leader(flight) = local.flights.join(e.key, app.cfg.cache.max_same_query) else {
         return Next::LetExpire;
     };
-    let lease = match app.acquire(e.key, e.s.created, grant.ttl_ms, None).await {
+    let good = |s: &Stored| s.created > e.s.created && app.changes.check(s, &spec.tables, &spec.mins).is_ok();
+    let lease = match app.acquire(e.key, good, grant.ttl_ms, None).await {
         Acquired::Hit(s) => {
             inc(&app.reg.t().refresh_shared);
             let new = Entry::new(e.key, s, spec.clone());
@@ -147,7 +163,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
         Acquired::Busy => return Next::Retry,
         Acquired::Run(l) => l,
     };
-    let created = now_ms();
+    let (created, seq) = (now_ms(), app.changes.position(0, 0));
     let x = match execute(app, spec, e.s.runtime_us).await {
         Ok(Some(x)) => x,
         Ok(None) => {
@@ -162,8 +178,9 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     };
     // From a replica: older by its lag.
     let created = created.saturating_sub(x.behind_ms);
+    let pos = if x.behind_ms > 0 { app.changes.position(created, x.behind_ms) } else { seq };
     let useful = created > e.s.created && created + grant.ttl_ms > now_ms();
-    let Some(stored) = storable(&x, created, grant.ttl_ms, e.s.client_run).filter(|_| useful) else {
+    let Some(stored) = storable(&x, (created, pos), grant.ttl_ms, e.s.client_run).filter(|_| useful) else {
         inc(&app.reg.t().refresh_failed);
         return Next::LetExpire;
     };
@@ -188,11 +205,13 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
 }
 
 /// A response that may be given to others: one complete result set without warnings.
-pub fn storable(x: &Exec, created: u64, ttl_ms: u64, client_run: u64) -> Option<Stored> {
+/// `from`: the time and the number of the changes that its data is from.
+pub fn storable(x: &Exec, (created, pos): (u64, u64), ttl_ms: u64, client_run: u64) -> Option<Stored> {
     let wire = x.wire.clone()?;
     (x.error.is_none() && x.result_sets == 1 && x.warnings == 0).then(|| Stored {
         created,
         expires: created + ttl_ms,
+        pos,
         runtime_us: x.us,
         client_run,
         status_at: x.status_at.clone(),

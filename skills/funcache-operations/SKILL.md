@@ -38,9 +38,20 @@ does not start with unknown ones.
 | `cache.local_size` | As much as the results in use need, plus about 1 KB for each. `report` says if results had to be removed too early |
 | Replicas | List all servers in `backend.address`, give `[monitor]` an account, and set `[reads] listen` for a port that reads from replicas |
 | Several databases | One `[[group]]` each, with its own port. Rules, results and figures are separate |
+| End results when data changes? | `[invalidation]`: needs `binlog_format = ROW` and an account that can read the binary log, and so all data. Off by default |
 | Limits | None by default. Look at `funcache usage --since 7d` first; then `funcache set quota --user '*' --max-connections 100` |
 
 FunCache follows the primary. It never promotes a server: something else must do the failover. Clients connect again after it.
+
+## Follow changes in the database
+
+1. Check the server: `SELECT @@log_bin, @@binlog_format`. MariaDB needs both set; replicas and Galera nodes need `log_slave_updates`.
+2. Ask before creating the account, since it can read all data. MySQL: `GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, REPLICATION CLIENT ON *.*`. MariaDB:
+   `GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, BINLOG MONITOR ON *.*`.
+3. `[invalidation] enabled = true, user, password`, or `[group.invalidation]` for one group. Restart.
+4. `funcache changes` must show no `PROBLEM`, and the tables that change. Then lengthen TTLs step by step.
+
+Details, limits and a list of checks for a real project: `docs/invalidation.md`, or the MCP resource `funcache://docs/invalidation`.
 
 ## Protect the admin interface
 
@@ -59,7 +70,7 @@ It speaks plain HTTP. Across untrusted networks, use a tunnel or a proxy with TL
 ## Watch it
 
 - Prometheus: `GET /metrics`, dashboard in `contrib/grafana/funcache.json`.
-- Alert on: no primary server, FoundationDB not answering, shared cache full, queries waiting for a limit, database time saved near zero or negative.
+- Alert on: no primary server, changes not followed, FoundationDB not answering, shared cache full, queries waiting for a limit, database time saved near zero or negative.
 - After every change: `funcache report --since 10m`.
 
 ## Many connections

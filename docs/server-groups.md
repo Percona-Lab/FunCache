@@ -65,7 +65,9 @@ GRANT SELECT ON performance_schema.* TO funcache_mon@'%';
 GRANT SLAVE MONITOR, REPLICATION MASTER ADMIN, PROCESS ON *.* TO funcache_mon@'%';
 ```
 
-It can be set for all groups, for one group (`[group.monitor]`), or for one server (`[monitor.servers."db3:3306"]`).
+If FunCache should also [follow changes](invalidation.md), use a separate account for that in `[invalidation]`, since it can read all data.
+
+The monitoring user can be set for all groups, for one group (`[group.monitor]`), or for one server (`[monitor.servers."db3:3306"]`).
 
 **Finding servers.** From a replica FunCache learns its source; Group Replication and Galera list their members. A primary
 knows its replicas if they set `report_host`, but MySQL shows that list only to users with `REPLICATION SLAVE`. That

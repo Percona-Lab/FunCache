@@ -12,6 +12,8 @@ proxies share. FoundationDB is optional.
 
 - **Decides what to cache** by a comment in the query, by query pattern, by user, or by how old the data of each
   table may be.
+- **Notices changes**: optionally follows the [binary log](docs/invalidation.md), so that results end when their data changes. Where that
+  is not required, a minimum TTL keeps results of busy tables useful.
 - **Runs a query once** when many clients ask for the same missing result. The others wait for that one answer,
   also across proxies.
 - **Refreshes popular results before they expire**, so nobody pays for the miss.
@@ -47,7 +49,7 @@ Nothing is cached until a rule or a comment says so.
 
 | Rule | Example | Meaning |
 |---|---|---|
-| Comment | `SELECT /* sqlcache: ttl=30s */ ...` | Cache this query. Also `off`, `refresh`, `prefetch=off`. |
+| Comment | `SELECT /* sqlcache: ttl=30s */ ...` | Cache this query. Also `min_ttl=5s`, `off`, `refresh`, `prefetch=off`. |
 | Query | `funcache set query 2c0c9e3f7a514b7e --ttl 1m` | Cache every query of this pattern, whatever its values. |
 | User | `funcache set user reports --ttl 10s` | Results for this user may be up to 10 s old. |
 | Table | `funcache set table shop.products --ttl 5m` | Data of this table may be up to 5 min old. |
@@ -69,6 +71,24 @@ welcome to use it. Some clients and drivers remove ordinary comments, for exampl
 `SELECT /*+ sqlcache: ttl=30s */ ...`, which they keep. ProxySQL's `/*+ ;cache_ttl=5000 */` (milliseconds) works too. FunCache
 removes cache hints in `/*+ */` before the query goes to the server, which would otherwise warn about an unknown optimizer hint.
 Put real optimizer hints in a comment of their own; they are passed on.
+
+## Results that end when their data changes
+
+```toml
+[invalidation]
+enabled = true
+user = "funcache_log"         # may read the binary log
+password = "..."
+```
+
+FunCache then follows the changes on the primary like a replica, for each server group on its own, and a result is not used any more once one of its tables has changed. The TTL is only the upper
+limit. For tables that change all the time, `min_ttl` says how long a result may be used all the same:
+
+```sql
+SELECT /* sqlcache: ttl=10m, min_ttl=5s */ count(*) FROM orders WHERE state = 'open'
+```
+
+[How to turn it on, what to check first, and what can still be out of date](docs/invalidation.md).
 
 ## Is it worth it?
 
@@ -101,7 +121,7 @@ Worth caching
 [Reports and monitoring](docs/monitoring.md) explains the numbers, the Prometheus metrics and the
 [Grafana dashboard](contrib/grafana/funcache.json).
 
-Other commands: `explain "SELECT ..."` (would it be cached, and why not), `status`, `servers`, `groups`, `users`, `usage`, `rules`, `unset`, `suspend`, `flush --all | --table db.t | --query id`. They use the HTTP interface
+Other commands: `explain "SELECT ..."` (would it be cached, and why not), `status`, `changes`, `servers`, `groups`, `users`, `usage`, `rules`, `unset`, `suspend`, `flush --all | --table db.t | --query id`. They use the HTTP interface
 on `admin.listen`.
 
 ## What to expect from cached results
@@ -109,7 +129,8 @@ on `admin.listen`.
 - Age is counted from the start of the query that produced the result. It is at most the TTL, except that
   clients waiting for a running query get its result even if it took longer than the TTL.
 - A session never sees a result older than its own last write to one of the tables. Other sessions may, within
-  the TTL. Writes made by triggers, or through a view to its base tables, are not noticed.
+  the TTL, or until the change arrives if FunCache [follows the changes](docs/invalidation.md). Writes made by triggers, or through a view to its
+  base tables, are not recognized as the session's own.
 - Every user has a private cache. Users in the same `--group` share results, so give a group only to users with the
   same privileges: **the server is not asked again on a hit**. Revoked privileges take effect when results expire.
 - Sessions with different settings (time zone, character set, SQL mode, ...) do not share results. After `CALL` or
@@ -172,8 +193,8 @@ implemented.
 
 ## Not there yet
 
-PostgreSQL; keeping client connections through a failover; multiplexing; removing results from the cache when
-any client writes; compression and query attributes in the client protocol.
+PostgreSQL; keeping client connections through a failover; multiplexing; invalidation by row instead of by table;
+compression and query attributes in the client protocol.
 
 ## Tests
 

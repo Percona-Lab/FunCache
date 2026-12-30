@@ -161,6 +161,8 @@ struct Line {
     refreshes_unused: u64,
     refreshes_unused_ms: f64,
     refreshes_unchanged_pct: f64,
+    asked_again: u64,
+    asked_again_younger_pct: [f64; 4],
     #[serde(skip_serializing_if = "Option::is_none")]
     better: Option<Better>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,11 +202,15 @@ pub struct Report {
     local: Local,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared: Option<Shared>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changes: Option<Changed>,
     refresh: Refresh,
     works: Vec<Line>,
     weak: Vec<Line>,
     wasted_refreshes: Vec<Line>,
     candidates: Vec<Line>,
+    /// Asked again and again because their data changes.
+    changing: Vec<Line>,
     not_cached: Vec<Reason>,
     advice: Vec<String>,
 }
@@ -237,6 +243,17 @@ struct Shared {
     not_stored_full: u64,
     short_ttl: u64,
     errors: u64,
+}
+
+/// Results that could not be used because of changes in the database.
+#[derive(Serialize)]
+struct Changed {
+    working: bool,
+    problem: Option<String>,
+    asked_again: u64,
+    /// By age of the result: with a minimum TTL of 1s, 10s, 1m, 10m it would have been used.
+    younger_pct: [f64; 4],
+    unconfirmed: u64,
 }
 
 #[derive(Serialize)]
@@ -310,6 +327,8 @@ fn line(r: &Row) -> Line {
         refreshes_unused: c.refresh_unused,
         refreshes_unused_ms: ms(c.refresh_unused_us),
         refreshes_unchanged_pct: pct(c.refresh_same, c.refresh),
+        asked_again: c.changed,
+        asked_again_younger_pct: c.changed_age.map(|n| pct(n, c.changed)),
         better: None,
         command: None,
     }
@@ -342,6 +361,13 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
     let mut r = make(&s, rows, local, shared, a.cfg.prefetch.enabled);
     r.node = a.node.clone();
     r.server_group = a.cfg.cluster.clone();
+    r.changes = a.changes.on.then(|| Changed {
+        working: a.changes.working(),
+        problem: a.changes.beat().problem,
+        asked_again: s.totals.changed,
+        younger_pct: s.totals.changed_age.map(|n| pct(n, s.totals.changed)),
+        unconfirmed: s.totals.unconfirmed,
+    });
     Ok(r)
 }
 
@@ -369,13 +395,15 @@ fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<
     // Queries for which the cache is on.
     let cached = |r: &Row| r.c.hits() + r.c.miss > 0;
     rows.sort_by_key(|r| std::cmp::Reverse(r.c.net_us()));
+    // Listed separately: a longer TTL would not help.
+    let changes_often = |r: &Row| r.c.changed >= 10 && r.c.changed * 10 >= r.c.calls;
     let mut weak: Vec<&Row> = vec![];
     let mut works = vec![];
     for r in rows.iter().filter(|r| cached(r)) {
         let useful = r.c.net_us() > 0 && r.c.hits() * 10 >= r.c.hits() + r.c.miss;
         if useful {
             works.push(line(r));
-        } else if r.c.hits() + r.c.miss >= 20 {
+        } else if r.c.hits() + r.c.miss >= 20 && !changes_often(r) {
             weak.push(r);
         }
     }
@@ -489,6 +517,20 @@ fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<
         ));
     }
 
+    // The shortest minimum TTL that would have kept most of the results.
+    let mut changing: Vec<Line> = rows
+        .iter()
+        .filter(|r| changes_often(r))
+        .map(|r| {
+            let l = line(r);
+            let i = l.asked_again_younger_pct.iter().position(|p| *p >= 50.0).filter(|i| TTLS_MS[*i] <= r.ttl_ms);
+            let command = i.map(|i| set(&r.id, r.ttl_ms, &format!(" --min-ttl {}", ttl(TTLS_MS[i]))));
+            Line { command, ..l }
+        })
+        .collect();
+    changing.sort_by_key(|l| std::cmp::Reverse(l.asked_again));
+    changing.truncate(10);
+
     Report {
         node: String::new(),
         server_group: String::new(),
@@ -529,6 +571,8 @@ fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<
             short_ttl: t.shared_short_ttl,
             errors: t.shared_errors,
         }),
+        changes: None,
+        changing,
         refresh: Refresh {
             enabled: on,
             done: t.refresh,
@@ -717,6 +761,24 @@ impl Report {
             }
         }
 
+        if let Some(c) = &self.changes {
+            writeln!(o, "\nChanges in the database")?;
+            match (c.working, &c.problem) {
+                (true, _) => writeln!(o, "  Followed: results end when their data changes")?,
+                (_, Some(why)) => writeln!(o, "  NOT KNOWN: {why}")?,
+                _ => writeln!(o, "  NOT KNOWN at the moment")?,
+            }
+            writeln!(o, "  {} queries were asked again because of changes", n(c.asked_again))?;
+            if c.asked_again > 0 {
+                let y: Vec<_> =
+                    c.younger_pct.iter().zip(TTLS_MS).map(|(x, t)| format!("{}: {}", ttl(t), p(*x))).collect();
+                writeln!(o, "  A minimum TTL would have avoided these: {}", y.join(", "))?;
+            }
+            if c.unconfirmed > 0 {
+                writeln!(o, "  {} were asked again because changes were not known", n(c.unconfirmed))?;
+            }
+        }
+
         let r = &self.refresh;
         writeln!(o, "\nRefreshes ahead of expiry{}", if r.enabled { "" } else { " (turned off)" })?;
         if r.done + r.used + r.unused > 0 {
@@ -778,6 +840,18 @@ impl Report {
             }
             table(o, &t, true);
             commands(o, "A longer TTL would help:", &self.weak)?;
+        }
+        if !self.changing.is_empty() {
+            writeln!(o, "\nData changes often")?;
+            let mut t = vec![row(&["id", "calls", "cached", "asked again", "within 1s", "10s", "1m", "query"])];
+            for l in &self.changing {
+                let mut r = vec![l.id.clone(), n(l.calls), p(l.hit_pct), n(l.asked_again)];
+                r.extend(l.asked_again_younger_pct[..3].iter().map(|x| p(*x)));
+                r.push(q(l));
+                t.push(r);
+            }
+            table(o, &t, true);
+            commands(o, "If results may be that old although the data has changed:", &self.changing)?;
         }
         if !self.candidates.is_empty() {
             writeln!(o, "\nWorth caching")?;
@@ -972,6 +1046,63 @@ pub fn used_text(v: &Value) -> String {
 }
 
 /// The table of `funcache servers`.
+pub fn changes_text(v: &Value) -> String {
+    let mut o = String::new();
+    for g in v.as_array().into_iter().flatten() {
+        let num = |k: &str| g[k].as_u64().unwrap_or(0);
+        let s = |k: &str| g[k].as_str().unwrap_or("").to_string();
+        o += &format!("Server group {}\n", s("server_group"));
+        if g["enabled"] != true {
+            o += "  Changes in the database are not followed: results stay until their TTL ends. See [invalidation].\n\n";
+            continue;
+        }
+        match g["working"] == true {
+            true => o += "  Changes are followed: results end when their data changes\n",
+            false => {
+                let why = g["problem"].as_str().unwrap_or("not connected yet");
+                o += &format!("  PROBLEM: changes are not known, results are used for a short time only: {why}\n");
+            }
+        }
+        if !s("read_from").is_empty() {
+            o += &format!("  Read from {} by proxy {}\n", s("read_from"), s("read_by_proxy"));
+            o += &format!("  {} transactions, {} of binary log\n", n(num("transactions")), size(num("bytes")));
+        }
+        if num("views_of_unknown_content") > 0 {
+            o += &format!(
+                "  {} views: the account may not see their definition, so every change counts for them. GRANT SHOW VIEW ON *.*\n",
+                n(num("views_of_unknown_content"))
+            );
+        }
+        let all = num("asked_again");
+        o += &format!("  {} queries were asked again because of changes", n(all));
+        if all > 0 {
+            let y: Vec<_> = TTLS_MS
+                .iter()
+                .map(|t| (ttl(*t), g["asked_again_younger_than"][ttl(*t)].as_u64().unwrap_or(0)))
+                .map(|(t, x)| format!("{t}: {}", p(pct(x, all))))
+                .collect();
+            o += &format!("\n  Results younger than {}", y.join(", "));
+        }
+        o += "\n\n";
+        let rows = g["tables"].as_array().map_or(&[][..], |a| a);
+        if !rows.is_empty() {
+            let mut t = vec![row(&["table", "changes", "last change", "queries asked again"])];
+            for r in rows.iter().take(30) {
+                let at = r["changed_at"].as_u64().unwrap_or(0);
+                t.push(vec![
+                    r["table"].as_str().unwrap_or("").into(),
+                    n(r["changes"].as_u64().unwrap_or(0)),
+                    format!("{} ago", d(crate::stats::now_ms().saturating_sub(at) as f64)),
+                    n(r["spoiled"].as_u64().unwrap_or(0)),
+                ]);
+            }
+            table(&mut o, &t, false);
+            o += "\n";
+        }
+    }
+    o.trim_end().to_string() + "\n"
+}
+
 pub fn servers_text(v: &Value) -> String {
     let mut t = vec![row(&["server group", "server", "used as", "lag", "sessions", "version", "state"])];
     for r in v.as_array().into_iter().flatten() {
@@ -1123,6 +1254,7 @@ mod tests {
             ..Default::default()
         };
         let once = Counts { calls: 1000, backend_us: 5000 * ms, sampled: 1000, ..Default::default() };
+        let busy = Counts { calls: 50, miss: 40, changed: 40, changed_age: [5, 30, 40, 40], ..Default::default() };
         let waste = Counts {
             hit_local: 2,
             miss: 1,
@@ -1159,6 +1291,7 @@ mod tests {
                 row("new", Some("no_rule"), 0, new),
                 row("once", Some("no_rule"), 0, once),
                 row("waste", None, 5_000, waste),
+                row("busy", None, 60_000, busy),
             ],
             (1, 1, 1),
             None,
@@ -1167,6 +1300,8 @@ mod tests {
         let ids = |l: &[Line]| l.iter().map(|l| l.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&r.works), ["good"]);
         assert_eq!(ids(&r.weak), ["weak"]);
+        assert_eq!(ids(&r.changing), ["busy"]);
+        assert_eq!(r.changing[0].command.as_deref(), Some("funcache set query busy --ttl 1m --min-ttl 10s"));
         assert_eq!(r.weak[0].command.as_deref(), Some("funcache set query weak --ttl 1m"));
         assert_eq!(ids(&r.candidates), ["new"]);
         assert_eq!(r.candidates[0].command.as_deref(), Some("funcache set query new --ttl 10s"));

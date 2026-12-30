@@ -1,0 +1,195 @@
+# Results that end when their data changes
+
+A TTL says how old a result may be. FunCache can also follow the binary log of the primary, as a replica would, and stop using a
+result as soon as one of its tables has changed. The TTL is then only the upper limit and can be much longer.
+
+For data that changes all the time, a *minimum TTL* says how long a result may be used although its data has changed.
+
+It is off by default, and is switched on per server group.
+
+- [Turn it on](#turn-it-on)
+- [What to check first](#what-to-check-first), before a real project depends on it
+- [Minimum TTL](#minimum-ttl)
+- [What can still be out of date](#what-can-still-be-out-of-date)
+- [What it costs](#what-it-costs)
+- [How it works](#how-it-works)
+
+## Turn it on
+
+**1. The server** must write a binary log with rows.
+
+| | MySQL 8.4, 9.x | MariaDB |
+|---|---|---|
+| `log_bin` | on by default | off by default: set `log_bin` and restart |
+| `binlog_format` | `ROW` by default | `MIXED` by default: set `binlog_format = ROW` |
+| Replicas that may become the primary | `log_replica_updates` is on by default | set `log_slave_updates = ON` |
+| Galera | `log_replica_updates` | `log_slave_updates = ON`, otherwise writes made on other nodes are not in the log |
+
+A changed `binlog_format` applies to new connections only. Restart the application, or the server, after changing it.
+`binlog_do_db` and `binlog_ignore_db` must not leave out databases of the application.
+
+**2. An account.** It can read all data, unlike the monitoring account, so give it a password of its own:
+
+```sql
+-- MySQL
+CREATE USER funcache_log@'10.0.0.%' IDENTIFIED BY '...';
+GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO funcache_log@'10.0.0.%';
+-- MariaDB
+CREATE USER funcache_log@'10.0.0.%' IDENTIFIED BY '...';
+GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, BINLOG MONITOR ON *.* TO funcache_log@'10.0.0.%';
+```
+
+`REPLICATION SLAVE` is for reading the log. `SELECT` and `SHOW VIEW` are needed to find out which tables are behind a view, and which tables
+change through foreign keys: servers show these only to accounts that may read them. FunCache does not read rows of your tables with it.
+
+**3. The configuration**, then restart the proxy:
+
+```toml
+[invalidation]
+enabled = true
+user = "funcache_log"         # without user: the account in [monitor]
+password = "..."
+```
+
+With several server groups, each has its own reader, log position and settings:
+
+```toml
+[[group]]
+name = "shop"
+# ...
+[group.invalidation]
+enabled = true
+user = "funcache_log"
+password = "..."
+min_ttl = "2s"
+```
+
+**4. Look whether it works:**
+
+```
+$ funcache changes
+Server group default
+  Changes are followed: results end when their data changes
+  Read from 127.0.0.1:13401 by proxy 67868109337080b6
+  70 transactions, 19 KB of binary log
+  9 queries were asked again because of changes
+  Results younger than 1s: 100.0%, 10s: 100.0%, 1m: 100.0%, 10m: 100.0%
+
+  table          changes  last change  queries asked again
+  shop.products       10   108 ms ago                    9
+  shop.orders         60   119 ms ago                    0
+```
+
+A line with `PROBLEM` says what is missing, such as a privilege or a server setting. Results are then used for at most
+`fallback_ttl` (10 s), or their minimum TTL if that is longer. `funcache status` and `overview` of the [MCP server](mcp.md) show the problem as well.
+
+Nothing else changes: a query is still cached only if a [rule or a comment](../README.md#choosing-what-to-cache) says so.
+
+## What to check first
+
+FunCache is young. Before a real project depends on it:
+
+1. **Start with a copy or a test system**, or one part of the application that can be sent back to the database by changing its address.
+   Note that address: connecting directly again is always the way out.
+2. **Run without rules for a day.** Every query goes to the database, so this only tests whether logins, drivers and unusual statements work through the
+   proxy. `funcache report --since 1d` then lists the queries worth caching.
+3. **Switch on following the changes**, and run `funcache changes` while the application is busy. Do the tables you know to change show up? Is there no
+   `PROBLEM`? Is the last change recent?
+4. **Look for the exceptions** [below](#what-can-still-be-out-of-date): jobs with `sql_log_bin = 0`, stored functions that read tables,
+   writes that go to another server than this primary.
+5. **Cache one or two queries** with a short TTL, such as 10 s. If something is missed, results are wrong for 10 s and not for an hour.
+   Make a change directly on the database, and look at the page that shows it.
+6. **Then lengthen the TTL** and add queries. After each step: `funcache report --since 1h` for the time saved, `funcache changes` for the
+   tables that end most results.
+7. **Know how to go back**: `funcache unset query ID` takes back a rule, `funcache flush --all` discards all results, both without a restart.
+
+Alert on `funcache_changes_followed == 0`: results are then used for a short time only, and the database gets more queries.
+
+## Minimum TTL
+
+A table that changes many times per second would make its results useless at once. If they need not be up to date, allow some seconds:
+
+```sql
+SELECT /* sqlcache: ttl=10m, min_ttl=5s */ count(*) FROM orders WHERE state = 'open'
+```
+
+This result is used for 5 s whatever happens. After that, it is used as long as its data has not changed since the query started, and for at most 10 min.
+So the database runs it at most about every 5 s, however many clients ask and however often the table changes.
+
+It can be set at every place where a TTL can. The first one that is set counts:
+
+| Where | Example |
+|---|---|
+| Comment | `/* sqlcache: ttl=10m, min_ttl=5s */` |
+| Query rule | `funcache set query 2c0c9e3f7a514b7e --ttl 10m --min-ttl 5s` |
+| Table rule | `funcache set table shop.orders --ttl 10m --min-ttl 5s` |
+| User rule | `funcache set user reports --ttl 10m --min-ttl 1m` |
+| All others | `min_ttl` in `[invalidation]`, 0 by default: every change counts |
+
+- With table rules, each table in a join keeps its own. With 5 s for `orders` and none for `prices`, a changed price ends the result at once,
+  a new order after 5 s.
+- `--hard` makes the minimum of a table rule a limit for comments and query rules too. `--min-ttl 0 --hard` for `accounts` means that no query may
+  use old data of this table.
+- A popular result whose data has changed is refreshed shortly before its minimum TTL ends, so nobody waits for it. Without a minimum TTL
+  it cannot be refreshed ahead of a change, and the next client waits for the database.
+- A minimum longer than the TTL has no effect beyond the TTL.
+- A session still sees its own writes at once. Other sessions may not, within the minimum TTL. This includes the next request
+  of the same person if the application has a connection pool.
+
+**Which queries need one?** `funcache report` lists them under *Data changes often*, with a command to copy. `funcache changes` shows how old the results were when a
+change ended them: if most were younger than 1 s, the cache helps little for these tables without a minimum TTL.
+
+## What can still be out of date
+
+- **A moment after each change.** The log has to arrive and be read. In our tests this took [about 10 ms](#what-it-costs), more over a slower network. A client that must see a change
+  made on *another* connection right away should read with `/* sqlcache: off */`.
+- **Changes that are not in the log**: sessions with `sql_log_bin = 0`, writes made directly on another server than the primary, and changes to
+  tables in databases that the log leaves out.
+- **Tables that FunCache cannot see in the query**: those read by a stored function. If it knows that it does not know the tables of a query, or may not read the
+  definition of a view, every change in the server group counts.
+- **Changes in the table count as a whole.** An update of one row ends all results of that table. This is safe, but costs hits on tables with many writes;
+  a minimum TTL helps.
+- **Own writes with a minimum TTL**: writes that a session makes through a view to its base tables, or by triggers, are not recognized as its own. They are noticed
+  from the log, so only after the minimum TTL.
+- **If the log cannot be read** for 5 s, because the server or the reader is gone, results are used for at most `fallback_ttl`. With `fallback_ttl = "0s"`
+  they are not used at all until the log can be read again, apart from their minimum TTL. That is the strictest setting, and it sends all queries to the
+  database when the reader has a problem.
+
+Results from replicas are safe as well: a result remembers which changes the replica had, and not only when it was read.
+
+## What it costs
+
+One proxy per server group reads the log (without FoundationDB, each proxy does). Measured on one machine with 8 CPUs, with 12 clients inserting as fast as they could and
+the proxy, the server and the clients sharing the machine:
+
+| Server | Transactions/s | Binary log | CPU of the proxy | Change visible through the proxy: median, 95%, longest |
+|---|---|---|---|---|
+| MySQL 8.4 with GTIDs | 5,615 | 27 MB/s | 17% of one core | 10 ms, 13 ms, 19 ms |
+| MySQL 8.4 without GTIDs | 3,560 | 17 MB/s | 15% of one core | 9 ms, 11 ms, 12 ms |
+| MariaDB 12.3 | 8,387 | 39 MB/s | 22% of one core | 11 ms, 14 ms, 16 ms |
+
+These are single runs of 8 s, with about 250 changes each, and the CPU includes the client that looked for the changes. They say what to expect, not which server is faster.
+
+Answers from the cache do not get slower: 35,200 per second when following, 35,500 with the version before (median of 10 runs each, which differ by more than that).
+
+## How it works
+
+One proxy of each server group reads the log. With FoundationDB, the proxies agree on one, and another takes over at the same position
+within seconds if it fails. Without FoundationDB, each proxy reads for itself.
+
+1. The reader connects to the primary as a replica does. It uses only which tables have changed, not the rows. One such connection
+   receives the whole log, so count its size as network traffic. The server does not wait for it as it would for a semi-synchronous replica.
+2. Changes appear in the log a moment before other sessions can see them. The reader waits until they are visible (`WAIT_FOR_EXECUTED_GTID_SET`
+   with MySQL, `binlog_snapshot_position` with MariaDB). Otherwise, a query at that moment could store the old data as new. MySQL without GTIDs has
+   nothing to ask, so the change is announced at once and a second time 200 ms later.
+3. Each batch of changes gets a number. Every result carries the number that was current when its query started. It is outdated if one of
+   its tables has changed with a higher number and the minimum TTL is over.
+4. All proxies follow these numbers through FoundationDB. About once per second the reader confirms that it has read everything. Without this confirmation
+   nobody assumes that nothing has changed.
+
+Views are resolved to their tables, and `ON DELETE CASCADE`, `ON UPDATE CASCADE` and `SET NULL` to the tables they change, which the log does not mention.
+
+**After a failover** the reader continues on the new primary: with GTIDs at the same place, without a gap. If that place is unknown there, for
+example without GTIDs or when the log was purged, everything counts as changed once, and the cache fills again.
+
+Results do not get removed one by one. An outdated one is found when somebody asks for it, or it leaves with its TTL.

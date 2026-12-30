@@ -5,8 +5,10 @@
 
 mod admin;
 mod app;
+mod binlog;
 mod cache;
 mod config;
+mod invalidate;
 mod limiter;
 mod mcp;
 mod mysql;
@@ -90,6 +92,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Changes in the database: are they followed, and which tables make cached results useless?
+    Changes {
+        #[arg(long)]
+        json: bool,
+    },
     /// Is the cache worth it, and what could be better?
     Report {
         /// Look at the last 10m, 1h, 1d, ...; without it, everything since the proxy started
@@ -156,6 +163,9 @@ enum Set {
         /// For example 500ms, 10s, 5m; 0 = never
         #[arg(long)]
         ttl: Option<String>,
+        /// Up to this age, use results although the data has changed (needs [invalidation])
+        #[arg(long)]
+        min_ttl: Option<String>,
         /// Share results with other users of this group
         #[arg(long)]
         group: Option<String>,
@@ -172,6 +182,9 @@ enum Set {
         name: String,
         #[arg(long)]
         ttl: String,
+        /// Up to this age, use results although the data has changed (needs [invalidation])
+        #[arg(long)]
+        min_ttl: Option<String>,
         /// Limit query rules and comments too
         #[arg(long)]
         hard: bool,
@@ -204,6 +217,9 @@ enum Set {
         id: String,
         #[arg(long)]
         ttl: String,
+        /// Up to this age, use results although the data has changed (needs [invalidation])
+        #[arg(long)]
+        min_ttl: Option<String>,
         #[arg(long)]
         prefetch: Option<bool>,
     },
@@ -388,17 +404,23 @@ fn ctl(cli: &Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Serve { .. } => unreachable!(),
         Cmd::Status => show(call("GET", "/v1/status", None)?),
-        Cmd::Groups { json } | Cmd::Users { json } | Cmd::Servers { json } => {
+        Cmd::Groups { json } | Cmd::Users { json } | Cmd::Servers { json } | Cmd::Changes { json } => {
             let (path, users) = match cli.cmd {
                 Cmd::Groups { .. } => ("/v1/groups", false),
                 Cmd::Users { .. } => ("/v1/users", true),
+                Cmd::Changes { .. } => ("/v1/changes", false),
                 _ => ("/v1/servers", false),
             };
             let v = call("GET", path, None)?;
             if *json {
                 return show(v);
             }
-            print!("{}", if path == "/v1/servers" { report::servers_text(&v) } else { report::usage_text(&v, users) });
+            let text = match path {
+                "/v1/servers" => report::servers_text(&v),
+                "/v1/changes" => report::changes_text(&v),
+                _ => report::usage_text(&v, users),
+            };
+            print!("{text}");
             Ok(())
         }
         Cmd::Usage { since, hours, users, user, json } => {
@@ -433,16 +455,18 @@ fn ctl(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Set(s) => done(match s {
-            Set::User { name, ttl, group, in_transaction, ignore_comments } => call(
+            Set::User { name, ttl, min_ttl, group, in_transaction, ignore_comments } => call(
                 "PUT",
                 &format!("/v1/rules/users/{}", enc(name)),
                 Some(
-                    json!({ "ttl": ttl, "group": group, "in_transaction": in_transaction, "ignore_comments": ignore_comments }),
+                    json!({ "ttl": ttl, "min_ttl": min_ttl, "group": group, "in_transaction": in_transaction, "ignore_comments": ignore_comments }),
                 ),
             ),
-            Set::Table { name, ttl, hard } => {
-                call("PUT", &format!("/v1/rules/tables/{}", enc(name)), Some(json!({ "ttl": ttl, "hard": hard })))
-            }
+            Set::Table { name, ttl, min_ttl, hard } => call(
+                "PUT",
+                &format!("/v1/rules/tables/{}", enc(name)),
+                Some(json!({ "ttl": ttl, "min_ttl": min_ttl, "hard": hard })),
+            ),
             Set::Quota {
                 user,
                 local_size,
@@ -472,10 +496,10 @@ fn ctl(cli: &Cli) -> Result<()> {
                 anyhow::ensure!(!b.is_empty(), "say which limit to change, see --help");
                 call("PATCH", &quota_of(user), Some(Value::Object(b)))
             }
-            Set::Query { id, ttl, prefetch } => call(
+            Set::Query { id, ttl, min_ttl, prefetch } => call(
                 "PUT",
                 &format!("/v1/rules/queries/{}", enc(id)),
-                Some(json!({ "ttl": ttl, "prefetch": prefetch })),
+                Some(json!({ "ttl": ttl, "min_ttl": min_ttl, "prefetch": prefetch })),
             ),
         }),
         Cmd::Unset(u) => done(match u {

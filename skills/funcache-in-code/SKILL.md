@@ -19,6 +19,7 @@ SELECT /* sqlcache: ttl=30s */ id, name, price FROM products WHERE category_id =
 | Comment | Meaning |
 |---|---|
 | `sqlcache: ttl=30s` | The result may be up to 30 s old. Units: `ms`, `s`, `m`, `h`, `d` |
+| `sqlcache: ttl=10m, min_ttl=5s` | If FunCache follows changes in the database: use the result for 5 s in any case, then until its data changes, at most 10 min |
 | `sqlcache: off` | Never answer this query from the cache |
 | `sqlcache: ttl=30s, refresh` | Ask the database now, and store the new result for others |
 | `sqlcache: ttl=30s, prefetch=off` | Do not refresh the result before it expires |
@@ -61,7 +62,11 @@ A longer time than needed gains little: a query that runs 10 times per second is
 - A connection sees its own writes: after it changes a table, it gets no result from before that. **Other connections may, within the TTL.**
   With a connection pool, the next request of the same person can use another connection. Where they must see their
   change at once, read with `sqlcache: off` (or `refresh`) after the write.
-- Writes made by triggers, or to the base tables of a view, are not noticed even on the same connection.
+- Writes made by triggers, or to the base tables of a view, are not recognized as the connection's own.
+- **An administrator can let FunCache follow the changes in the database** (`[invalidation]`; `overview` or `funcache changes` says if it does).
+  Results then also end when one of their tables changes, usually some tens of milliseconds later, so TTLs can be longer. `min_ttl` is for tables that change
+  all the time; it means that results may be that old although the data has changed, so ask as you would for a TTL. Without this
+  setting `min_ttl` does nothing: do not choose a long TTL that relies on it unless you know that it is on.
 - Each database user has results of their own, unless an administrator lets several users share them.
 - Popular results are refreshed before they expire, so usually nobody waits when they do.
 - If many clients ask for the same missing result, the query runs once.

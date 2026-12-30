@@ -49,6 +49,10 @@ query. If the proxies rarely find anything, the shared cache costs more than it 
 *Missed* are popular results that expired without a refresh, for example because no connection was free, with
 the time their queries take. "Returned the same result" close to 100% means that a longer TTL would save work.
 
+**Changes in the database** is there if FunCache [follows the binary log](invalidation.md). It counts the queries that were asked again because the
+data of their result had changed, and how old these results were. *Data changes often* lists queries for which this happens so much that the cache helps little,
+with a minimum TTL that would change it. Whether results may be that old is your decision. `funcache changes` shows the tables.
+
 **Worth caching** lists queries that no rule covers yet. The proxy follows a sample of the queries and plays a cache with a
 TTL of 1 s, 10 s, 1 min and 10 min, without storing results. *cached* is the share of calls such a cache would have
 answered. *outdated* is how many of these answers would have differed from what the database really returned. The proposed
@@ -80,6 +84,11 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_refreshed_results_total{used}`, `funcache_refreshed_results_seconds_total{used}` | were refreshes useful, and their database time |
 | `funcache_refresh_missed_seconds_total` | query time of popular results that expired without a refresh |
 | `funcache_not_cached_total{reason}` | why queries could not use the cache |
+| `funcache_changes_followed` | 1 if the binary log is being followed and up to date |
+| `funcache_changes_up_to_date_seconds` | the time since the last proof that no change is missing, normally about 1 |
+| `funcache_changed_total`, `funcache_changed_younger_total{than}` | queries asked again because their data had changed, and how old the results were |
+| `funcache_unconfirmed_total` | queries asked again because it was not known whether the data had changed |
+| `funcache_changes_transactions_total`, `funcache_changes_bytes_total` | what was read from the binary log |
 | `funcache_server_primary{server}`, `funcache_server_readable{server}` | the role of each database server |
 | `funcache_server_up{server}`, `funcache_server_lag_seconds{server}`, `funcache_server_sessions{server}` | with a monitoring user |
 | `funcache_local_cache_bytes`, `funcache_local_cache_max_bytes{cache}` | groups with the same `cache` use the same space, so add up the limit with `sum(max by (instance, cache) (...))` |
@@ -93,6 +102,7 @@ Query texts contain no values: these are replaced by `?`.
 
 Alerts that are usually worth having: `funcache_shared_cache_available == 0`, and with a monitoring user
 `sum by (instance, db_cluster) (funcache_server_primary) == 0` and `funcache_server_up == 0`.
+When following changes also `funcache_changes_followed == 0`.
 
 ## What it costs
 

@@ -17,6 +17,7 @@ Use the MCP tools of FunCache if they are there, otherwise the command line (`FU
 | `report` | `funcache report --since 1h` |
 | `list_queries` | `funcache queries --sort load --json` |
 | `explain_query` | `funcache explain "SELECT ..." --user app --database shop` |
+| `changes` | `funcache changes` |
 | `list_rules` | `funcache rules` |
 | `set_query_rule` | `funcache set query ID --ttl 10s` |
 | `set_table_rule`, `set_user_rule` | `funcache set table db.t --ttl 5m`, `funcache set user u --ttl 10s` |
@@ -41,6 +42,15 @@ Use the MCP tools of FunCache if they are there, otherwise the command line (`FU
 6. **Note what was there before.** The MCP tools return it as `Before`. With the command line, run `funcache rules` first.
 7. **Check after a few minutes** with `report` and a short `since`: did "database time saved" go up, is the query answered from the
    cache, do its refreshes get used? If not, remove the rule. A rule that saves nothing is only a risk.
+
+## If changes in the database are followed
+
+`changes` says whether FunCache follows the binary log. If so, results end when their tables change, and the TTL is only the upper limit:
+
+- For tables that change rarely, a long TTL such as 10 min or 1 h costs no accuracy, apart from the limits in `funcache://docs/invalidation`.
+- `report` lists queries under *Data changes often*. For them, propose a `min_ttl`: how long a result may be used although its data has changed. This is
+  a decision about the product, like a TTL without invalidation. 1 to 5 s is often enough.
+- For data that must not be old, set `min_ttl: 0` with `hard` on the table.
 
 ## Reading the numbers
 

@@ -34,6 +34,8 @@ change its rules and limits.\n\
 be that old: `outdated_pct` says how often a cached answer would have differed, but only people know what is acceptable. \
 Ask if it is not clear.\n\
 - `explain_query` says whether a statement would be cached, and why not.\n\
+- If a server group follows changes in the database (`changes`), results end when their data changes, and the TTL is \
+only the longest time. `min_ttl` keeps results that long although the data has changed.\n\
 - Changes apply at once, on all proxies that share FoundationDB, and remain after a restart. The tools return what was \
 set before, so that a change can be taken back. Look at `report` with a short `since` afterwards.\n\
 - Percentages and times are measured on one proxy unless a tool says otherwise.\n\
@@ -82,6 +84,8 @@ struct Tool {
 
 const TTL: &str =
     "\"ttl\":{\"type\":\"string\",\"description\":\"How old results may be: 500ms, 10s, 5m, 1h. 0 = never cache\"}";
+
+const MIN_TTL: &str = r#""min_ttl":{"type":["string","null"],"description":"Up to this age, use results although the data has changed. Only matters if the server group follows changes (see `changes`)"}"#;
 
 const TOOLS: &[Tool] = &[
     Tool {
@@ -141,6 +145,16 @@ const TOOLS: &[Tool] = &[
         required: &[],
     },
     Tool {
+        name: "changes",
+        title: "Changes in the database",
+        about: "For server groups that follow the binary log, so that results end when their data changes: is it \
+                working, and which tables change so often that results are asked for again. `younger than 10s: 80%` \
+                means that a min_ttl of 10s would have saved 80% of these queries.",
+        changes: None,
+        args: "",
+        required: &[],
+    },
+    Tool {
         name: "list_rules",
         title: "Rules and limits",
         about: "The caching rules for queries, tables and users, and limits that were set while running.",
@@ -156,6 +170,7 @@ const TOOLS: &[Tool] = &[
         changes: Some(false),
         args: r#""id":{"type":"string","pattern":"^[0-9a-f]{16}$"},
 @TTL,
+@MIN_TTL,
 "prefetch":{"type":["boolean","null"],"description":"Refresh popular results before they expire; the default comes from the configuration"}"#,
         required: &["id"],
     },
@@ -167,6 +182,7 @@ const TOOLS: &[Tool] = &[
         changes: Some(false),
         args: r#""table":{"type":"string","description":"db.table, db.* or *; the most specific one counts"},
 @TTL,
+@MIN_TTL,
 "hard":{"type":["boolean","null"],"description":"Also limits query rules and comments"}"#,
         required: &["table"],
     },
@@ -177,6 +193,7 @@ const TOOLS: &[Tool] = &[
         changes: Some(false),
         args: r#""user":{"type":"string"},
 "ttl":{"type":["string","null"],"description":"How old results may be: 500ms, 10s, 5m, 1h. 0 = never cache for this user"},
+@MIN_TTL,
 "group":{"type":["string","null"],"description":"Users of the same group share results. ONLY for users with the same privileges: the server is not asked again when a result is used"},
 "ignore_comments":{"type":["boolean","null"]},
 "in_transaction":{"type":["string","null"],"enum":["never","until_write",null]}"#,
@@ -235,7 +252,7 @@ const TOOLS: &[Tool] = &[
 impl Tool {
     fn describe(&self) -> Value {
         let group = r#""server_group":{"type":"string","description":"Which one, if the proxy has several"}"#;
-        let args = self.args.replace("@TTL", TTL);
+        let args = self.args.replace("@TTL", TTL).replace("@MIN_TTL", MIN_TTL);
         let sep = if args.is_empty() { "" } else { "," };
         let props: Value = serde_json::from_str(&format!("{{{args}{sep}{group}}}")).unwrap_or_default();
         json!({
@@ -300,6 +317,11 @@ const DOCS: &[(&str, &str, &str)] = &[
         "server-groups",
         "Replicas, failover, server groups, users, limits, usage",
         include_str!("../docs/server-groups.md"),
+    ),
+    (
+        "invalidation",
+        "Results that end when their data changes: setup, checks, minimum TTL, limits",
+        include_str!("../docs/invalidation.md"),
     ),
     ("configuration", "All settings with their defaults", include_str!("../funcache.example.toml")),
 ];
@@ -378,6 +400,7 @@ async fn run(api: &impl Api, name: &str, args: &Map<String, Value>) -> Result<St
                 }
             }
         }
+        "changes" => report::changes_text(&api.call("GET", &at("/v1/changes"), None).await?),
         "list_rules" => serde_json::to_string_pretty(&api.call("GET", &at("/v1/rules"), None).await?["rules"])?,
         "set_query_rule" => {
             patch(format!("/v1/rules/queries/{}", encode(text("id").unwrap_or(""))), fields(&["id"])).await?
@@ -447,6 +470,7 @@ fn compact(r: &Value) -> Value {
         "rule": r["rule"],
         "would_hit_pct": by_ttl(&r["would_hit_pct"]),
         "outdated_pct": by_ttl(&r["outdated_pct"]),
+        "asked_again_after_changes": r["changed"],
         "refreshes": r["refresh"],
         "refreshes_unused": r["refresh_unused"],
     });
@@ -504,6 +528,16 @@ async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> 
         }
         if g["shared_state"] == "unavailable" {
             o += "  PROBLEM: FoundationDB does not answer; rules cannot be changed\n";
+        }
+        let i = &g["invalidation"];
+        if i["enabled"] == true {
+            match i["working"] == true {
+                true => o += "  changes in the database: followed; results end when their data changes\n",
+                false => {
+                    let why = i["problem"].as_str().unwrap_or("not connected yet");
+                    o += &format!("  PROBLEM: changes in the database are not known: {why}\n");
+                }
+            }
         }
         o += &format!("  proxies: {}\n", g["nodes"].as_array().map_or(0, |n| n.len()).max(1));
     }
@@ -812,7 +846,7 @@ mod tests {
         let list = |a| ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), None, a).1;
         let n = |v: &Value| v["result"]["tools"].as_array().unwrap().len();
         let (full, read) = (list(Access::Full), list(Access::Read));
-        assert_eq!((n(&full), n(&read)), (TOOLS.len(), 6));
+        assert_eq!((n(&full), n(&read)), (TOOLS.len(), 7));
         assert!(!read.to_string().contains("flush\""));
         let m = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "flush", "arguments": { "all": true } } });
         assert_eq!(ask(m, None, Access::Read).1["result"]["isError"], true);

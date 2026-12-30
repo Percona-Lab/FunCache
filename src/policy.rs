@@ -5,6 +5,7 @@ use crate::sql::{Block, Directive};
 use crate::stats::Digest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Longest accepted TTL. Also bounds how long write and flush marks must be remembered.
 pub const MAX_TTL_MS: u64 = 24 * 3600 * 1000;
@@ -59,6 +60,9 @@ pub struct UserRule {
     /// All cacheable queries of this user may be up to this old. 0 = never cache for this user.
     #[serde(default, with = "dur", skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u64>,
+    /// Up to this age, results may be used although the data has changed.
+    #[serde(default, with = "dur", skip_serializing_if = "Option::is_none")]
+    pub min_ttl: Option<u64>,
     /// Users of one group share cached results. Without a group every user has a private cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
@@ -75,6 +79,9 @@ pub struct TableRule {
     /// Data of this table may be up to this old. 0 = never cache.
     #[serde(with = "dur")]
     pub ttl: Option<u64>,
+    /// Changes of this table do not matter until a result is this old.
+    #[serde(default, with = "dur", skip_serializing_if = "Option::is_none")]
+    pub min_ttl: Option<u64>,
     /// The limit also applies to query rules and to comments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hard: bool,
@@ -85,6 +92,9 @@ pub struct TableRule {
 pub struct QueryRule {
     #[serde(with = "dur")]
     pub ttl: Option<u64>,
+    /// Up to this age, results may be used although the data has changed.
+    #[serde(default, with = "dur", skip_serializing_if = "Option::is_none")]
+    pub min_ttl: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefetch: Option<bool>,
     /// Free text, for example the query itself.
@@ -181,6 +191,17 @@ pub struct Grant {
     pub ttl_ms: u64,
     pub source: Source,
     pub prefetch: Option<bool>,
+}
+
+/// From which age on a result is given up when its tables change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mins {
+    /// For each table of the query.
+    pub each: Arc<[u64]>,
+    /// The smallest: for changes that could be in any table.
+    pub least: u64,
+    /// It is not known which tables the query reads.
+    pub unknown: bool,
 }
 
 /// The current rules, ready for lookups. Replaced as a whole when anything changes.
@@ -283,6 +304,25 @@ impl Policy {
         }
         let prefetch = dir.and_then(|d| d.prefetch).or(qr.and_then(|q| q.prefetch));
         Ok(Grant { ttl_ms: ttl.min(MAX_TTL_MS), source, prefetch })
+    }
+
+    /// Order: comment, query rule, table rule, user rule, default of the group. A `hard` table rule also limits the
+    /// first two. `tables` are those of the query, with their databases.
+    pub fn mins(&self, user: &str, d: &Digest, tables: &[String], dir: Option<Directive>, default: u64) -> Mins {
+        let ur = self.rules.users.get(user);
+        let dir = dir.filter(|_| !ur.is_some_and(|u| u.ignore_comments));
+        let explicit =
+            dir.and_then(|d| d.min_ttl_ms).or_else(|| self.rules.queries.get(&d.id_text).and_then(|q| q.min_ttl));
+        let base = explicit.or(ur.and_then(|u| u.min_ttl)).unwrap_or(default);
+        let one = |t: &String| match (explicit, self.table_rule(t)) {
+            (Some(e), Some(TableRule { min_ttl: Some(m), hard: true, .. })) => e.min(*m),
+            (None, Some(TableRule { min_ttl: Some(m), .. })) => *m,
+            _ => base,
+        };
+        let each: Arc<[u64]> = tables.iter().map(one).collect();
+        let unknown = d.shape.tables_unknown;
+        let least = each.iter().copied().min().unwrap_or(base);
+        Mins { least: if unknown { least.min(base) } else { least }, each, unknown }
     }
 
     /// Newest flush that concerns a result.
@@ -429,6 +469,31 @@ mod tests {
         let p = policy(&format!("[queries]\n\"{id}\" = {{ ttl = \"3s\" }}\n[tables]\n\"shop.cash\" = {{ ttl = 0 }}"));
         assert_eq!(ask(&p, "x", "select a from cash where id=8"), Ok((3_000, Source::Query)));
         assert_eq!(ask(&p, "x", "select b from cash where id=8"), Err(No::TableLimit));
+    }
+
+    #[test]
+    fn how_long_changes_do_not_matter() {
+        let p = policy(
+            r#"users = { app = { ttl = "10s", min_ttl = "3s" } }
+            tables = { "shop.hits" = { ttl = "60s", min_ttl = "9s" }, "shop.cash" = { ttl = "5s", min_ttl = 0, hard = true } }"#,
+        );
+        let ask = |p: &Policy, user: &str, q: &str| {
+            let s = sql::scan(q.as_bytes(), false);
+            let d = Digest::new(q.as_bytes(), &s);
+            let t: Vec<_> = d.shape.tables.iter().map(|t| qualify(t, "Shop")).collect();
+            let m = p.mins(user, &d, &t, s.directive, 1_000);
+            (m.each.to_vec(), m.least)
+        };
+        assert_eq!(ask(&p, "app", "select * from hits, items, cash"), (vec![0, 9_000, 3_000], 0));
+        assert_eq!(ask(&p, "bob", "select * from hits, items"), (vec![9_000, 1_000], 1_000));
+        let q = "/* sqlcache: ttl=1m, min_ttl=20s */ select * from hits, items";
+        assert_eq!(ask(&p, "app", q), (vec![20_000, 20_000], 20_000));
+        assert_eq!(ask(&p, "app", &format!("{q}, cash")), (vec![0, 20_000, 20_000], 0));
+        assert_eq!(ask(&p, "app", "select 1"), (vec![], 3_000));
+        let s = sql::scan(q.as_bytes(), false);
+        let id = Digest::new(q.as_bytes(), &s).id_text.clone();
+        let p = policy(&format!("[queries]\n\"{id}\" = {{ ttl = \"3s\", min_ttl = \"2s\" }}"));
+        assert_eq!(ask(&p, "app", &q[q.find("select").unwrap()..]).1, 2_000);
     }
 
     #[test]

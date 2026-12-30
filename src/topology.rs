@@ -83,6 +83,7 @@ pub struct View {
 
 pub struct Topology {
     cfg: Monitor,
+    reader: String,
     max_lag: u64,
     pub servers: ArcSwap<Vec<Arc<Server>>>,
     pub view: watch::Sender<Arc<View>>,
@@ -126,6 +127,7 @@ impl Topology {
         let view = View { kind: "single", primary: fixed.then(|| first.clone()), ..Default::default() };
         Topology {
             cfg: cfg.monitor.clone(),
+            reader: if cfg.invalidation.enabled { cfg.invalidation_account("").0 } else { String::new() },
             max_lag: cfg.reads.max_lag.0,
             servers: ArcSwap::from_pointee(servers),
             view: watch::Sender::new(Arc::new(view)),
@@ -182,7 +184,7 @@ impl Topology {
                     if conn.is_none() {
                         conn = Some(b.login(&s, &user, &pw, 0).await?);
                     }
-                    facts(conn.as_mut().unwrap()).await
+                    facts(conn.as_mut().unwrap(), &me.reader).await
                 };
                 let limit = Duration::from_millis(me.cfg.interval.0.max(2_000));
                 let r = tokio::time::timeout(limit, look).await.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")));
@@ -439,8 +441,8 @@ fn decide(s: &[Option<Facts>], last: Option<usize>, was: &[usize], stray: &[bool
     d
 }
 
-/// Ask a server about its role.
-async fn facts(c: &mut BackConn) -> Result<Facts> {
+/// Ask a server about its role. `reader`: the account with which proxies read the binary log.
+async fn facts(c: &mut BackConn, reader: &str) -> Result<Facts> {
     let get = |r: &Row, names: &[&str]| -> String {
         names.iter().find_map(|n| r.get(*n)).cloned().flatten().unwrap_or_default()
     };
@@ -552,14 +554,15 @@ async fn facts(c: &mut BackConn) -> Result<Facts> {
     if r.is_empty() || f.peers.is_empty() {
         // report_host is not set: the address the replica connects from, and the port of this server.
         let q = if maria {
-            "select host from information_schema.processlist where command = 'Binlog Dump'"
+            "select host, user from information_schema.processlist where command = 'Binlog Dump'"
         } else {
-            "select processlist_host as host from performance_schema.threads where processlist_command like 'Binlog Dump%'"
+            "select processlist_host as host, processlist_user as user from performance_schema.threads where processlist_command like 'Binlog Dump%'"
         };
         for r in rows(c, q).await.unwrap_or_default() {
             let h = get(&r, &["host"]);
             let h = h.rsplit_once(':').map_or(h.as_str(), |x| x.0);
-            if !h.is_empty() {
+            // Proxies that follow changes look like replicas.
+            if !h.is_empty() && get(&r, &["user"]) != reader {
                 f.peers.push((format!("{h}:{port}"), None));
             }
         }

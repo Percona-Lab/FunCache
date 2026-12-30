@@ -79,6 +79,7 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/v1/users", get(users))
         .route("/v1/usage", get(usage))
         .route("/v1/servers", get(servers))
+        .route("/v1/changes", get(changes))
         .route("/v1/queries", get(queries))
         .route("/v1/report", get(show_report))
         .route("/v1/rules", get(rules))
@@ -159,6 +160,15 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
                 Source::User => "the rule for the user",
                 Source::Table => "the rules for its tables",
             });
+            if a.changes.on {
+                let t: Vec<_> = d.shape.tables.iter().map(|t| crate::policy::qualify(t, &q.database)).collect();
+                let m = policy.mins(&q.user, &d, &t, sc.directive, a.changes.min_ttl);
+                v["min_ttl_ms"] = json!(m.least.min(g.ttl_ms));
+                v["ends_early"] = json!(match m.unknown {
+                    true => "when any table changes, because it is not known which ones it reads",
+                    false => "when one of its tables changes",
+                });
+            }
             v["refreshed_before_expiry"] = json!(g.prefetch.unwrap_or(a.cfg.prefetch.enabled));
             let u = policy.rules.users.get(&q.user);
             let shared = u.and_then(|u| u.group.as_ref());
@@ -178,8 +188,15 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
         }
     }
     let mut notes = vec![];
-    if sc.directive.is_some_and(|d| d.ttl_ms.is_none() && !d.refresh && d.prefetch.is_none()) {
+    if sc.directive.is_some_and(|d| d.ttl_ms.is_none() && d.min_ttl_ms.is_none() && !d.refresh && d.prefetch.is_none())
+    {
         notes.push("The sqlcache comment has no time that can be understood. Example: /* sqlcache: ttl=30s */");
+    }
+    let min = |t: Option<u64>| t.is_some_and(|t| t > 0);
+    let q_min = policy.rules.queries.get(&d.id_text).and_then(|q| q.min_ttl);
+    if !a.changes.on && (min(sc.directive.and_then(|d| d.min_ttl_ms)) || min(q_min)) {
+        notes
+            .push("min_ttl has no effect: this server group does not follow changes in the database ([invalidation]).");
     }
     if d.shape.nondeterministic {
         notes.push(
@@ -352,6 +369,44 @@ async fn users(State(all): S, uri: Uri) -> Out {
     Ok(Json(out.into_iter().map(|x| x.1).collect()))
 }
 
+/// Changes in the database, as far as they are followed. By group.
+async fn changes(State(all): S, uri: Uri) -> Out {
+    let one = |a: &Arc<App>| {
+        let mut v = changes_of(a);
+        v["tables"] = serde_json::to_value(a.changes.list(100)).unwrap_or_default();
+        v
+    };
+    Ok(Json(chosen(&all, &uri)?.iter().map(one).collect()))
+}
+fn changes_of(a: &App) -> Value {
+    let (c, t) = (&a.changes, a.reg.stripes.totals());
+    if !c.on {
+        return json!({ "server_group": a.cfg.cluster, "enabled": false });
+    }
+    let b = c.beat();
+    let by_age: serde_json::Map<_, _> =
+        ["1s", "10s", "1m", "10m"].iter().zip(t.changed_age).map(|(k, n)| (k.to_string(), json!(n))).collect();
+    json!({
+        "server_group": a.cfg.cluster,
+        "enabled": true,
+        "working": c.working(),
+        "problem": b.problem,
+        "up_to_date_ms_ago": c.delay_ms(),
+        "read_by_proxy": b.node,
+        "read_from": b.server,
+        "position": b.position,
+        "number": c.seq(),
+        "transactions": b.transactions,
+        "bytes": b.bytes,
+        "views_of_unknown_content": b.unknown_views,
+        "min_ttl_ms": c.min_ttl,
+        // Queries that went to the database because of changes, and how many of the results were younger than this.
+        "asked_again": t.changed,
+        "asked_again_younger_than": by_age,
+        "asked_again_unconfirmed": t.unconfirmed,
+    })
+}
+
 async fn servers(State(all): S, uri: Uri) -> Out {
     Ok(Json(chosen(&all, &uri)?.iter().flat_map(|a| servers_of(a)).collect()))
 }
@@ -423,6 +478,7 @@ async fn status_of(a: &App) -> Value {
             "max_bytes": a.cfg.fdb.max_size.0, "quota_bytes": a.quota.load().shared_size.map(|q| q.0),
             "full": s.full.load(Relaxed) })),
         "shared_state": state,
+        "invalidation": changes_of(a),
         "running_queries_shared_by_clients": a.local().flights.len(),
         "totals": totals(a),
         "nodes": nodes,
@@ -782,6 +838,45 @@ fn metrics_of(a: &App, p: &mut Page) {
         "Database time of queries that could not use the cache.",
         &used(t.not_cached_us.map(secs)),
     );
+    if a.changes.on {
+        let (c, b) = (&a.changes, a.changes.beat());
+        p.one(
+            "changes_followed",
+            "gauge",
+            "1 if changes in the database are known, so that outdated results are not used.",
+            c.working() as u8 as f64,
+        );
+        if let Some(ms) = c.delay_ms() {
+            p.one(
+                "changes_up_to_date_seconds",
+                "gauge",
+                "Since when this proxy last knew all changes. Normally about one second.",
+                ms as f64 / 1000.0,
+            );
+        }
+        if b.node == a.node {
+            // From one proxy only, so that sums are right.
+            p.count("changes_transactions_total", "Transactions read from the binary log.", b.transactions);
+            p.count("changes_bytes_total", "Bytes read from the binary log.", b.bytes);
+        }
+        p.count(
+            "changed_total",
+            "Queries that went to the database because data had changed since the result was stored.",
+            t.changed,
+        );
+        p.split(
+            "changed_younger_total",
+            "than",
+            "How many of these results were younger than this: with it as min_ttl, they would have been used.",
+            &["1s", "10s", "1m", "10m"].iter().zip(t.changed_age).map(|(k, n)| (*k, n as f64)).collect::<Vec<_>>(),
+        );
+        p.count(
+            "unconfirmed_total",
+            "Queries that went to the database because changes were not known and the result was older than \
+             invalidation.fallback_ttl.",
+            t.unconfirmed,
+        );
+    }
     p.count("too_large_total", "Results larger than cache.max_result.", t.too_large);
 
     p.one("local_cache_bytes", "gauge", "Memory used by the results of this server group.", t.local_bytes as f64);
@@ -1011,6 +1106,14 @@ fn metrics_of(a: &App, p: &mut Page) {
                 ("database", |c| c.calls.saturating_sub(c.hits()) as f64),
             ],
         );
+        if a.changes.on {
+            each(
+                "query_changed_total",
+                "Calls that went to the database because data had changed since the result was stored.",
+                "",
+                &[("", |c| c.changed as f64)],
+            );
+        }
         each(
             "query_database_seconds_total",
             "Database time of the pattern, refreshes included.",

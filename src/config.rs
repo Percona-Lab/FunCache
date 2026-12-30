@@ -93,6 +93,7 @@ section!(Config {
     admin: Admin = Admin::default(),
     stats: Stats = Stats::default(),
     monitor: Monitor = Monitor::default(),
+    invalidation: Invalidation = Invalidation::default(),
     reads: Reads = Reads::default(),
     /// Of the whole group.
     quota: Quota = Quota::default(),
@@ -133,6 +134,7 @@ section!(Group {
     users: Vec<String> = vec![],
     backend: Backend = Backend::default(),
     monitor: Option<Monitor> = None,
+    invalidation: Option<Invalidation> = None,
     reads: Reads = Reads::default(),
     prefetch: Option<Prefetch> = None,
     policy: Policy = Policy::default(),
@@ -155,6 +157,18 @@ section!(Monitor {
     discover: bool = true,
     /// Different accounts for some servers, by address.
     servers: BTreeMap<String, Account> = Default::default(),
+});
+
+section!(Invalidation {
+    /// Follow the binary log of the server, and stop using results whose tables have changed.
+    enabled: bool = false,
+    /// An account that may read the log. Without: the one of the monitor.
+    user: Option<String> = None,
+    password: String = String::new(),
+    /// Results may be used until this age although the data has changed. Rules can say something else.
+    min_ttl: Ms = Ms(0),
+    /// Results are used up to this age while it is not known what changes.
+    fallback_ttl: Ms = Ms(10_000),
 });
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -332,6 +346,17 @@ impl Config {
         c.check()?;
         Ok(c)
     }
+    /// User and password for reading the binary log of a server.
+    pub fn invalidation_account(&self, address: &str) -> (String, String) {
+        if let Some(u) = &self.invalidation.user {
+            return (u.clone(), self.invalidation.password.clone());
+        }
+        let m = &self.monitor;
+        match m.servers.get(address) {
+            Some(a) => (a.user.clone(), a.password.clone()),
+            None => (m.user.clone().unwrap_or_default(), m.password.clone()),
+        }
+    }
     /// The settings of each server group.
     pub fn groups(&self) -> Vec<Config> {
         if self.group.is_empty() {
@@ -342,6 +367,7 @@ impl Config {
             listen: g.listen.clone(),
             backend: g.backend.clone(),
             monitor: g.monitor.clone().unwrap_or(self.monitor.clone()),
+            invalidation: g.invalidation.clone().unwrap_or(self.invalidation.clone()),
             reads: g.reads.clone(),
             prefetch: g.prefetch.clone().unwrap_or(self.prefetch.clone()),
             policy: g.policy.clone(),
@@ -451,6 +477,12 @@ impl Config {
             self.monitor.user.is_some() || self.reads.listen.is_none(),
             "reads.listen needs monitor.user, to find the replicas and how far they are behind"
         );
+        let i = &self.invalidation;
+        ensure!(
+            !i.enabled || i.user.is_some() || self.monitor.user.is_some(),
+            "invalidation needs an account that may read the binary log: set invalidation.user or monitor.user"
+        );
+        ensure!(i.min_ttl.0 <= crate::policy::MAX_TTL_MS, "invalidation.min_ttl: at most 24h");
         Ok(())
     }
 }

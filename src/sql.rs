@@ -43,6 +43,8 @@ impl Tok {
 pub struct Directive {
     /// 0 means "do not cache".
     pub ttl_ms: Option<u64>,
+    /// Up to this age, changes of the data do not matter.
+    pub min_ttl_ms: Option<u64>,
     pub prefetch: Option<bool>,
     /// Ignore the stored result, run the query and store the new result.
     pub refresh: bool,
@@ -90,6 +92,7 @@ fn parse_directive(body: &str) -> Option<Directive> {
                 ("off", _) => d.ttl_ms = Some(0),
                 ("refresh", _) => d.refresh = true,
                 ("ttl", v) => d.ttl_ms = parse_duration_ms(v),
+                ("min_ttl", v) => d.min_ttl_ms = parse_duration_ms(v),
                 ("prefetch", v) => d.prefetch = Some(matches!(v, "" | "on" | "1" | "true")),
                 _ => tracing::debug!("unknown sqlcache directive: {part}"),
             }
@@ -798,6 +801,111 @@ fn effect(sql: &[u8], toks: &[Tok]) -> Effect {
     }
 }
 
+/// The tables that a query reads, with their databases. None = unknown.
+pub fn tables_of(q: &str, db: &str) -> Option<Vec<String>> {
+    let sc = scan(q.as_bytes(), false);
+    let (t, unknown) = tables(q.as_bytes(), &sc.toks);
+    (!unknown && !sc.broken).then(|| t.iter().map(|t| crate::policy::qualify(t, db)).collect())
+}
+
+/// The tables whose content, or meaning, a statement from the binary log changes. None = could be any.
+pub fn changed_tables(sql: &[u8], db: &str) -> Option<Vec<String>> {
+    let sc = scan(sql, false);
+    let toks = &sc.toks[..];
+    let w = |i: usize| toks.get(i).map(|t| lower(sql, t)).unwrap_or_default();
+    let full = |t: String| if t.contains('.') { t } else { format!("{}.{t}", db.to_lowercase()) };
+    // The name at this position, and the position after it.
+    let name = |i: usize| -> Option<(String, usize)> {
+        let one = |i: usize| {
+            let t = toks.get(i).filter(|t| matches!(t.t, T::Word | T::Ident))?;
+            Some(original(sql, t).to_lowercase())
+        };
+        let a = one(i)?;
+        if toks.get(i + 1).is_some_and(|t| t.t == T::P(b'.')) {
+            return Some((format!("{a}.{}", one(i + 2)?), i + 3));
+        }
+        Some((full(a), i + 1))
+    };
+    let skip = |mut i: usize, words: &[&str]| {
+        while words.contains(&w(i).as_str()) {
+            i += 1;
+        }
+        i
+    };
+    let has = |x: &str| toks.iter().any(|t| t.t == T::Word && word_eq(sql, t, x));
+    if sc.broken {
+        return None;
+    }
+    if toks.is_empty() {
+        return Some(vec![]);
+    }
+    let first = w(0);
+    match first.as_str() {
+        "grant" | "revoke" | "analyze" | "optimize" | "repair" | "flush" | "set" | "check" | "install"
+        | "uninstall" => Some(vec![]),
+        "insert" | "update" | "delete" | "replace" | "with" | "load" => match effect(sql, toks) {
+            Effect::Write(Some(t)) => Some(t.into_iter().map(full).collect()),
+            _ => None,
+        },
+        "truncate" => Some(vec![name(skip(1, &["table"]))?.0]),
+        "create" | "alter" | "drop" => {
+            // What is it about? The first of these words.
+            let kinds = [
+                "table",
+                "view",
+                "index",
+                "user",
+                "role",
+                "database",
+                "schema",
+                "trigger",
+                "event",
+                "server",
+                "tablespace",
+                "sequence",
+                "function",
+                "procedure",
+                "package",
+            ];
+            let at = toks.iter().position(|t| t.t == T::Word && kinds.iter().any(|k| word_eq(sql, t, k)))?;
+            match w(at).as_str() {
+                "index" | "user" | "role" | "trigger" | "event" | "server" | "tablespace" => Some(vec![]),
+                "database" | "schema" if first != "drop" => Some(vec![]),
+                "table" | "view" if first == "alter" && (has("rename") || has("exchange")) => None,
+                "table" | "view" => {
+                    let mut out = vec![];
+                    let mut i = skip(at + 1, &["if", "not", "exists"]);
+                    loop {
+                        let (n, next) = name(i)?;
+                        out.push(n);
+                        if first != "drop" || toks.get(next).is_none_or(|t| t.t != T::P(b',')) {
+                            return Some(out);
+                        }
+                        i = next + 1;
+                    }
+                }
+                _ => None,
+            }
+        }
+        "rename" if matches!(w(1).as_str(), "table" | "tables") => {
+            let mut out = vec![];
+            let mut i = skip(2, &["if", "exists"]);
+            while i < toks.len() {
+                if toks[i].t == T::P(b',') || w(i) == "to" && toks[i].t == T::Word {
+                    i += 1;
+                    continue;
+                }
+                let (n, next) = name(i)?;
+                out.push(n);
+                i = next;
+            }
+            Some(out)
+        }
+        "rename" if w(1) == "user" => Some(vec![]),
+        _ => None,
+    }
+}
+
 fn original(sql: &[u8], t: &Tok) -> String {
     let x = String::from_utf8_lossy(t.text(sql)).into_owned();
     if t.t == T::Ident { x[1..x.len() - 1].replace("``", "`") } else { x }
@@ -1011,7 +1119,7 @@ mod tests {
     fn comments_and_directives() {
         let q = "select /* sqlcache: ttl=1.5s, prefetch=off */ a from t /* trace=1 */";
         let s = scan(q.as_bytes(), false);
-        assert_eq!(s.directive, Some(Directive { ttl_ms: Some(1500), prefetch: Some(false), refresh: false }));
+        assert_eq!(s.directive, Some(Directive { ttl_ms: Some(1500), prefetch: Some(false), ..Default::default() }));
         let c: String = s.canon.iter().map(|&(a, b)| &q[a as usize..b as usize]).collect();
         assert_eq!(c, "select  a from t ");
         let s = scan(b"/*+ ;cache_ttl=250 */ select 1", false);
@@ -1022,6 +1130,40 @@ mod tests {
         let q = "-- sqlcache: ttl=2s\n\nselect a -- other\nfrom t";
         let s = scan(q.as_bytes(), false);
         assert_eq!((s.directive.unwrap().ttl_ms, s.cut.len()), (Some(2000), 0));
+        let d = scan(b"/* sqlcache: ttl=10m, min_ttl=5s */ select 1", false).directive.unwrap();
+        assert_eq!((d.ttl_ms, d.min_ttl_ms), (Some(600_000), Some(5_000)));
+    }
+
+    #[test]
+    fn statements_in_the_binary_log() {
+        let v = |q: &str| changed_tables(q.as_bytes(), "Db").map_or("any".into(), |t| t.join(" "));
+        for (q, want) in [
+            ("CREATE TABLE T (a int, key (a))", "db.t"),
+            ("create table if not exists `x`.`My t` like y", "x.my t"),
+            ("create temporary table a (b int)", "db.a"),
+            ("CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1", "db.v"),
+            ("create or replace view o.v as select * from t", "o.v"),
+            ("DROP TABLE IF EXISTS `a`, b.c /* generated by server */", "db.a b.c"),
+            ("drop view v", "db.v"),
+            ("alter table t add column x int", "db.t"),
+            ("alter table t rename to u", "any"),
+            ("alter table t exchange partition p with table u", "any"),
+            ("rename table t to _t_old, `_t_new` to t", "db.t db._t_old db._t_new db.t"),
+            ("truncate table t", "db.t"),
+            ("truncate o.t", "o.t"),
+            ("create index i on t (a)", ""),
+            ("create user a identified by 'x'", ""),
+            ("grant all on *.* to a", ""),
+            ("create database x", ""),
+            ("drop database x", "any"),
+            ("create function f() returns int return 1", "any"),
+            ("create definer=`a`@`b` trigger x before insert on t for each row set @a=1", ""),
+            ("insert into t select * from u", "db.t db.u"),
+            ("something new", "any"),
+            ("# Dummy event replacing event type 160", ""),
+        ] {
+            assert_eq!(v(q), want, "{q}");
+        }
     }
 
     #[test]

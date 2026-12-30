@@ -1,0 +1,893 @@
+//! Finding out that cached results are out of date, by following the binary log of a server group.
+//!
+//! One proxy reads the log. It gives every batch of changes a number and tells the other proxies through FoundationDB.
+//! A result remembers the number that was current when its query started: it is outdated if one of its tables
+//! changed after that. Numbers instead of times, because clocks differ and queries take a while.
+
+use crate::app::App;
+use crate::binlog::{Batch, Changed, GtidSet, Position, Reader};
+use crate::cache::{Entry, Stored};
+use crate::config::Config;
+use crate::mysql::backend::{BackConn, rows};
+use crate::mysql::wire::parse_error;
+use crate::policy::Mins;
+use crate::sql;
+use crate::stats::now_ms;
+use crate::topology::Server;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use dashmap::DashMap;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+/// In place of a table: everything.
+pub const ALL: &str = "*";
+/// Without a sign that all changes are known for this long, results are trusted for `fallback_ttl` only.
+const LATE: Duration = Duration::from_secs(5);
+/// More tables than this are not listed one by one.
+const MAX_LIST: usize = 500;
+const MAX_TABLES: usize = 100_000;
+
+/// The reader tells this about once per second, and also what is wrong.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Beat {
+    /// Counts the times that everything up to the present had been read.
+    pub n: u64,
+    pub node: String,
+    pub server: String,
+    pub position: String,
+    pub problem: Option<String>,
+    /// Views whose definition the account may not see: any change of data counts as a change of them.
+    pub unknown_views: u64,
+    pub transactions: u64,
+    pub bytes: u64,
+}
+
+/// What a proxy learns from the shared state.
+pub struct News {
+    pub seq: u64,
+    /// Number and tables of each batch.
+    pub marks: Vec<(u64, Vec<String>)>,
+    pub beat: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Mark {
+    /// Number of the last change.
+    seq: u64,
+    changes: u64,
+    at: u64,
+    /// Cached results that could not be used because of it.
+    spoiled: u64,
+}
+
+#[derive(Serialize)]
+pub struct TableChanges {
+    pub table: String,
+    /// Batches with changes of this table since the start of the proxy.
+    pub changes: u64,
+    pub changed_at: u64,
+    /// Queries that went to the database because of them.
+    pub spoiled: u64,
+}
+
+/// Why a result can't be used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Old {
+    /// Its age, and which of its tables, if one can be named.
+    Changed(u64, Option<usize>),
+    /// Older than `fallback_ttl` while changes are not known.
+    Unconfirmed,
+}
+
+/// The changes of one server group.
+pub struct Changes {
+    pub on: bool,
+    pub min_ttl: u64,
+    fallback: u64,
+    /// All changes up to this number are in `tables`.
+    seq: AtomicU64,
+    all: AtomicU64,
+    tables: DashMap<String, Mark>,
+    /// When the numbers were reached.
+    times: Mutex<VecDeque<(u64, u64)>>,
+    working: AtomicBool,
+    /// When `beat.n` changed last.
+    confirmed: Mutex<Option<Instant>>,
+    beat: Mutex<Beat>,
+}
+
+impl Changes {
+    pub fn new(cfg: &Config) -> Self {
+        let i = &cfg.invalidation;
+        Changes {
+            on: i.enabled,
+            min_ttl: i.min_ttl.0,
+            fallback: i.fallback_ttl.0,
+            seq: AtomicU64::new(0),
+            all: AtomicU64::new(0),
+            tables: Default::default(),
+            times: Default::default(),
+            working: AtomicBool::new(false),
+            confirmed: Default::default(),
+            beat: Default::default(),
+        }
+    }
+
+    /// For a query that starts now, on data from this time: the changes that it sees for sure.
+    pub fn position(&self, created: u64, behind_ms: u64) -> u64 {
+        if !self.on {
+            return 0;
+        }
+        if behind_ms == 0 {
+            return self.seq.load(Acquire);
+        }
+        let t = self.times.lock();
+        let i = t.partition_point(|x| x.0 < created);
+        if i > 0 { t[i - 1].1 } else { 0 }
+    }
+
+    /// Does a result still show the data as it is, or as old as is accepted?
+    pub fn check(&self, s: &Stored, tables: &[String], mins: &Mins) -> Result<(), Old> {
+        if !self.on {
+            return Ok(());
+        }
+        let age = now_ms().saturating_sub(s.created);
+        self.changed(s.pos, age, tables, mins)?;
+        self.confirmed(age, mins)
+    }
+    /// The same for a result in local memory, which remembers what has been checked.
+    pub fn check_entry(&self, e: &Entry, tables: &[String], mins: &Mins) -> Result<(), Old> {
+        if !self.on {
+            return Ok(());
+        }
+        let seq = self.seq.load(Acquire);
+        let done = e.checked.load(Relaxed) >= seq;
+        if done && self.working.load(Relaxed) {
+            return Ok(());
+        }
+        let age = now_ms().saturating_sub(e.s.created);
+        if !done {
+            self.changed(e.s.pos, age, tables, mins)?;
+            // Accepted for its age only: look again next time.
+            if self.changed(e.s.pos, u64::MAX, tables, mins).is_ok() {
+                e.checked.store(seq, Relaxed);
+            }
+        }
+        self.confirmed(age, mins)
+    }
+    /// Is there any change that will count sooner or later?
+    pub fn any(&self, s: &Stored, tables: &[String], mins: &Mins) -> bool {
+        self.on && self.changed(s.pos, u64::MAX, tables, mins).is_err()
+    }
+
+    fn confirmed(&self, age: u64, mins: &Mins) -> Result<(), Old> {
+        let ok = self.working.load(Relaxed) || age < self.fallback.max(mins.least);
+        if ok { Ok(()) } else { Err(Old::Unconfirmed) }
+    }
+    fn changed(&self, pos: u64, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
+        if pos >= self.seq.load(Acquire) {
+            return Ok(());
+        }
+        // Without knowing its tables, every change counts.
+        if age >= mins.least && (mins.unknown || self.all.load(Relaxed) > pos) {
+            return Err(Old::Changed(age, None));
+        }
+        for (i, t) in tables.iter().enumerate() {
+            if age >= mins.each[i] && self.tables.get(t).is_some_and(|m| m.seq > pos) {
+                return Err(Old::Changed(age, Some(i)));
+            }
+        }
+        Ok(())
+    }
+    /// A query went to the server because of a change of this table.
+    pub fn spoiled(&self, table: &str) {
+        if let Some(mut m) = self.tables.get_mut(table) {
+            m.spoiled += 1;
+        }
+    }
+
+    fn apply(&self, news: News) {
+        let now = now_ms();
+        for (seq, tables) in &news.marks {
+            for t in tables {
+                if t == ALL || self.tables.len() >= MAX_TABLES && !self.tables.contains_key(t) {
+                    self.all.fetch_max(*seq, Relaxed);
+                } else {
+                    let mut m = self.tables.entry(t.clone()).or_default();
+                    m.seq = m.seq.max(*seq);
+                    (m.changes, m.at) = (m.changes + 1, now);
+                }
+            }
+        }
+        if news.seq != self.seq.load(Relaxed) {
+            // The last step: whoever sees the number finds its marks.
+            self.seq.store(news.seq, Release);
+            let mut t = self.times.lock();
+            // Of many within a moment, the first and the last are enough: data from between looks older than it is.
+            if t.len() >= 2 && t[t.len() - 2].0 + 100 > now {
+                t.pop_back();
+            }
+            t.push_back((now, news.seq));
+            if t.len() > 6_000 {
+                t.pop_front();
+            }
+        }
+        if let Some(b) = news.beat.and_then(|b| serde_json::from_slice::<Beat>(&b).ok()) {
+            let mut old = self.beat.lock();
+            // The first beat of a reader can be from long ago.
+            if b.node == old.node && b.n != old.n {
+                *self.confirmed.lock() = Some(Instant::now());
+            }
+            *old = b;
+        }
+    }
+    fn tick(&self, group: &str) {
+        let ok = self.confirmed.lock().is_some_and(|t| t.elapsed() < LATE);
+        if ok != self.working.swap(ok, Relaxed) {
+            if ok {
+                tracing::info!("{group}: following changes in the database");
+            } else {
+                let why = self.beat.lock().problem.clone().unwrap_or("no news from the reader".into());
+                let ttl = crate::policy::duration(self.fallback);
+                tracing::warn!("{group}: changes in the database are not known, using a TTL of {ttl}: {why}");
+            }
+        }
+    }
+    pub fn working(&self) -> bool {
+        self.on && self.working.load(Relaxed)
+    }
+    pub fn beat(&self) -> Beat {
+        self.beat.lock().clone()
+    }
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Relaxed)
+    }
+    /// ms since everything was known.
+    pub fn delay_ms(&self) -> Option<u64> {
+        self.confirmed.lock().map(|t| t.elapsed().as_millis() as u64)
+    }
+    /// Tables that changed, those that cost most first.
+    pub fn list(&self, n: usize) -> Vec<TableChanges> {
+        let one = |m: dashmap::mapref::multiple::RefMulti<String, Mark>| TableChanges {
+            table: m.key().clone(),
+            changes: m.changes,
+            changed_at: m.at,
+            spoiled: m.spoiled,
+        };
+        let mut v: Vec<_> = self.tables.iter().map(one).collect();
+        v.sort_by_key(|t| std::cmp::Reverse((t.spoiled, t.changes)));
+        v.truncate(n);
+        v
+    }
+}
+
+/// Up to where all changes have been announced. The next reader continues here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Place {
+    /// Identifies the server.
+    server: String,
+    pos: Position,
+}
+
+/// Follow the changes, and be the one who reads the log if nobody else does.
+pub fn start(app: &Arc<App>) {
+    if !app.changes.on {
+        return;
+    }
+    let a = app.clone();
+    tokio::spawn(async move {
+        let name = a.cfg.cluster.clone();
+        loop {
+            match &a.state {
+                Some(s) => match s.follow(a.changes.seq()).await {
+                    Ok((news, w)) => {
+                        a.changes.apply(news);
+                        a.changes.tick(&name);
+                        let _ = tokio::time::timeout(Duration::from_secs(1), w).await;
+                    }
+                    Err(e) => {
+                        tracing::debug!("{name}: reading changes: {e:#}");
+                        a.changes.tick(&name);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                },
+                None => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    a.changes.tick(&name);
+                }
+            }
+        }
+    });
+    let a = app.clone();
+    tokio::spawn(async move {
+        loop {
+            let ours = match &a.state {
+                Some(s) => s.lead().await.unwrap_or(false),
+                None => true,
+            };
+            if ours {
+                Announcer::new(&a).run().await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
+struct Abort<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for Abort<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The one proxy that reads the log and tells the others.
+struct Announcer {
+    app: Arc<App>,
+    beat: Beat,
+    /// None = unknown: what is cached can't be trusted.
+    place: Option<Place>,
+    _renew: Option<Abort<()>>,
+}
+
+/// Another proxy has taken over.
+#[derive(Debug)]
+struct Lost;
+/// The saved position is of no use here.
+#[derive(Debug)]
+struct Reset(String);
+impl std::error::Error for Lost {}
+impl std::error::Error for Reset {}
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("another proxy reads the binary log now")
+    }
+}
+impl std::fmt::Display for Reset {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Announcer {
+    fn new(app: &Arc<App>) -> Self {
+        let renew = app.state.clone().map(|s| {
+            Abort(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = s.lead().await;
+                }
+            }))
+        });
+        let beat = Beat { n: app.changes.beat().n, node: app.node.clone(), ..Default::default() };
+        Announcer { app: app.clone(), beat, place: None, _renew: renew }
+    }
+
+    async fn run(mut self) {
+        if let Some(s) = &self.app.state {
+            match s.reader_place().await {
+                Ok(p) => self.place = p.and_then(|p| serde_json::from_slice(&p).ok()),
+                Err(_) => return,
+            }
+        }
+        loop {
+            let started = Instant::now();
+            let Err(e) = self.read().await;
+            if e.is::<Lost>() {
+                return;
+            }
+            if e.is::<Reset>() {
+                self.place = None;
+            }
+            let why = format!("{e:#}");
+            if self.beat.problem.as_ref() != Some(&why) {
+                tracing::warn!("{}: reading the binary log: {why}", self.app.cfg.cluster);
+            }
+            self.beat.problem = Some(why);
+            if self.announce(vec![]).await.is_err_and(|e| e.is::<Lost>()) {
+                return;
+            }
+            // Often a failover: look again soon, but not all the time.
+            let pause = if started.elapsed() > Duration::from_secs(10) { 100 } else { 1_000 };
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+        }
+    }
+
+    /// Tell all proxies which tables changed, that we are alive, and how far we are.
+    async fn announce(&self, tables: Vec<String>) -> Result<()> {
+        let tables = if tables.len() > MAX_LIST { vec![ALL.to_string()] } else { tables };
+        let beat = serde_json::to_vec(&self.beat)?;
+        if let Some(s) = &self.app.state {
+            let place = self.place.as_ref().map(serde_json::to_vec).transpose()?;
+            // A lost change would never be found again.
+            let mut left = 20;
+            return loop {
+                match s.announce(&tables, place.as_deref(), &beat).await {
+                    Ok(true) => break Ok(()),
+                    Ok(false) => break Err(Lost.into()),
+                    Err(e) if left == 0 => break Err(e.context("announcing changes")),
+                    Err(_) => left -= 1,
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
+        }
+        let c = &self.app.changes;
+        let seq = c.seq() + !tables.is_empty() as u64;
+        c.apply(News { seq, marks: vec![(seq, tables)], beat: Some(beat) });
+        c.tick(&self.app.cfg.cluster);
+        Ok(())
+    }
+
+    /// Follow the log of the primary until something goes wrong.
+    async fn read(&mut self) -> Result<std::convert::Infallible> {
+        let app = self.app.clone();
+        let mut servers = app.backend.servers.view.subscribe();
+        let server = app.backend.servers.primary(Duration::from_secs(5)).await?;
+        let (user, pw) = app.cfg.invalidation_account(&server.address);
+        let login = || app.backend.login(&server, &user, &pw, 0);
+        let mut side = login().await?;
+        let kind = Kind::find(&mut side, &server).await?;
+        let (now, end) = kind.position(&mut side).await?;
+        let mut catalog = Catalog::load(&mut side).await?;
+        self.beat.unknown_views = catalog.blind.len() as u64;
+        self.beat.server = server.address.clone();
+
+        let known = self.place.as_ref().filter(|p| {
+            // Without GTIDs, and on Galera with MariaDB, positions mean something on one server only.
+            now.reached(&p.pos) && (p.server == kind.id || !kind.local)
+        });
+        let start = known.map_or(&now, |p| &p.pos).clone();
+        let reset = known.is_none();
+        let shared = Arc::new((Mutex::new((Reader::new(start.clone()), Batch::default())), Notify::new()));
+        let mut dump = login().await?;
+        kind.ask(&mut dump, &start).await?;
+        let mut stream = Abort(tokio::spawn(stream(dump, shared.clone())));
+
+        // Announced again later: a change can be in the log before others see it. (when, tables, position)
+        let mut again: VecDeque<(Instant, Vec<String>, Position)> = VecDeque::new();
+        let place = |pos: &Position| Some(Place { server: kind.id.clone(), pos: pos.clone() });
+        if reset {
+            tracing::info!("{}: following the binary log of {} from now on", app.cfg.cluster, server.address);
+            let b = Batch { end, ..Default::default() };
+            kind.wait_visible(&mut side, &b).await?;
+            again.extend(kind.margins.iter().map(|m| (Instant::now() + *m, vec![ALL.to_string()], start.clone())));
+            self.announce(vec![ALL.to_string()]).await?;
+        }
+        if again.is_empty() {
+            self.place = place(&start);
+        }
+        let mut target: Option<Position> = None;
+        let mut ask = Instant::now();
+        let mut last = Instant::now();
+        loop {
+            let wake = again.front().map_or(ask, |a| a.0.min(ask));
+            tokio::select! {
+                _ = shared.1.notified() => {}
+                _ = tokio::time::sleep_until(wake.into()) => {}
+                r = &mut stream.0 => match r {
+                    Ok(e) => return Err(e),
+                    Err(e) => bail!("reader stopped: {e}"),
+                },
+                _ = servers.changed() => {
+                    let p = servers.borrow_and_update().primary.clone();
+                    ensure!(p.is_none_or(|p| Arc::ptr_eq(&p, &server)), "another server is the primary now");
+                    continue;
+                }
+            }
+            // Many small transactions together.
+            tokio::time::sleep_until((last + Duration::from_millis(10)).into()).await;
+            last = Instant::now();
+            if target.is_none() && ask <= last {
+                target = Some(kind.position(&mut side).await?.0);
+            }
+            let (batch, pos) = {
+                let mut s = shared.0.lock();
+                (std::mem::take(&mut s.1), s.0.pos.clone())
+            };
+            self.beat.transactions += batch.transactions;
+            self.beat.bytes += batch.bytes;
+            self.beat.position = pos.to_string();
+            self.beat.position.truncate(500);
+            if !batch.changed.is_empty() {
+                kind.wait_visible(&mut side, &batch).await?;
+                let mut names = catalog.expand(&batch.changed);
+                if batch.changed.ddl {
+                    catalog = Catalog::load(&mut side).await?;
+                    self.beat.unknown_views = catalog.blind.len() as u64;
+                    names.extend(catalog.expand(&batch.changed));
+                }
+                let names: Vec<_> = names.into_iter().collect();
+                if again.is_empty() && kind.margins.is_empty() {
+                    self.place = place(&pos);
+                }
+                self.announce(names.clone()).await?;
+                again.extend(kind.margins.iter().map(|m| (last + *m, names.clone(), pos.clone())));
+                // With several margins.
+                again.make_contiguous().sort_by_key(|a| a.0);
+            }
+            while again.front().is_some_and(|a| a.0 <= last) {
+                let Some(a) = again.pop_front() else { break };
+                // The position counts when nothing is left that belongs to it or to an earlier one.
+                if again.iter().all(|b| b.2 != a.2 && b.2.reached(&a.2)) {
+                    self.place = place(&a.2);
+                }
+                self.announce(a.1).await?;
+            }
+            if target.as_ref().is_some_and(|t| pos.reached(t)) {
+                (target, ask) = (None, last + Duration::from_secs(1));
+                if again.is_empty() {
+                    self.place = place(&pos);
+                }
+                self.beat.n += 1;
+                self.beat.problem = None;
+                self.announce(vec![]).await?;
+            } else if target.is_some() {
+                ask = last + Duration::from_millis(200);
+            }
+        }
+    }
+}
+
+/// Read events until the connection ends. Returns why.
+async fn stream(mut c: BackConn, to: Arc<(Mutex<(Reader, Batch)>, Notify)>) -> anyhow::Error {
+    let go = async {
+        loop {
+            // There is a heartbeat every second.
+            let p = tokio::time::timeout(LATE, c.c.packet()).await.map_err(|_| anyhow!("no answer"))??.1;
+            match p.first() {
+                Some(0) => {
+                    let mut s = to.0.lock();
+                    let (r, b) = &mut *s;
+                    let n = b.transactions;
+                    r.read(&p[1..], b).map_err(|e| Reset(format!("not understood: {e:#}")))?;
+                    // Also after a heartbeat, which can bring a position.
+                    if b.transactions != n || p.get(5) == Some(&27) {
+                        drop(s);
+                        to.1.notify_one();
+                    }
+                }
+                Some(0xff) => {
+                    let (code, text) = parse_error(&p);
+                    // 1236: the log does not have what we ask for.
+                    return Err(if code == 1236 { Reset(text).into() } else { anyhow!(text) });
+                }
+                _ => bail!("the server ended the stream"),
+            }
+        }
+    };
+    let r: Result<()> = go.await;
+    r.err().unwrap_or_else(|| anyhow!("ended"))
+}
+
+type Row = HashMap<String, Option<String>>;
+fn get(r: &Row, name: &str) -> String {
+    r.get(name).cloned().flatten().unwrap_or_default()
+}
+
+/// Ask the server, but not forever.
+async fn ask(c: &mut BackConn, q: &str) -> Result<Vec<Row>> {
+    tokio::time::timeout(Duration::from_secs(20), rows(c, q)).await.map_err(|_| anyhow!("no answer"))?
+}
+
+/// What can be done with this server.
+struct Kind {
+    id: String,
+    maria: bool,
+    gtid: bool,
+    /// Positions of another server mean something else.
+    local: bool,
+    /// If there is no way to find out when a change is visible: tell again after these times.
+    margins: Vec<Duration>,
+}
+
+impl Kind {
+    async fn find(c: &mut BackConn, s: &Server) -> Result<Self> {
+        let q = "show global variables where variable_name in ('version', 'log_bin', 'binlog_format', 'gtid_mode', \
+            'server_uuid', 'server_uid', 'server_id', 'hostname', 'port', 'wsrep_on', 'log_slave_updates', \
+            'log_replica_updates', 'rpl_semi_sync_master_enabled', 'rpl_semi_sync_source_enabled', \
+            'rpl_semi_sync_master_timeout', 'rpl_semi_sync_source_timeout')";
+        let v: HashMap<String, String> =
+            ask(c, q).await?.iter().map(|r| (get(r, "variable_name").to_lowercase(), get(r, "value"))).collect();
+        let v = |n: &str| v.get(n).cloned().unwrap_or_default();
+        let on = |n: &str| matches!(v(n).to_uppercase().as_str(), "ON" | "1");
+        let at = &s.address;
+        ensure!(on("log_bin"), "{at} writes no binary log: set log_bin");
+        let format = v("binlog_format");
+        ensure!(
+            format.is_empty() || format == "ROW",
+            "{at} has binlog_format = {format}: set it to ROW, also for sessions that are open already"
+        );
+        let galera = on("wsrep_on");
+        ensure!(
+            !galera || on("log_slave_updates") || on("log_replica_updates"),
+            "{at} does not log what other nodes of the cluster write: set log_slave_updates"
+        );
+        let maria = v("version").contains("MariaDB");
+        let mut id = v(if maria { "server_uid" } else { "server_uuid" });
+        if id.is_empty() {
+            id = format!("{}:{}:{}", v("hostname"), v("port"), v("server_id"));
+        }
+        let mut k = Kind { id, maria, gtid: maria || v("gtid_mode") == "ON", local: maria && galera, margins: vec![] };
+        let s = k.status(c).await?;
+        let system = ["", "mysql", "sys", "information_schema", "performance_schema"];
+        let some = get(&s, "binlog_ignore_db").split(',').any(|d| !system.contains(&d.trim()));
+        ensure!(
+            get(&s, "binlog_do_db").is_empty() && !some,
+            "{at} leaves out databases in its binary log: remove binlog_do_db and binlog_ignore_db"
+        );
+        if !maria && k.gtid && GtidSet::parse(&get(&s, "executed_gtid_set")).is_none() {
+            k.gtid = false;
+        }
+        if !k.gtid {
+            k.local = true;
+            k.margins = vec![Duration::from_millis(200)];
+            // Others can't see a change until a replica has confirmed it, or this time is over.
+            let semi = ["rpl_semi_sync_master", "rpl_semi_sync_source"];
+            for x in semi.iter().filter(|x| on(&format!("{x}_enabled"))) {
+                let ms = v(&format!("{x}_timeout")).parse().unwrap_or(10_000);
+                k.margins.push(Duration::from_millis(200 + u64::min(ms, 60_000)));
+            }
+        }
+        Ok(k)
+    }
+
+    async fn status(&self, c: &mut BackConn) -> Result<Row> {
+        let r = match self.maria {
+            true => ask(c, "show master status").await,
+            false => match ask(c, "show binary log status").await {
+                // Before MySQL 8.2.
+                Err(e) if e.to_string().contains("syntax") => ask(c, "show master status").await,
+                r => r,
+            },
+        };
+        r?.into_iter().next().context("no binary log")
+    }
+
+    /// The end of the log now: as the position to follow, and in the file.
+    async fn position(&self, c: &mut BackConn) -> Result<(Position, Option<Position>)> {
+        let s = self.status(c).await?;
+        let file = Position::File(get(&s, "file"), get(&s, "position").parse().context("bad position")?);
+        if self.maria {
+            // In one answer, so that both mean the same transaction. Old versions do not have it there.
+            let g = match s.get("gtid_binlog_pos") {
+                Some(g) => g.clone().unwrap_or_default(),
+                None => get(ask(c, "select @@gtid_binlog_pos as g").await?.first().context("no position")?, "g"),
+            };
+            return Ok((Position::domains(&g).context("bad position")?, Some(file)));
+        }
+        if !self.gtid {
+            return Ok((file, None));
+        }
+        let r = ask(c, "select @@global.gtid_executed as g").await?;
+        let g = get(r.first().context("no position")?, "g");
+        Ok((Position::Gtids(GtidSet::parse(&g).ok_or_else(|| Reset("GTIDs with tags".into()))?), None))
+    }
+
+    /// Ask for the log from a position on.
+    async fn ask(&self, c: &mut BackConn, from: &Position) -> Result<()> {
+        let mut b = [0u8; 4];
+        aws_lc_rs::rand::fill(&mut b).ok().context("random numbers")?;
+        // Must be different from those of all servers and other readers.
+        let id = u32::from_le_bytes(b) | 1 << 31;
+        // We can handle them.
+        ask(c, "set @master_binlog_checksum = 'CRC32', @source_binlog_checksum = 'CRC32'").await?;
+        ask(c, "set @master_heartbeat_period = 1000000000, @source_heartbeat_period = 1000000000").await?;
+        if self.maria {
+            let q = format!(
+                "set @mariadb_slave_capability = 4, @slave_gtid_strict_mode = 0, @slave_gtid_ignore_duplicates = 0, \
+                 @slave_connect_state = '{from}'"
+            );
+            ask(c, &q).await?;
+        }
+        Ok(c.c.send_packet(0, &from.dump(id)).await?)
+    }
+
+    /// Changes are written to the log before other sessions can see them. A query that started in between would bring
+    /// old data under a new number. Wait until they are visible.
+    async fn wait_visible(&self, c: &mut BackConn, b: &Batch) -> Result<()> {
+        let mut pause = 0;
+        loop {
+            if self.maria {
+                let Some(end) = &b.end else { return Ok(()) };
+                // What a snapshot taken now contains.
+                ask(c, "start transaction with consistent snapshot").await?;
+                let r = ask(c, "show status like 'binlog_snapshot%'").await?;
+                ask(c, "commit").await?;
+                let v = |n: &str| {
+                    r.iter().find(|r| get(r, "variable_name").eq_ignore_ascii_case(n)).map(|r| get(r, "value"))
+                };
+                let (Some(f), Some(p)) = (v("binlog_snapshot_file"), v("binlog_snapshot_position")) else {
+                    bail!("the server does not tell the position of a snapshot")
+                };
+                if Position::File(f, p.parse()?).reached(end) {
+                    return Ok(());
+                }
+            } else if self.gtid && !b.gtids.is_empty() {
+                let r = ask(c, &format!("select wait_for_executed_gtid_set('{}', 1) as late", b.gtids)).await?;
+                if r.first().is_some_and(|r| get(r, "late") == "0") {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
+            pause = (pause * 2 + 1).min(50);
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+        }
+    }
+}
+
+/// How changes reach further than the table that is named in the log.
+#[derive(Default)]
+struct Catalog {
+    /// Table or view -> views that read it.
+    views: HashMap<String, Vec<String>>,
+    /// Views of unknown content.
+    blind: Vec<String>,
+    /// Table -> tables whose rows change with its rows through foreign keys. The log does not show them.
+    children: HashMap<String, Vec<String>>,
+}
+
+impl Catalog {
+    async fn load(c: &mut BackConn) -> Result<Self> {
+        let mut out = Catalog::default();
+        // Views that an account may not read are not even listed.
+        ask(c, "select 1 from mysql.db limit 1").await.map_err(|e| {
+            anyhow!("the account can't see which tables the views read: GRANT SELECT, SHOW VIEW ON *.* ({e:#})")
+        })?;
+        let q = "select table_schema as db, table_name as name, view_definition as def from information_schema.views \
+            where table_schema not in ('mysql', 'sys', 'information_schema', 'performance_schema')";
+        for r in ask(c, q).await.context("reading views")? {
+            out.view(&get(&r, "db"), &get(&r, "name"), &get(&r, "def"));
+        }
+        let q = "select constraint_schema as db, table_name as name, unique_constraint_schema as pdb, \
+            referenced_table_name as parent from information_schema.referential_constraints \
+            where delete_rule in ('CASCADE', 'SET NULL') or update_rule in ('CASCADE', 'SET NULL')";
+        for r in ask(c, q).await.context("reading foreign keys")? {
+            let n = |a, b| format!("{}.{}", get(&r, a), get(&r, b)).to_lowercase();
+            out.children.entry(n("pdb", "parent")).or_default().push(n("db", "name"));
+        }
+        Ok(out)
+    }
+    fn view(&mut self, db: &str, name: &str, def: &str) {
+        let me = format!("{db}.{name}").to_lowercase();
+        match sql::tables_of(def, db) {
+            Some(t) if !def.is_empty() => t.into_iter().for_each(|t| self.views.entry(t).or_default().push(me.clone())),
+            _ => self.blind.push(me),
+        }
+    }
+    /// All names under which the changes can be seen.
+    fn expand(&self, c: &Changed) -> BTreeSet<String> {
+        if c.all {
+            return [ALL.to_string()].into();
+        }
+        let mut todo: Vec<(&str, bool)> = c.tables.iter().map(|(t, x)| (t.as_str(), *x)).collect();
+        if !todo.is_empty() {
+            todo.extend(self.blind.iter().map(|v| (v.as_str(), false)));
+        }
+        let mut seen: HashMap<&str, bool> = HashMap::new();
+        while let Some((t, cascade)) = todo.pop() {
+            match seen.get(t) {
+                Some(done) if *done || !cascade => continue,
+                _ => drop(seen.insert(t, cascade)),
+            }
+            todo.extend(self.views.get(t).into_iter().flatten().map(|v| (v.as_str(), false)));
+            if cascade {
+                todo.extend(self.children.get(t).into_iter().flatten().map(|v| (v.as_str(), true)));
+            }
+        }
+        seen.into_keys().map(String::from).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(created: u64, pos: u64) -> Stored {
+        Stored {
+            created,
+            expires: u64::MAX,
+            pos,
+            runtime_us: 0,
+            client_run: 0,
+            status_at: vec![],
+            wire: Default::default(),
+        }
+    }
+    fn mins(each: &[u64], unknown: bool) -> Mins {
+        Mins { each: each.into(), least: each.iter().copied().min().unwrap_or(0), unknown }
+    }
+    fn changes() -> Changes {
+        let mut cfg = Config::default();
+        cfg.invalidation.enabled = true;
+        Changes::new(&cfg)
+    }
+    fn news(seq: u64, t: &[&str]) -> News {
+        News { seq, marks: vec![(seq, t.iter().map(|t| t.to_string()).collect())], beat: None }
+    }
+
+    #[test]
+    fn results_and_changes() {
+        let c = changes();
+        let t: Vec<String> = vec!["d.a".into(), "d.b".into()];
+        let now = now_ms();
+        c.working.store(true, Relaxed);
+        c.apply(news(1, &["d.a"]));
+        c.apply(news(2, &["d.c"]));
+        assert_eq!(c.check(&stored(now, 1), &t, &mins(&[0, 0], false)), Ok(()));
+        assert!(matches!(c.check(&stored(now, 0), &t, &mins(&[0, 0], false)), Err(Old::Changed(_, Some(0)))));
+        // Nobody knows what it reads.
+        assert!(matches!(c.check(&stored(now, 1), &t, &mins(&[0, 0], true)), Err(Old::Changed(_, None))));
+        assert_eq!(c.check(&stored(now, 2), &t, &mins(&[0, 0], true)), Ok(()));
+        // Young enough, for this table only.
+        let s = stored(now - 3_000, 0);
+        assert_eq!(c.check(&s, &t, &mins(&[60_000, 0], false)), Ok(()));
+        assert!(c.any(&s, &t, &mins(&[60_000, 0], false)));
+        assert!(c.check(&s, &t, &mins(&[1_000, 0], false)).is_err());
+        c.apply(news(3, &["d.b"]));
+        assert!(matches!(c.check(&s, &t, &mins(&[60_000, 0], false)), Err(Old::Changed(_, Some(1)))));
+        c.apply(news(4, &[ALL]));
+        assert!(matches!(c.check(&stored(now - 9, 3), &t, &mins(&[0, 0], false)), Err(Old::Changed(_, None))));
+        assert_eq!(c.check(&stored(now, 4), &t, &mins(&[0, 0], false)), Ok(()));
+        // Changes are not known any more.
+        c.working.store(false, Relaxed);
+        assert_eq!(c.check(&stored(now, 4), &t, &mins(&[0, 0], false)), Ok(()));
+        let s = stored(now - 20_000, 4);
+        assert_eq!(c.check(&s, &t, &mins(&[0, 0], false)), Err(Old::Unconfirmed));
+        assert_eq!(c.check(&s, &t, &mins(&[60_000, 60_000], false)), Ok(()));
+    }
+
+    #[test]
+    fn positions_of_data_from_replicas() {
+        let c = changes();
+        *c.times.lock() = [(1_000, 5), (2_000, 9)].into();
+        c.seq.store(9, Relaxed);
+        assert_eq!([900, 1_000, 1_001, 2_500].map(|t| c.position(t, 1)), [0, 0, 5, 9]);
+        assert_eq!(c.position(900, 0), 9);
+        // Many changes within a moment: afterwards the last one is known.
+        let c = changes();
+        (1..=50).for_each(|n| c.apply(news(n, &["d.a"])));
+        assert_eq!((c.position(now_ms() + 1, 1), c.position(now_ms() - 1_000, 1)), (50, 0));
+        assert!(c.times.lock().len() < 10);
+    }
+
+    #[test]
+    fn old_news_is_no_confirmation() {
+        let c = changes();
+        let beat = |n| News {
+            seq: 0,
+            marks: vec![],
+            beat: serde_json::to_vec(&Beat { n, node: "x".into(), ..Default::default() }).ok(),
+        };
+        for (n, want) in [(7, false), (7, false), (8, true)] {
+            c.apply(beat(n));
+            c.tick("");
+            assert_eq!(c.working(), want);
+        }
+    }
+
+    #[test]
+    fn views_and_foreign_keys() {
+        let mut k = Catalog::default();
+        k.view("A", "V", "select `a`.`t`.`x` AS `x` from `a`.`t` join `b`.`u`");
+        k.view("a", "w", "select `v`.`x` AS `x` from `a`.`v`");
+        k.view("a", "secret", "");
+        k.children.insert("a.t".into(), vec!["a.child".into()]);
+        k.children.insert("a.child".into(), vec!["a.t".into()]);
+        let go = |t: &[(&str, bool)]| {
+            let c = Changed { tables: t.iter().map(|t| (t.0.into(), t.1)).collect(), ..Default::default() };
+            k.expand(&c).into_iter().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(go(&[("a.t", false)]), "a.secret a.t a.v a.w");
+        assert_eq!(go(&[("a.child", true)]), "a.child a.secret a.t a.v a.w");
+        assert_eq!(go(&[("b.x", true)]), "a.secret b.x");
+        assert_eq!(go(&[]), "");
+        let all = Changed { all: true, ..Default::default() };
+        assert_eq!(k.expand(&all).into_iter().collect::<Vec<_>>(), [ALL]);
+    }
+}

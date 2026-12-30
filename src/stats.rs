@@ -97,6 +97,10 @@ counters!(
         coalesced: AtomicU64,
         /// Cacheable, but the server had to be asked.
         miss: AtomicU64,
+        /// Of these, because data had changed since the result was stored; and how many of the results were younger
+        /// than each of the `TTLS_MS`.
+        changed: AtomicU64,
+        changed_age: [AtomicU64; 4],
         /// Queries run on the server, by clients and refreshes.
         backend_calls: AtomicU64,
         backend_us: AtomicU64,
@@ -138,6 +142,11 @@ counters!(
         hit_shared: AtomicU64,
         coalesced: AtomicU64,
         miss: AtomicU64,
+        /// Of these, because data had changed since the result was stored; how many of the results were younger than
+        /// each of the `TTLS_MS`; and because changes were not known.
+        changed: AtomicU64,
+        changed_age: [AtomicU64; 4],
+        unconfirmed: AtomicU64,
         bypass: AtomicU64,
         /// Bytes sent, by `Source`.
         bytes: [AtomicU64; SOURCES],

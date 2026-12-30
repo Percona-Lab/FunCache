@@ -146,10 +146,22 @@ stores itself until then. Without that, a limit of 5 MB ended at 15 MB when 3 MB
 
 Usage by hour is kept with atomic additions, so proxies never conflict there.
 
+## Following changes
+
+See [invalidation](invalidation.md) for what users need to know. `binlog.rs` reads the log, `invalidate.rs` keeps what changed.
+
+- The order is what matters: a result takes the current number of changes *before* its query starts, and a change gets its number only *after* it is visible.
+  So a result can be thrown away without need, but not be kept wrongly.
+- Results from a replica take the number that belongs to what the replica had applied, judged from its lag and the times of recent numbers.
+- Only the last number per table is kept, not every change. An unknown number, after a gap, counts as a change of everything.
+- Waiting for visibility exists because the servers write the log before they commit in the storage engine. We tested MariaDB's snapshot position with
+  transactions, DDL, MyISAM, Aria, XA and rotation.
+- A statement in the log that is not understood, such as DDL of an unknown kind, counts as a change of everything.
+
 ## FoundationDB
 
 Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies, their statistics, connections, saved request units and usage records live under `s/`; a version key is watched, so changes
-reach all proxies at once. Results live under `e/`, compressed with LZ4 and split into 90 kB values.
+reach all proxies at once. `s/i/` has the changes of tables, the position in the binary log and the lease of the proxy that reads it. Results live under `e/`, compressed with LZ4 and split into 90 kB values.
 `l/` holds leases and `x/` an index by expiry time that every proxy helps to sweep.
 
 FoundationDB does not evict by itself. When results exceed `fdb.max_size`, no new ones are stored until
