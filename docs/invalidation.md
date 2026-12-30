@@ -149,8 +149,8 @@ change ended them: if most were younger than 1 s, the cache helps little for the
   definition of a view, every change in the server group counts.
 - **Changes in the table count as a whole.** An update of one row ends all results of that table. This is safe, but costs hits on tables with many writes;
   a minimum TTL helps.
-- **Own writes with a minimum TTL**: writes that a session makes through a view to its base tables, or by triggers, are not recognized as its own. They are noticed
-  from the log, so only after the minimum TTL.
+- **What the database changes on the side.** A session sees its own `INSERT`, `UPDATE` and `DELETE` at once. But if such a statement changes *other* tables, by a trigger,
+  `ON DELETE CASCADE` or the like, or through a view, FunCache learns it from the log, like the changes of others: about 10 ms later, or after the minimum TTL.
 - **If the log cannot be read** for 5 s, because the server or the reader is gone, results are used for at most `fallback_ttl`. With `fallback_ttl = "0s"`
   they are not used at all until the log can be read again, apart from their minimum TTL. That is the strictest setting, and it sends all queries to the
   database when the reader has a problem.

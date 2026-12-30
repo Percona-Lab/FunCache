@@ -4,16 +4,18 @@ use super::auth::{self, Login, NO_PLUGIN};
 use super::wire::{Conn, Expect, Io, Refused, Scanner, cap, frame, get_lenenc, get_nul, parse_error};
 use crate::cache::{Cmd, Spec};
 use crate::config::{self, BackendTls};
+use crate::net::{self, Peer, Sock};
 use crate::topology::{Busy, Opened, Server, Topology};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream, UnixStream};
 
 /// For a helpful message.
 static PORTS_USED: AtomicBool = AtomicBool::new(false);
@@ -50,6 +52,8 @@ pub struct BackConn {
     pub server: Arc<Server>,
     /// The longest run time that we have set for this session, in ms. 0 = what the client or the server has set.
     pub limit_ms: u64,
+    /// The client that the server knows about, with the PROXY protocol.
+    from: Option<IpAddr>,
     _open: Opened,
 }
 
@@ -72,11 +76,11 @@ impl Backend {
     pub fn new(all: &config::Config) -> Result<Self> {
         let (cfg, pool) = (&all.backend, &all.pool);
         let tls = (cfg.tls != BackendTls::Disabled).then(|| super::tls::connector(cfg)).transpose()?;
-        for a in &cfg.address.0 {
+        for a in cfg.address.0.iter().filter(|a| !net::is_path(a)) {
             a.rsplit_once(':').with_context(|| format!("backend.address: use host:port, not {a:?}"))?;
         }
         let servers = Arc::new(Topology::new(all));
-        for s in servers.servers.load().iter().filter(|_| tls.is_some()) {
+        for s in servers.servers.load().iter().filter(|s| tls.is_some() && !net::is_path(&s.address)) {
             anyhow::ensure!(s.name.is_some(), "backend.address: bad host name in {}", s.address);
         }
         Ok(Backend {
@@ -95,7 +99,7 @@ impl Backend {
         if let Some(i) = s.info.load_full() {
             return Ok(i);
         }
-        self.greet(s).await?;
+        self.greet(s, Peer(None)).await?;
         s.info.load_full().context("no server information")
     }
 
@@ -117,7 +121,13 @@ impl Backend {
     }
 
     /// Connect, from the local addresses in turn. Each has at most 64,000 ports for one server.
-    async fn dial(&self, to: &str) -> std::io::Result<TcpStream> {
+    async fn dial(&self, to: &str) -> std::io::Result<Sock> {
+        if net::is_path(to) {
+            return UnixStream::connect(to).await.map(Sock::Unix);
+        }
+        self.dial_tcp(to).await.map(Sock::Tcp)
+    }
+    async fn dial_tcp(&self, to: &str) -> std::io::Result<TcpStream> {
         use std::io::{Error, ErrorKind};
         let used = |e: Error| {
             PORTS_USED.fetch_or(e.kind() == ErrorKind::AddrNotAvailable, Relaxed);
@@ -144,10 +154,16 @@ impl Backend {
         Err(last)
     }
 
-    async fn greet(&self, s: &Server) -> Result<(Conn, u32, u8)> {
+    /// `client`: for whom the connection is, or None if it is for the proxy itself.
+    async fn greet(&self, s: &Server, client: Peer) -> Result<(Conn, u32, u8)> {
         let t = self.cfg.connect_timeout.get();
         let go = async {
-            let mut c = Conn::new(self.dial(&s.address).await?);
+            let sock = self.dial(&s.address).await?;
+            let to = if let Sock::Tcp(s) = &sock { s.peer_addr().ok() } else { None };
+            let mut c = Conn::new(sock);
+            if self.cfg.proxy_protocol {
+                c.io.write_all(net::proxy_line(client, to).as_bytes()).await?;
+            }
             let (seq, p) = c.packet().await?;
             Ok::<_, std::io::Error>((c, seq, p))
         };
@@ -178,13 +194,15 @@ impl Backend {
     }
 
     /// Open a connection and send a login without credentials. Returns the server's first answer.
-    async fn open(&self, s: &Arc<Server>, l: &Login, client: &str) -> Result<(BackConn, (u8, Bytes))> {
-        let (mut c, id, seq) = self.greet(s).await?;
+    async fn open(&self, s: &Arc<Server>, l: &Login, client: Peer) -> Result<(BackConn, (u8, Bytes))> {
+        let (mut c, id, seq) = self.greet(s, client).await?;
         let server_caps = s.info.load().as_ref().map(|i| i.caps).unwrap_or(0);
         let mut l = l.clone();
         l.caps = effective(l.caps, server_caps);
         let mut seq = seq.wrapping_add(1);
         match &self.tls {
+            // Nothing leaves the machine.
+            _ if c.is_unix() => {}
             Some(conn) if server_caps & cap::SSL != 0 => {
                 l.caps |= cap::SSL;
                 let mut b = BytesMut::new();
@@ -196,28 +214,43 @@ impl Backend {
                 c.send_packet(seq, &b).await?;
                 seq = seq.wrapping_add(1);
                 let name = s.name.clone().context("bad host name")?;
-                let Io::Tcp(tcp) = std::mem::replace(&mut c.io, Io::Gone) else { bail!("already encrypted") };
+                let Io::Plain(tcp) = std::mem::replace(&mut c.io, Io::Gone) else { bail!("already encrypted") };
                 c.io = Io::Client(Box::new(conn.connect(name, tcp).await.context("TLS to the server")?));
             }
             Some(_) if self.cfg.tls != BackendTls::Preferred => bail!("the server does not offer TLS"),
             _ => {}
         }
-        c.send_packet(seq, &l.handshake_response(b"", NO_PLUGIN, client)).await?;
+        c.send_packet(seq, &l.handshake_response(b"", NO_PLUGIN, &client.to_string())).await?;
         let r = c.packet().await.context("server closed the connection during login")?;
         c.server = Some(s.clone());
         let caps = l.caps & !cap::SSL;
-        Ok((BackConn { c, id, caps, user: l.user, server: s.clone(), limit_ms: 0, _open: Opened::new(s) }, r))
+        Ok((
+            BackConn {
+                c,
+                id,
+                caps,
+                user: l.user,
+                server: s.clone(),
+                limit_ms: 0,
+                from: client.0.map(|a| a.ip()),
+                _open: Opened::new(s),
+            },
+            r,
+        ))
     }
 
     /// Get a connection that is waiting for the client's proof of identity: a pooled one, if allowed, or new.
-    pub async fn begin_login(&self, s: &Arc<Server>, l: &Login, client: &str) -> Result<(BackConn, (u8, Bytes), bool)> {
+    pub async fn begin_login(&self, s: &Arc<Server>, l: &Login, client: Peer) -> Result<(BackConn, (u8, Bytes), bool)> {
         if self.pool_cfg.enabled {
             let caps = effective(l.caps, self.info(s).await?.caps);
-            while let Some(mut b) = self.take(|b| b.caps == caps && Arc::ptr_eq(&b.server, s)) {
+            // The server goes by the address that it has been told, also when the user changes.
+            let from = client.0.map(|a| a.ip());
+            let fits = |b: &BackConn| b.caps == caps && (b.from == from || !self.cfg.proxy_protocol);
+            while let Some(mut b) = self.take(|b| fits(b) && Arc::ptr_eq(&b.server, s)) {
                 // The server checks the user again and resets the session, so any idle connection will do.
                 let l = Login { caps, ..l.clone() };
                 let r = async {
-                    b.c.send_packet(0, &l.change_user(client)).await?;
+                    b.c.send_packet(0, &l.change_user(&client.to_string())).await?;
                     b.c.packet().await
                 };
                 if let Ok(r) = r.await {
@@ -238,10 +271,8 @@ impl Backend {
             let mut i = idle.remove(at);
             // A healthy idle connection has nothing to read.
             let quiet = match &mut i.b.c.io {
-                Io::Tcp(s) => matches!(s.try_read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-                Io::Client(s) => {
-                    matches!(s.get_mut().0.try_read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
-                }
+                Io::Plain(s) => s.quiet(),
+                Io::Client(s) => s.get_mut().0.quiet(),
                 _ => false,
             };
             if quiet {
@@ -272,6 +303,10 @@ impl Backend {
 
     /// A pooled connection already authenticated as this user.
     pub fn take_for(&self, user: &str, caps: u32) -> Option<BackConn> {
+        // With the PROXY protocol, the same name can be different accounts, depending on the client's address.
+        if self.cfg.proxy_protocol {
+            return None;
+        }
         let primary = self.servers.now().primary.clone()?;
         self.take(|b| b.user == user && Arc::ptr_eq(&b.server, &primary) && b.caps & cap::IN_KEY == caps & cap::IN_KEY)
     }
@@ -284,7 +319,7 @@ impl Backend {
             user: user.into(),
             ..Default::default()
         };
-        let (mut b, r) = self.open(s, &l, "").await?;
+        let (mut b, r) = self.open(s, &l, Peer(None)).await?;
         auth::login(&mut b.c, r, pw).await?;
         Ok(b)
     }

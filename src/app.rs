@@ -851,7 +851,7 @@ fn seen(r: &crate::stats::Row) -> u64 {
 async fn publish(a: &App, s: &Fdb, last: &mut HashMap<String, u64>) -> Result<()> {
     let info = NodeInfo {
         node: a.node.clone(),
-        listen: a.cfg.listen.clone(),
+        listen: a.cfg.listen.to_string(),
         cluster: a.cfg.cluster.clone(),
         started: a.started,
         seen: now_ms(),

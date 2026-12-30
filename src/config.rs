@@ -1,3 +1,4 @@
+use crate::net::{Network, is_path};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::collections::BTreeMap;
@@ -48,9 +49,14 @@ impl Serialize for Size {
 }
 
 /// One address or a list of them.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(from = "OneOrMore")]
 pub struct Addresses(pub Vec<String>);
+impl std::fmt::Display for Addresses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join(", "))
+    }
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum OneOrMore {
@@ -80,7 +86,11 @@ const LISTEN: &str = "127.0.0.1:3307";
 section!(Config {
     /// Name of the database behind the proxy. Proxies with the same name and prefix share cached results.
     cluster: String = "default".into(),
-    listen: String = LISTEN.into(),
+    listen: Addresses = Addresses(vec![LISTEN.into()]),
+    /// Of the Unix sockets among them.
+    socket_mode: String = "0777".into(),
+    /// Load balancers in front of the proxy, which may say who the client is.
+    proxy_protocol_from: Vec<Network> = vec![],
     threads: usize = 0,
     max_connections: usize = 10_000,
     backend: Backend = Backend::default(),
@@ -124,12 +134,14 @@ section!(Backend {
     ca: Option<String> = None,
     connect_timeout: Ms = Ms(5_000),
     source: Vec<std::net::IpAddr> = vec![],
+    /// Tell the server who the client is.
+    proxy_protocol: bool = false,
 });
 
 // One server group: what is different from the settings outside of the groups.
 section!(Group {
     name: String = String::new(),
-    listen: String = String::new(),
+    listen: Addresses = Addresses::default(),
     /// Only these users belong to the group, so that groups can share a port.
     users: Vec<String> = vec![],
     backend: Backend = Backend::default(),
@@ -180,7 +192,7 @@ pub enum NoReplica {
 
 section!(Reads {
     /// Sessions that connect here are placed on replicas.
-    listen: Option<String> = None,
+    listen: Addresses = Addresses::default(),
     /// Replicas further behind get no sessions.
     max_lag: Ms = Ms(10_000),
     /// If there is no usable replica.
@@ -466,11 +478,12 @@ impl Config {
             let ok = !g.cluster.is_empty() && g.cluster.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
             ensure!(ok, "name of a cluster or group: letters, digits, '-', '_' and '.', not {:?}", g.cluster);
             ensure!(names.insert(g.cluster.clone()), "two groups are called {}", g.cluster);
-            ensure!(!g.listen.is_empty(), "group {}: set listen", g.cluster);
+            ensure!(!g.listen.0.is_empty(), "group {}: set listen", g.cluster);
             g.check_group().with_context(|| format!("group {}", g.cluster))?;
             reserved += g.quota.local_size.map_or(0, |s| s.0);
         }
         self.check_ports(&groups)?;
+        self.socket_mode()?;
         ensure!(self.users.is_empty(), "users: only in a group");
         if !self.group.is_empty() {
             let d = Config::default();
@@ -478,7 +491,7 @@ impl Config {
                 self.listen == d.listen
                     && self.cluster == d.cluster
                     && self.backend.address == d.backend.address
-                    && self.reads.listen.is_none()
+                    && self.reads.listen.0.is_empty()
                     && self.quota == d.quota
                     && self.user_quota == d.user_quota
                     && self.user_quotas.is_empty(),
@@ -509,6 +522,11 @@ impl Config {
         Ok(())
     }
 
+    pub fn socket_mode(&self) -> Result<u32> {
+        let m = u32::from_str_radix(&self.socket_mode, 8).ok().filter(|m| *m <= 0o777);
+        m.with_context(|| format!("socket_mode: like \"0777\", not {:?}", self.socket_mode))
+    }
+
     /// Groups on one port are told apart by the user.
     fn check_ports(&self, groups: &[Config]) -> Result<()> {
         let mut ports: std::collections::HashMap<&str, (bool, Vec<&Config>)> = Default::default();
@@ -534,7 +552,8 @@ impl Config {
     }
     /// Addresses, and whether they are for reading from replicas.
     pub fn ports(&self) -> impl Iterator<Item = (&str, bool)> {
-        std::iter::once((self.listen.as_str(), false)).chain(self.reads.listen.as_deref().map(|r| (r, true)))
+        let reads = self.reads.listen.0.iter().map(|a| (a.as_str(), true));
+        self.listen.0.iter().map(|a| (a.as_str(), false)).chain(reads)
     }
 
     fn check_group(&self) -> Result<()> {
@@ -545,13 +564,18 @@ impl Config {
         );
         let n = self.backend.address.0.len();
         ensure!(n > 0, "backend.address: no server");
+        let b = &self.backend;
+        ensure!(
+            matches!(b.tls, BackendTls::Disabled | BackendTls::Preferred) || !b.address.0.iter().any(|a| is_path(a)),
+            "backend.tls: a Unix socket in backend.address needs no TLS"
+        );
         ensure!(self.monitor.interval.0 >= 100, "monitor.interval: at least 100ms");
         ensure!(
             self.monitor.user.is_some() || n == 1,
             "several servers need monitor.user, to find out which one is the primary"
         );
         ensure!(
-            self.monitor.user.is_some() || self.reads.listen.is_none(),
+            self.monitor.user.is_some() || self.reads.listen.0.is_empty(),
             "reads.listen needs monitor.user, to find the replicas and how far they are behind"
         );
         let i = &self.invalidation;

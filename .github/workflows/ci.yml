@@ -28,7 +28,8 @@ jobs:
           fdbcli --exec "status minimal" --timeout 30
       - name: Database
         run: |
-          docker run -d --name db -p 3306:3306 -e MYSQL_ROOT_PASSWORD=pw -e MARIADB_ROOT_PASSWORD=pw ${{ matrix.db }} \
+          mkdir -m 777 /tmp/db
+          docker run -d --name db -p 3306:3306 -v /tmp/db:/var/run/mysqld -e MYSQL_ROOT_PASSWORD=pw -e MARIADB_ROOT_PASSWORD=pw ${{ matrix.db }} \
             ${{ startsWith(matrix.db, 'mariadb') && '--plugin-load-add=auth_ed25519 --log-bin --binlog-format=ROW' || (matrix.db == 'mysql:8.4' && '--mysql-native-password=ON' || '') }}
           pip install --break-system-packages pymysql mysql-connector-python cryptography pynacl
           for i in $(seq 60); do python3 -c "import pymysql; pymysql.connect(host='127.0.0.1',user='root',password='pw')" 2>/dev/null && break; sleep 2; done
@@ -41,6 +42,7 @@ jobs:
         env:
           MYSQL: 127.0.0.1:3306
           MYSQL_ROOT: root:pw
+          MYSQL_SOCKET: /tmp/db/mysqld.sock
           FDB_CLUSTER_FILE: /etc/foundationdb/fdb.cluster
   # Real replication, built without FoundationDB.
   topology:

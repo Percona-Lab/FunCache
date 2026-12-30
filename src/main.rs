@@ -13,6 +13,7 @@ mod invalidate;
 mod limiter;
 mod mcp;
 mod mysql;
+mod net;
 mod policy;
 mod prefetch;
 mod report;
@@ -27,6 +28,7 @@ use anyhow::{Context, Result, bail};
 use app::App;
 use clap::{Args, Parser, Subcommand};
 use mysql::session::Port;
+use net::Listener;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -347,7 +349,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
         }
     }
     for (addr, port) in on {
-        let l = TcpListener::bind(&addr).await.with_context(|| format!("listening on {addr}"))?;
+        let l =
+            Listener::bind(&addr, common.cfg.socket_mode()?).await.with_context(|| format!("listening on {addr}"))?;
         ports.push((l, Arc::new(port)));
     }
     let admin = &common.cfg.admin.listen;
@@ -367,7 +370,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
                 }
             });
         }
-        let reads = app.cfg.reads.listen.as_ref().map(|l| format!(", reads on {l}")).unwrap_or_default();
+        let reads = app.cfg.reads.listen.0.iter().map(|l| format!(", reads on {l}")).collect::<String>();
         tracing::info!("server group {}: MySQL on {}{reads}", app.cfg.cluster, app.cfg.listen);
     }
     tracing::info!("node {}, admin on {admin}", common.node);
@@ -391,10 +394,10 @@ async fn serve(cfg: config::Config) -> Result<()> {
     Ok(())
 }
 
-async fn accept(l: TcpListener, port: Arc<Port>) {
+async fn accept(l: Listener, port: Arc<Port>) {
     loop {
         match l.accept().await {
-            Ok((s, _)) => {
+            Ok((s, peer)) => {
                 let port = port.clone();
                 let common = port.groups[0].common.clone();
                 stats::inc(&common.open);
@@ -407,7 +410,7 @@ async fn accept(l: TcpListener, port: Arc<Port>) {
                         }
                     }
                     let _open = Open(common);
-                    mysql::session::serve(port, s).await;
+                    mysql::session::serve(port, s, peer).await;
                 });
             }
             Err(e) => {

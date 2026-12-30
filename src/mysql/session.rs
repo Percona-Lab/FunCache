@@ -1,13 +1,14 @@
 //! One client connection and its server connection.
 
 use super::auth::{Login, Verdict, relay};
-use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, exchange, rerun};
+use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, exchange, rerun, rows};
 use super::wire::{self, Conn, Expect, Io, answer, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, exact, wait};
 use crate::dbload::{Held, Late, Waited};
 use crate::invalidate::Old;
 use crate::limiter::Work;
+use crate::net::{Peer, Sock, proxy_header};
 use crate::policy::{Grant, InTransaction, Mins, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
@@ -22,7 +23,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
 
 struct Stmt {
@@ -50,7 +50,9 @@ struct Session {
     back: BackConn,
     doing: Client,
     login: Login,
-    peer: String,
+    peer: Peer,
+    /// Whose privileges the session has: with the PROXY protocol, the same name can be different accounts.
+    account: String,
     db: String,
     charset: u16,
     /// Last server status seen: transaction and autocommit state.
@@ -191,6 +193,16 @@ fn away(seq: u8, e: &anyhow::Error) -> Bytes {
     }
 }
 
+async fn account(app: &App, back: &mut BackConn, l: &Login, peer: Peer) -> Result<String> {
+    if !app.cfg.backend.proxy_protocol {
+        return Ok(l.user.clone());
+    }
+    // Refused if the password has expired. The address also tells the accounts apart, but nothing is shared then.
+    let r = rows(back, "SELECT CURRENT_USER() AS a").await.unwrap_or_default();
+    let a = r.into_iter().next().and_then(|mut r| r.remove("a").flatten());
+    Ok(a.unwrap_or_else(|| format!("{} from {:?}", l.user, peer.0.map(|a| a.ip()))))
+}
+
 /// Find a server for a new session.
 async fn place(app: &Arc<App>, reads: bool, tried: &mut Vec<Arc<Server>>) -> Result<(Placed, Arc<ServerInfo>)> {
     loop {
@@ -206,10 +218,9 @@ async fn place(app: &Arc<App>, reads: bool, tried: &mut Vec<Arc<Server>>) -> Res
     }
 }
 
-pub async fn serve(port: Arc<Port>, tcp: TcpStream) {
-    let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+pub async fn serve(port: Arc<Port>, sock: Sock, peer: Peer) {
     let id = port.groups[0].common.conn_id();
-    let login = tokio::time::timeout(Duration::from_secs(30), accept(&port, Conn::new(tcp), &peer, id)).await;
+    let login = tokio::time::timeout(Duration::from_secs(30), accept(&port, Conn::new(sock), peer, id)).await;
     match login {
         Ok(Ok(Some(mut s))) => {
             let (app, reads) = (s.app.clone(), port.reads);
@@ -254,7 +265,7 @@ pub async fn serve(port: Arc<Port>, tcp: TcpStream) {
     }
 }
 
-async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Result<Option<Session>> {
+async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> Result<Option<Session>> {
     const FULL: &str = "Too many connections (FunCache)";
     let reads = port.reads;
     let common = port.groups[0].common.clone();
@@ -309,6 +320,13 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
     if client.io.read_exact(&mut head).await.is_err() {
         return Ok(None); // a port check
     }
+    // The greeting does not wait for a balancer's header, so that its health checks work without one, too.
+    if peer.0.is_some_and(|a| common.cfg.proxy_protocol_from.iter().any(|n| n.contains(a.ip()))) {
+        if let Some(from) = proxy_header(&mut client.io, head).await? {
+            peer = from.map_or(peer, |a| Peer(Some(a)));
+            client.io.read_exact(&mut head).await?;
+        }
+    }
     anyhow::ensure!(len3(&head) <= 1 << 20, "oversized login packet");
     let mut p = vec![0; len3(&head)];
     client.io.read_exact(&mut p).await?;
@@ -316,7 +334,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
     let mut p = Bytes::from(p);
     if p.len() == 32 && p[1] & (cap::SSL >> 8) as u8 != 0 {
         let acc = common.tls.as_ref().context("client asked for TLS, which is off")?;
-        let Io::Tcp(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
+        let Io::Plain(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
         client.io = Io::Server(Box::new(acc.accept(s).await.context("TLS with the client")?));
         (seq, p) = client.packet().await?;
     }
@@ -379,7 +397,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
             }
         }
     };
-    let ok = match relay(&mut client, &mut seq, &mut back.c, reply, &app.common.rsa).await? {
+    let ok = match relay(&mut client, &mut seq, &mut back.c, reply, &app.common.rsa, &login.user).await? {
         Verdict::Ok(p) => p,
         Verdict::Denied(p) => {
             inc(&app.reg.t().auth_failed);
@@ -391,6 +409,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
     if pooled {
         inc(&app.reg.t().pool_reused);
     }
+    let account = account(app, &mut back, &login, peer).await?;
     let seat = match app.seat(&login.user) {
         Ok(s) => s,
         Err(why) => {
@@ -407,7 +426,8 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
         client,
         back,
         doing: Client::new(app.clone()),
-        peer: peer.into(),
+        peer,
+        account,
         db: login.db.clone(),
         charset: login.charset,
         login,
@@ -720,12 +740,12 @@ impl Session {
         }
         put(b"");
         let mut ctx = h.clone();
-        ctx.update(self.login.user.as_bytes());
+        ctx.update(self.account.as_bytes());
         self.ctx = first16(ctx);
         self.about = None;
         let (tag, scope) = match self.policy.group(&self.login.user) {
             Some(g) => (b"g", g),
-            None => (b"u", self.login.user.as_str()),
+            None => (b"u", self.account.as_str()),
         };
         h.update(tag);
         h.update(&(scope.len() as u32).to_le_bytes());
@@ -813,10 +833,10 @@ impl Session {
             bail!("user of another server group");
         }
         self.unregister();
-        self.back.c.send_packet(0, &l.change_user(&self.peer)).await?;
+        self.back.c.send_packet(0, &l.change_user(&self.peer.to_string())).await?;
         let r = self.back.c.packet().await?;
         let mut seq = f[3];
-        match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.common.rsa).await? {
+        match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.common.rsa, &l.user).await? {
             Verdict::Ok(ok) => {
                 self.seat = match self.app.seat(&l.user) {
                     Ok(s) => s,
@@ -825,6 +845,7 @@ impl Session {
                         bail!("user refused");
                     }
                 };
+                self.account = account(&self.app, &mut self.back, &l, self.peer).await?;
                 if let Some(o) = self.app.conn_ids.get(&self.id) {
                     *o.user.lock() = l.user.clone();
                 }

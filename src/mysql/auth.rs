@@ -5,7 +5,7 @@
 //! account's real plugin and a fresh challenge. That challenge is passed to the client and the answer back.
 //! The server alone decides, so password changes, new users and any challenge-response plugin just work.
 
-use super::wire::{Conn, get_lenenc, get_nul, parse_error, put_lenenc, put_nul};
+use super::wire::{Conn, error, get_lenenc, get_nul, parse_error, payload, put_lenenc, put_nul};
 use anyhow::{Context, Result, anyhow, bail};
 use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
 use aws_lc_rs::rsa::{
@@ -195,6 +195,19 @@ pub enum Verdict {
     Denied(Bytes),
 }
 
+/// The user of the operating system that the proxy runs as.
+fn own() -> &'static (u32, String) {
+    static OWN: std::sync::OnceLock<(u32, String)> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| unsafe {
+        let id = libc::geteuid();
+        let mut p: libc::passwd = std::mem::zeroed();
+        let (mut b, mut found) = ([0 as libc::c_char; 4096], std::ptr::null_mut());
+        libc::getpwuid_r(id, &mut p, b.as_mut_ptr(), b.len(), &mut found);
+        let name = (!found.is_null()).then(|| std::ffi::CStr::from_ptr(p.pw_name).to_string_lossy().into_owned());
+        (id, name.unwrap_or_default())
+    })
+}
+
 /// Pass the authentication dialogue between client and server until the server decides.
 /// `reply` is the server's first answer; `cseq` is the last sequence number used with the client.
 pub async fn relay(
@@ -203,7 +216,18 @@ pub async fn relay(
     back: &mut Conn,
     mut reply: (u8, Bytes),
     rsa: &Rsa,
+    user: &str,
 ) -> Result<Verdict> {
+    // Through a Unix socket, a server can let users of the operating system in without a password. For the server, that
+    // is the user that the proxy runs as, whoever the client is.
+    if back.is_unix() && client.uid() != Some(own().0) && (reply.1.first() == Some(&0) || own().1 == user) {
+        tracing::warn!(
+            "login of {user:?} refused: the server would let the proxy in without a password. Run FunCache as another user \
+             of the operating system, or set a host and port in backend.address"
+        );
+        let e = format!("Access denied for user '{user}' (FunCache uses the server's socket)");
+        return Ok(Verdict::Denied(payload(&error(0, 1045, "28000", &e))));
+    }
     let mut sha2 = false;
     let mut salt = Bytes::new();
     loop {
@@ -238,7 +262,10 @@ pub async fn relay(
         *cseq = s;
         // An empty password is the same in both cases.
         let key = key.filter(|_| !answer.is_empty() && answer[..] != [0]);
-        if let (Some(ask), true, false) = (key, client.is_tls(), back.is_tls()) {
+        // Through a Unix socket: clients do either, and servers take sha256_password only encrypted.
+        let plain = client.is_tls() || client.is_unix() && key.is_none_or(|ask| answer[..] != [ask]);
+        let takes_plain = back.is_tls() || back.is_unix() && sha2;
+        if let (Some(ask), true, false) = (key, plain, takes_plain) {
             // The client sent the password through TLS. Encrypt it for the plain server connection.
             anyhow::ensure!(!salt.is_empty(), "no challenge to encrypt with");
             back.send_packet(bseq, &[ask]).await?;
@@ -250,7 +277,7 @@ pub async fn relay(
                 reply = (s, k);
                 continue;
             }
-        } else if let (Some(ask), false, true) = (key, client.is_tls(), back.is_tls()) {
+        } else if let (Some(ask), false, true) = (key, plain, takes_plain) {
             // The client wants a public key; the server expects a plain password inside TLS.
             anyhow::ensure!(!salt.is_empty(), "no challenge to decrypt with");
             if answer[..] == [ask] {
@@ -312,7 +339,7 @@ pub async fn login(back: &mut Conn, mut reply: (u8, Bytes), pw: &str) -> Result<
             Some(0x01) if p[..] == [1, 4] => {
                 let mut clear = pw.as_bytes().to_vec();
                 clear.push(0);
-                if back.is_tls() {
+                if back.is_secure() {
                     clear
                 } else {
                     back.send_packet(seq.wrapping_add(1), &[2]).await?;

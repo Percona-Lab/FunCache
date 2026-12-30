@@ -100,6 +100,7 @@ const MAX_SERVERS: usize = 64;
 const FORGET_MS: u64 = 600_000;
 
 fn server(address: &str, configured: bool) -> Arc<Server> {
+    // For a Unix socket there is no name, and no TLS.
     let host = address.rsplit_once(':').map_or(address, |x| x.0).trim_matches(['[', ']']).to_string();
     Arc::new(Server {
         address: address.into(),

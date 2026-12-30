@@ -52,6 +52,58 @@ addresses and 100,000 connections. The accounts on the server must allow all add
 **Connection tracking.** If a firewall tracks connections, its table must have room: `net.netfilter.nf_conntrack_max`, two
 entries per client. When it is full, connections are lost or time out, and the kernel log says `table full, dropping packet`.
 
+## Unix sockets
+
+`listen` can be a list, and an address that starts with `/` is the path of a socket:
+
+```toml
+listen = ["0.0.0.0:3307", "/run/funcache/mysql.sock"]
+socket_mode = "0777"            # who may connect: the permissions of the file. Default: everybody, as with MySQL
+[backend]
+address = "/var/run/mysqld/mysqld.sock"
+```
+
+For an application on the same machine, this saves the cost of TCP. Results are shared between all clients, however they connect.
+
+**With the socket of the server** in `backend.address`:
+
+- The server sees all clients as local, so the accounts `...@localhost` are used, also for clients that connect to FunCache over the network. Check that no account
+  without a good password relies on being reachable from this machine only.
+- Some accounts need no password because of the user of the operating system (`auth_socket`, `unix_socket`; often `root`). For the server, that user is
+  the one that FunCache runs as. So FunCache refuses these logins, and logins with its own name, unless the client uses a socket too and runs as the same user.
+  Run FunCache as a user of its own, not as `root`.
+
+## Behind a load balancer: PROXY protocol
+
+HAProxy, AWS Network Load Balancer and others can send the address of the client ahead of the connection (`send-proxy` or `send-proxy-v2` in HAProxy).
+FunCache accepts this only from the addresses that you name, because anybody could claim to be someone else:
+
+```toml
+proxy_protocol_from = ["10.0.0.7", "10.0.1.0/24"]
+```
+
+Versions 1 and 2 are understood, and connections without it still work, such as health checks. The address appears in the log, and on MySQL as `_proxy_client` in
+`performance_schema.session_connect_attrs`.
+
+## Showing the server who the client is
+
+For the server, all connections come from FunCache. If accounts are bound to addresses of clients, or the process list should show them, MariaDB and Percona Server
+can be told; MySQL cannot:
+
+```toml
+[backend]
+proxy_protocol = true
+```
+
+The server must allow it: `proxy_protocol_networks` with the address of FunCache. Accounts are then chosen by the address of the client. The same name can be several accounts, so
+FunCache asks for `CURRENT_USER()` at each login, which takes one more round trip, and shares results only within one account. Pooled connections are reused only for the same address.
+Clients on the same machine as FunCache are not named: for the server, they come from FunCache.
+
+## Encryption
+
+The connection to the server is encrypted if the server offers it (`backend.tls`), whether the client encrypts its own or not. So an account with `REQUIRE SSL` can also log in
+from a client that does not encrypt the way to FunCache.
+
 ## Applications that connect for every request
 
 `[pool]` keeps the server connections of clients that left, and gives them to the next ones after a reset. This saves the server

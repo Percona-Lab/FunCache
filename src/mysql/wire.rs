@@ -1,5 +1,6 @@
 //! MySQL packets: framing, and a scanner that finds the end of a server response while it streams by.
 
+use crate::net::Sock;
 use crate::topology::Server;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
@@ -7,7 +8,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 
 pub mod cap {
     pub const LONG_PASSWORD: u32 = 1;
@@ -58,9 +58,9 @@ pub mod status {
 }
 
 pub enum Io {
-    Tcp(TcpStream),
-    Client(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-    Server(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    Plain(Sock),
+    Client(Box<tokio_rustls::client::TlsStream<Sock>>),
+    Server(Box<tokio_rustls::server::TlsStream<Sock>>),
     /// Placeholder while a connection is being upgraded to TLS.
     Gone,
 }
@@ -68,7 +68,7 @@ pub enum Io {
 macro_rules! each {
     ($self:ident, $s:ident => $e:expr, $gone:expr) => {
         match $self.get_mut() {
-            Io::Tcp($s) => $e,
+            Io::Plain($s) => $e,
             Io::Client($s) => $e,
             Io::Server($s) => $e,
             Io::Gone => $gone,
@@ -110,16 +110,35 @@ const CHUNK_MAX: usize = 256 << 10;
 const MAX_COMMAND: usize = 1 << 30;
 
 impl Conn {
-    pub fn new(s: TcpStream) -> Self {
-        let _ = s.set_nodelay(true);
-        Conn { io: Io::Tcp(s), rbuf: BytesMut::new(), chunk: CHUNK_MIN, server: None }
+    pub fn new(s: Sock) -> Self {
+        s.no_delay();
+        Conn { io: Io::Plain(s), rbuf: BytesMut::new(), chunk: CHUNK_MIN, server: None }
+    }
+    fn sock(&self) -> Option<&Sock> {
+        match &self.io {
+            Io::Plain(s) => Some(s),
+            Io::Client(s) => Some(s.get_ref().0),
+            Io::Server(s) => Some(s.get_ref().0),
+            Io::Gone => None,
+        }
+    }
+    pub fn is_unix(&self) -> bool {
+        self.sock().is_some_and(Sock::is_unix)
+    }
+    /// The user of the operating system at the other end of a Unix socket.
+    pub fn uid(&self) -> Option<u32> {
+        self.sock().and_then(Sock::uid)
     }
     pub fn is_tls(&self) -> bool {
-        !matches!(self.io, Io::Tcp(_))
+        !matches!(self.io, Io::Plain(_))
+    }
+    /// Can a password be sent as it is? Clients and servers agree that it can through a Unix socket.
+    pub fn is_secure(&self) -> bool {
+        self.is_tls() || self.is_unix()
     }
     /// Read whatever is available. Cancel-safe. 0 = closed.
     pub async fn fill(&mut self) -> io::Result<usize> {
-        if let Io::Tcp(s) = &self.io {
+        if let Io::Plain(s) = &self.io {
             if self.rbuf.is_empty() {
                 // Most connections are idle most of the time: they need no buffer until something arrives.
                 self.rbuf = BytesMut::new();

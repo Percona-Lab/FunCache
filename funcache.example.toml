@@ -3,13 +3,19 @@
 # Name of the database behind the proxy. Proxies with the same name and the same fdb.prefix share results.
 # With several server groups, each has a name of its own; see [[group]] at the end.
 cluster = "default"
+# One address or a list. A path is a Unix socket: ["0.0.0.0:3307", "/run/funcache/mysql.sock"]
 listen = "127.0.0.1:3307"
+# Permissions of the Unix sockets.
+socket_mode = "0777"
+# Load balancers that may tell who the client is (PROXY protocol, versions 1 and 2), as addresses or networks.
+# proxy_protocol_from = ["10.0.0.7", "10.0.1.0/24"]
 # Worker threads; 0 = one per CPU.
 threads = 0
 max_connections = 10000
 
 [backend]
 # One server, or a list of the servers of a replication group: ["db1:3306", "db2:3306"]. The list needs [monitor].
+# The path of a Unix socket works, too: "/var/run/mysqld/mysqld.sock". See docs/connections.md.
 address = "127.0.0.1:3306"
 # disabled, preferred, required (both encrypt without checking the certificate), or verify (needs ca).
 tls = "preferred"
@@ -18,6 +24,9 @@ connect_timeout = "5s"
 # Local addresses to connect from, in turn. Every client has a connection to the server, and one local address has ports
 # for about 28,000 of them with the usual settings of Linux.
 # source = ["10.0.0.5", "10.0.0.6"]
+# Tell the server the address of each client, for accounts such as app@'10.1.%'. MariaDB and Percona Server, with
+# proxy_protocol_networks; not MySQL.
+proxy_protocol = false
 
 [monitor]
 # An account that finds out which server is the primary, and which replicas can be read. FunCache follows changes,

@@ -19,6 +19,8 @@ HOST, PORT = os.environ.get("MYSQL", "127.0.0.1:3306").split(":")
 PORT = int(PORT)
 RU, _, RP = os.environ.get("MYSQL_ROOT", "root:").partition(":")
 FDB = os.environ.get("FDB_CLUSTER_FILE")
+# The same server, for tests that connect to it through its Unix socket.
+SOCKET = os.environ.get("MYSQL_SOCKET")
 DB = "fctest"
 TMP = tempfile.mkdtemp(prefix="funcache-test-")
 RUN = "%08x" % random.getrandbits(32)
@@ -32,13 +34,13 @@ def free_port():
 
 
 class Proxy:
-    def __init__(self, name, extra="", rules="", server=None):
+    def __init__(self, name, extra="", rules="", server=None, socket=None):
         self.name, self.port, self.admin = name, free_port(), free_port()
         self.log = f"{TMP}/{name}.log"
         with open(f"{TMP}/{name}.rules.toml", "w") as f:
             f.write(rules)
         self.conf = f"{TMP}/{name}.toml"
-        secs = {"": f'listen = "127.0.0.1:{self.port}"\nthreads = 2\n', "backend": f'address = "{server or f"{HOST}:{PORT}"}"\n',
+        secs = {"": f'listen = {json.dumps([f"127.0.0.1:{self.port}"] + ([socket] if socket else []))}\nthreads = 2\n', "backend": f'address = "{server or f"{HOST}:{PORT}"}"\n',
                 "admin": f'listen = "127.0.0.1:{self.admin}"\n', "policy": f'file = "{TMP}/{name}.rules.toml"\n'}
         cur = ""
         for line in extra.strip().splitlines():
@@ -615,6 +617,136 @@ def server_refuses():
     threading.Thread(target=answer, daemon=True).start()
     raises(1040, Proxy("full", server="127.0.0.1:%d" % full.getsockname()[1]).connect)
     full.close()
+
+
+def stop(p, sig=signal.SIGTERM):
+    p.p.send_signal(sig); p.p.wait(10)
+
+
+def proxy_client(c):
+    """What the server knows about the client of a connection."""
+    return one(direct(), f"select attr_value from performance_schema.session_connect_attrs where processlist_id={one(c, 'select connection_id()')} and attr_name='_proxy_client'")
+
+
+def command_line(path, u, pw):
+    """The same with the client library of the database. None = it is not installed."""
+    if not shutil.which("mysql"): return None
+    r = subprocess.run(["mysql", "--no-defaults", f"--socket={path}", f"--user={u}", "-Ne", "select user()"], env={**os.environ, "MYSQL_PWD": pw}, capture_output=True, text=True)
+    return None if "cannot be loaded" in r.stderr else r.stdout.strip() or r.stderr
+
+
+@test()
+def unix_socket_for_clients():
+    path = f"{TMP}/clients.sock"
+    P = Proxy("sock", PLAIN, socket=path)
+    eq(oct(os.stat(path).st_mode & 0o777), "0o777")
+    r = direct(); v = table("us")
+    def at_socket(u, pw, **kw): return pymysql.connect(unix_socket=path, user=u, password=pw, database=DB, autocommit=True, **kw)
+    plugins = ["mysql_native_password", "ed25519"] if MARIADB else ["caching_sha2_password", "sha256_password"]
+    for i, plugin in enumerate(plugins):
+        for pw in ("socket-pw", ""):
+            u = f"us{i}{'' if pw else 'e'}"
+            q(r, f"drop user if exists {u}"); q(r, f"create user {u} {identified(plugin, pw)}"); q(r, f"grant all on *.* to {u}")
+            # Twice: the server remembers the password after the first login.
+            for _ in range(2): eq(one(at_socket(u, pw), "select user()").split("@")[0], u)
+            raises(1045, lambda: at_socket(u, "wrong"))
+            q(r, "flush privileges")
+            got = command_line(path, u, pw); assert got is None or got.startswith(u + "@"), got
+            q(r, f"drop user {u}")
+    # Results are shared, however clients connect.
+    s = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
+    c = at_socket("app", "app-pw")
+    eq(one(c, s), one(P.connect(), s), "shared")
+    if not MARIADB: eq(proxy_client(c), "socket")
+    # A second proxy cannot take the path, unless the first one has died.
+    try: Proxy("sock2", PLAIN, socket=path); raise AssertionError("two proxies on one socket")
+    except Exception as e: assert "in use" in str(e), e
+    stop(P, signal.SIGKILL); assert os.path.exists(path)
+    P = Proxy("sock3", PLAIN, socket=path); eq(one(at_socket("app", "app-pw"), "select 1"), 1)
+    stop(P); assert not os.path.exists(path), "left behind"
+
+
+@test()
+def unix_socket_of_the_server():
+    if not SOCKET: return "set MYSQL_SOCKET to the path of the server's socket"
+    path = f"{TMP}/both.sock"
+    P = Proxy("backsock", "[pool]\nenabled = true\n", server=SOCKET, socket=path)
+    r = direct()
+    plugins = ["mysql_native_password", "ed25519"] if MARIADB else ["caching_sha2_password", "sha256_password"]
+    tls = ({"ssl_disabled": True}, {"ssl_disabled": False, "ssl": {"check_hostname": False}}, {"unix_socket": path})
+    for i, plugin in enumerate(plugins):
+        for pw in ("socket-pw", ""):
+            for j, kw in enumerate(tls):
+                u = f"bs{i}{j}{'' if pw else 'e'}"
+                q(r, f"drop user if exists {u}"); q(r, f"create user {u} {identified(plugin, pw)}")
+                for _ in range(2): c = P.connect(u, pw, db=None, **kw); eq(one(c, "select user()"), f"{u}@localhost"); c.close()
+                raises(1045, lambda: P.connect(u, "wrong", db=None, **kw))
+                got = command_line(path, u, pw); assert got is None or got.startswith(u + "@"), got
+                q(r, f"drop user {u}")
+    v = table("bs"); s = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
+    eq(one(P.connect(), s), one(P.connect(unix_socket=path), s))
+    # The server lets some users in because of the user of the operating system. That must not become everybody.
+    import pwd
+    me = pwd.getpwuid(os.getuid()).pw_name
+    raises(1045, lambda: P.connect(me, "", db=None)); raises(1045, lambda: P.connect(me, "x", db=None))
+    if not MARIADB:
+        try: q(r, "install plugin auth_socket soname 'auth_socket.so'")
+        except pymysql.err.MySQLError as e:
+            if e.args[0] != 1125: return "without auth_socket"
+    q(r, "drop user if exists bs_free")
+    q(r, f"create user bs_free identified {'via unix_socket' if MARIADB else 'with auth_socket'} as '{me}'")
+    raises(1045, lambda: P.connect("bs_free", "", db=None))
+    eq(one(P.connect("bs_free", "", db=None, unix_socket=path), "select user()"), "bs_free@localhost", "the same user may")
+    q(r, "drop user bs_free")
+
+
+def through_balancer(p, header, user="app", pw="app-pw", db=DB, **kw):
+    """Connect as HAProxy would for a client."""
+    s = socket.create_connection(("127.0.0.1", p.port)); s.sendall(header)
+    c = pymysql.connect(user=user, password=pw, database=db, autocommit=True, defer_connect=True, read_timeout=15, **{"ssl_disabled": True, **kw})
+    c.connect(s); return c
+
+
+def header1(ip, port=4711): return f"PROXY TCP4 {ip} 127.0.0.1 {port} 3306\r\n".encode()
+def header2(ip, port=4711): return b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c" + socket.inet_aton(ip) + socket.inet_aton("127.0.0.1") + port.to_bytes(2, "big") + b"\x0c\xea"
+
+
+@test("local")
+def proxy_protocol_from_a_balancer(L):
+    P = Proxy("balanced", 'proxy_protocol_from = ["10.0.0.0/8", "127.0.0.1"]\n' + PLAIN)
+    for h in (header1, header2):
+        for tls in ({}, {"ssl_disabled": False, "ssl": {"check_hostname": False}}):
+            c = through_balancer(P, h("10.9.8.7"), **tls)
+            eq(one(c, "select 1"), 1)
+            if not MARIADB: eq(proxy_client(c), "10.9.8.7:4711")
+    eq(one(P.connect(), "select 1"), 1, "without a header")
+    eq(one(through_balancer(P, b"PROXY UNKNOWN\r\n"), "select 1"), 1)
+    # Nobody else may claim to be someone else.
+    for X, h in ((L, header1("10.9.8.7")), (P, b"PROXY nonsense\r\n")):
+        try: through_balancer(X, h); raise AssertionError("accepted")
+        except (pymysql.err.OperationalError, OSError): pass
+
+
+@test()
+def proxy_protocol_to_the_server():
+    r = direct(db=DB)
+    if not MARIADB: return "not in MySQL"
+    q(r, "set global proxy_protocol_networks='*'")
+    P = Proxy("passed", 'proxy_protocol_from = ["127.0.0.1"]\n[backend]\ntls = "disabled"\nproxy_protocol = true\n[pool]\nenabled = true\n')
+    v = table("pp")
+    for net, pw in (("10.1.%", "one"), ("10.2.%", "two")):
+        q(r, f"drop user if exists pp@'{net}'"); q(r, f"create user pp@'{net}' identified by '{pw}'"); q(r, f"grant select on {DB}.* to pp@'{net}'")
+    def at_(ip, pw): return through_balancer(P, header1(ip), "pp", pw)
+    s = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
+    got = []
+    for _ in range(2):
+        for ip, pw in (("10.1.0.1", "one"), ("10.1.0.2", "one"), ("10.2.0.1", "two")):
+            c = at_(ip, pw); eq(one(c, "select current_user()"), f"pp@{ip[:5]}%"); eq(one(c, "select user()"), f"pp@{ip}"); got.append(one(c, s)); c.close()
+            time.sleep(0.05)
+        raises(1045, lambda: at_("10.1.0.1", "two")); raises(1045, lambda: at_("10.3.0.1", "one"))
+    a, b, c = got[:3]
+    eq(a, b, "one account, one result"); ne(a, c, "another account with the same name"); eq(got[3:], got[:3], "from the cache")
+    q(r, "drop user pp@'10.1.%', pp@'10.2.%'")
 
 
 @test("local", "tlsback")
