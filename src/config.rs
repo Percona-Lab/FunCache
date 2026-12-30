@@ -85,9 +85,19 @@ macro_rules! section {
 
 const LISTEN: &str = "127.0.0.1:3307";
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    /// Also MariaDB.
+    Mysql,
+    /// Experimental: everything passes through, nothing is cached yet.
+    Postgresql,
+}
+
 section!(Config {
     /// Name of the database behind the proxy. Proxies with the same name and prefix share cached results.
     cluster: String = "default".into(),
+    protocol: Protocol = Protocol::Mysql,
     listen: Addresses = Addresses(vec![LISTEN.into()]),
     /// Of the Unix sockets among them.
     socket_mode: String = "0777".into(),
@@ -168,6 +178,7 @@ section!(Backend {
 // One server group: what is different from the settings outside of the groups.
 section!(Group {
     name: String = String::new(),
+    protocol: Protocol = Protocol::Mysql,
     listen: Addresses = Addresses::default(),
     /// Only these users belong to the group, so that groups can share a port.
     users: Vec<String> = vec![],
@@ -508,14 +519,23 @@ impl Config {
         if self.group.is_empty() {
             return vec![Config { quota: self.quota.clone().effective(), ..self.clone() }];
         }
+        let pg = |g: &Group| g.protocol == Protocol::Postgresql;
         let one = |g: &Group| Config {
             cluster: g.name.clone(),
             listen: g.listen.clone(),
             backend: g.backend.clone(),
-            monitor: g.monitor.clone().unwrap_or(self.monitor.clone()),
-            invalidation: g.invalidation.clone().unwrap_or(self.invalidation.clone()),
+            protocol: g.protocol,
+            // What is common is for MySQL.
+            monitor: g.monitor.clone().unwrap_or_else(|| if pg(g) { Default::default() } else { self.monitor.clone() }),
+            invalidation: g
+                .invalidation
+                .clone()
+                .unwrap_or_else(|| if pg(g) { Default::default() } else { self.invalidation.clone() }),
             reads: g.reads.clone(),
-            prefetch: g.prefetch.clone().unwrap_or(self.prefetch.clone()),
+            prefetch: g
+                .prefetch
+                .clone()
+                .unwrap_or_else(|| if pg(g) { Default::default() } else { self.prefetch.clone() }),
             policy: g.policy.clone(),
             quota: g.quota.clone().effective(),
             users: g.users.clone(),
@@ -601,6 +621,10 @@ impl Config {
         for g in groups {
             for (addr, reads) in g.ports() {
                 let p = ports.entry(addr).or_insert((reads, vec![]));
+                ensure!(
+                    p.1.iter().all(|o| o.protocol == g.protocol),
+                    "{addr}: MySQL and PostgreSQL need different ports"
+                );
                 ensure!(p.0 == reads, "{addr}: use different ports for listen and reads.listen");
                 p.1.push(g);
             }
@@ -624,12 +648,38 @@ impl Config {
         self.listen.0.iter().map(|a| (a.as_str(), false)).chain(reads)
     }
 
+    /// What does not work yet must not look as if it did.
+    fn check_postgresql(&self) -> Result<()> {
+        let quotas = [&self.quota, &self.user_quota].into_iter().chain(self.user_quotas.values());
+        let limited = |q: &Quota| {
+            let only = Quota { max_connections: q.max_connections, suspended: q.suspended, ..Default::default() };
+            q.clone().effective() != only.effective()
+        };
+        let b = &self.backend;
+        for (set, what) in [
+            (b.address.0.len() > 1, "several servers in backend.address"),
+            (b.proxy_protocol, "backend.proxy_protocol: PostgreSQL does not understand it"),
+            (!b.compression.is_empty(), "backend.compression"),
+            (self.monitor.user.is_some(), "monitor.user"),
+            (!self.reads.listen.0.is_empty(), "reads.listen"),
+            (self.invalidation.enabled, "invalidation"),
+            (self.prefetch.user.is_some(), "prefetch.user"),
+            (quotas.into_iter().any(limited), "limits other than max_connections"),
+        ] {
+            ensure!(!set, "not possible with protocol = \"postgresql\" so far: {what}");
+        }
+        Ok(())
+    }
+
     fn check_group(&self) -> Result<()> {
         [&self.quota, &self.user_quota].into_iter().chain(self.user_quotas.values()).try_for_each(Quota::check)?;
         ensure!(
             self.prefetch.user.is_some() == self.prefetch.password.is_some(),
             "prefetch: set both user and password"
         );
+        if self.protocol == Protocol::Postgresql {
+            self.check_postgresql()?;
+        }
         let n = self.backend.address.0.len();
         ensure!(n > 0, "backend.address: no server");
         let b = &self.backend;
@@ -696,6 +746,11 @@ mod tests {
         assert!(ok(&two.replace("64MB", "256MB")).unwrap_err().contains("local_size"));
         assert!(ok(&format!("listen = \":3\"\n{two}")).unwrap_err().contains("in each group"));
         assert_eq!(ok("").unwrap().groups().len(), 1);
+        let pg = "protocol = \"postgresql\"\n";
+        assert!(ok(pg).is_ok());
+        assert!(ok(&format!("{pg}[invalidation]\nenabled = true\nuser = \"x\"")).unwrap_err().contains("so far"));
+        assert!(ok(&format!("{pg}quota.request_units = 5")).unwrap_err().contains("so far"));
+        assert!(ok(&format!("{pg}user_quota.max_connections = 5")).is_ok());
         // One port for several groups: the user decides.
         let port = "[[group]]\nname = \"a\"\nlisten = \":1\"\n[[group]]\nname = \"b\"\nlisten = \":1\"\n";
         assert!(ok(port).unwrap_err().contains("set users in all but one"));

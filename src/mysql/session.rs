@@ -80,10 +80,10 @@ pub struct Port {
 
 impl Port {
     /// The group, if it does not depend on the user.
-    fn only(&self) -> Option<&Arc<App>> {
+    pub fn only(&self) -> Option<&Arc<App>> {
         self.groups.first().filter(|a| self.groups.len() == 1 && a.cfg.users.is_empty())
     }
-    fn group_of(&self, user: &str) -> Option<&Arc<App>> {
+    pub fn group_of(&self, user: &str) -> Option<&Arc<App>> {
         let named = |a: &&Arc<App>| a.cfg.users.iter().any(|u| u == user);
         self.groups.iter().find(named).or_else(|| self.groups.iter().find(|a| a.cfg.users.is_empty()))
     }
@@ -263,7 +263,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
     if p.len() == 32 && p[1] & (cap::SSL >> 8) as u8 != 0 {
         let acc = common.tls.as_ref().context("client asked for TLS, which is off")?;
         let Io::Plain(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
-        client.io = Io::Server(Box::new(acc.accept(s).await.context("TLS with the client")?));
+        client.io = Io::Server(Box::new(acc.tls.accept(s).await.context("TLS with the client")?));
         (seq, p) = client.packet().await?;
     }
     let login = Login::parse(&p).context("bad login packet")?;

@@ -1,9 +1,18 @@
 # PostgreSQL: design
 
-> A plan; only step 1 of the order below is done. Written with an AI assistant. Points marked *to test* are what we expect and have not tried.
+> **Experimental.** Steps 1 and 2 of the order below are done: applications can connect, and everything passes through. **Nothing is cached yet.** The rest is a plan. Written with an AI assistant. Points marked *to test* are what we expect and have not tried.
 
 The aim is the same as for MySQL: a transparent proxy that does not change what an application sees, knows no passwords, and caches only what it has been told to.
-A server group gets `protocol = "postgresql"`; everything else in the configuration, the rules, quotas, reports, metrics and the MCP server stays as it is.
+A server group gets `protocol = "postgresql"`:
+
+```toml
+protocol = "postgresql"        # or in a [[group]], next to groups for MySQL
+listen = "0.0.0.0:6432"
+[backend]
+address = "db1:5432"
+```
+
+So far this allows one server, TLS, Unix sockets and limits for connections; settings that would have no effect yet are refused at start. Later, everything else in the configuration, the rules, quotas, reports, metrics and the MCP server stays as it is.
 
 ## What stays and what is new
 
@@ -31,15 +40,25 @@ Most drivers use the extended protocol: Parse, Bind, Execute, Sync. So it comes 
 
 ## Logins
 
-SCRAM can be relayed like the logins of MySQL: the server checks the proof, and the proxy never has the password. There is one exception. With TLS on both sides, client and server can bind the login
-to the TLS connection, which exists to detect somebody in the middle, and a proxy is just that. We would hide the offer, but the client then says that it could have done it, and the server refuses (*to test* with libpq, JDBC, Npgsql, pgx).
-What works in that case:
+This is built. FunCache passes the login on, and the server checks it, as with MySQL. Tested with PostgreSQL 18:
 
-1. the client connects with `channel_binding=disable`, or
-2. the proxy reaches the server without TLS, by a Unix socket or a private network, or
-3. the proxy has the SCRAM keys of the user (not the password) from a file and logs in itself.
+| Method in `pg_hba.conf` | Through FunCache |
+|---|---|
+| `scram-sha-256` | works. With TLS on both sides, see below |
+| `md5` | works |
+| `password`, and what looks the same to a client (LDAP, PAM, RADIUS; not tested) | works. If only the client has TLS, the login is refused, since the password would go to the server in the open; `backend.cleartext_logins = true` allows it |
+| `trust`, `peer` | work for clients on the same machine. If the server lets FunCache in without asking anything because both are on one machine, clients from elsewhere are refused |
+| `cert` | cannot work: only the client has the key of its certificate |
+| GSSAPI (Kerberos), OAuth | not tested |
 
-The first version has 1 and 2, with a clear error message. 3 would be an option, off by default. It matters for managed databases that insist on TLS.
+**SCRAM with TLS on both sides.** Client and server can bind the login to the certificate of the server, to detect somebody in the middle, and a proxy is just that. libpq (psql, psycopg), JDBC, Npgsql and pgx do so
+without being asked; asyncpg and node-postgres do not. What works, any one of:
+
+- Give FunCache the certificate and key of the server (`tls.cert`, `tls.key`). The login is bound to the certificate, not to the connection, so it stays protected and works with all clients, also with `channel_binding=require`.
+- Clients connect with `channel_binding=disable` (JDBC: `channelBinding=disable`, Npgsql: `Channel Binding=Disable`). This is the way for managed databases, whose key nobody gets.
+- FunCache reaches the server without TLS, on a network that you trust. On the same machine it does so by default (`backend.tls = "preferred"`).
+
+Otherwise the client gets an error that says this. An option to log in with stored SCRAM keys may come later, off by default.
 
 ## Following changes
 
@@ -53,12 +72,13 @@ A logical replication slot with the built-in `pgoutput`, which needs `wal_level 
 
 ## Also needed
 
-Cancelling a query (it arrives on a new connection and must reach the right server), TLS negotiation including the direct one of version 17, notices, and notifications at any time.
+Notices, and notifications at any time. These are built: cancelling a query (it arrives on a new connection and must reach the right server; not if a load balancer sends it to another proxy), TLS negotiation including the
+direct one of version 17, `COPY`, pipelines, replication connections (not tested).
 
 ## Order
 
 1. Move the common part out of `session.rs`. Done.
-2. Messages, login, and passing everything through. Checked by running PostgreSQL's own regression tests side by side, as for [MySQL and MariaDB](../tests/suites/README.md).
+2. Messages, login, and passing everything through. Done: all 235 regression tests and 130 isolation tests of PostgreSQL 18 pass through FunCache, as they do directly ([how](../tests/suites/README.md#postgresql)).
 3. Caching with both protocols, comments, rules and refreshes.
 4. Following changes.
 5. Replicas, failover, limits.

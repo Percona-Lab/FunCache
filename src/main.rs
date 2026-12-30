@@ -15,6 +15,7 @@ mod mcp;
 mod mysql;
 mod net;
 mod pack;
+mod pgsql;
 mod policy;
 mod prefetch;
 mod query;
@@ -360,7 +361,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
     for app in &groups {
         app::start_tasks(app);
         // With monitoring, that finds out more.
-        if !app.backend.servers.monitored() {
+        let mysql = app.cfg.protocol == config::Protocol::Mysql;
+        if mysql && !app.backend.servers.monitored() {
             let app = app.clone();
             tokio::spawn(async move {
                 let r = match app.backend.servers.primary(Default::default()).await {
@@ -373,7 +375,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
             });
         }
         let reads = app.cfg.reads.listen.0.iter().map(|l| format!(", reads on {l}")).collect::<String>();
-        tracing::info!("server group {}: MySQL on {}{reads}", app.cfg.cluster, app.cfg.listen);
+        let what = if mysql { "MySQL" } else { "PostgreSQL (experimental, nothing is cached yet)" };
+        tracing::info!("server group {}: {what} on {}{reads}", app.cfg.cluster, app.cfg.listen);
     }
     tracing::info!("node {}, admin on {admin}", common.node);
     for (l, port) in ports {
@@ -412,7 +415,10 @@ async fn accept(l: Listener, port: Arc<Port>) {
                         }
                     }
                     let _open = Open(common);
-                    mysql::session::serve(port, s, peer).await;
+                    match port.groups[0].cfg.protocol {
+                        config::Protocol::Mysql => mysql::session::serve(port, s, peer).await,
+                        config::Protocol::Postgresql => pgsql::session::serve(port, s, peer).await,
+                    }
                 });
             }
             Err(e) => {

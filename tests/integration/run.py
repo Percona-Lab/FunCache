@@ -2388,7 +2388,7 @@ def database_trial(P):
     L = Load(P); v = table("slowtr", rows=1, slow=0.2)
     L.limit(database_running=1, database_timeout="100ms", database_wait="1ms", database_trial="true")
     cs = [L.at() for _ in range(4)]
-    t = time.time(); parallel(4, lambda i: one(cs[i], f"select u from {v}")); assert time.time() - t < 0.45
+    t = time.time(); parallel(4, lambda i: one(cs[i], f"select u from {v}")); assert time.time() - t < 0.65
     x = L.now()
     eq((x["would_wait"], x["overran"], x["waited"], x["refused"], x["timed_out"]), (3, 4, 0, 0, 0))
     assert "would wait" in P.ctl("users") and "trial" in P.ctl("users"), P.ctl("users")

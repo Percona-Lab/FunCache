@@ -55,4 +55,14 @@ ended the connection, and changes were not followed any more after a reset of My
 
 What this does not show: tests that need a restart, plugins, replication or a debug build did not run, or only up to that point.
 
+## PostgreSQL
+
+The tests of PostgreSQL connect with its own `psql` and compare with recorded results, so they run as they are, once directly and once through FunCache. `pg.sh` compiles PostgreSQL 18 in a Docker image, which takes a few minutes the first time:
+
+```sh
+FUNCACHE=target/release/funcache tests/suites/pg.sh /tmp/pg
+```
+
+2026-12-30, PostgreSQL 18.7: 235 of 235 regression tests and 130 of 130 isolation tests pass, directly and through FunCache. FunCache does not cache for PostgreSQL yet, so this is about the protocol only.
+
 **AI disclosure.** The runner was written, and the differences were sorted, by an AI assistant (Claude). A person has only spot-checked them. There may be mistakes.

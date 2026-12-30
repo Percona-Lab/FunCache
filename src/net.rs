@@ -40,6 +40,15 @@ impl Sock {
     pub async fn readable(&self) -> io::Result<()> {
         both!(self, s => s.readable().await)
     }
+    /// Look at the first byte without taking it. None = closed.
+    pub async fn peek(&self) -> io::Result<Option<u8>> {
+        let mut b = [0];
+        match self {
+            Sock::Tcp(s) => Ok((s.peek(&mut b).await? > 0).then_some(b[0])),
+            // Not needed there.
+            Sock::Unix(_) => Ok(Some(0)),
+        }
+    }
     /// Is there nothing to read, and the other side still there?
     pub fn quiet(&self) -> bool {
         matches!(both!(self, s => s.try_read(&mut [0])), Err(e) if e.kind() == io::ErrorKind::WouldBlock)

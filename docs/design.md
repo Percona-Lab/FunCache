@@ -278,6 +278,6 @@ What we took from others: cache hits next to database runs for each query (Proxy
 (MaxScale), refreshes by whether the result had changed or was used (ReadySet), eviction apart from expiry and reasons for
 not caching (Varnish). None of those we looked at shows the database time saved.
 
-## PostgreSQL later
+## PostgreSQL
 
-The plan is in [postgresql.md](postgresql.md).
+What works and the plan are in [postgresql.md](postgresql.md).

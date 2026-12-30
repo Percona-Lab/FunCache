@@ -9,6 +9,7 @@ use crate::invalidate::Changes;
 use crate::limiter::{Limiter, Rate, Work};
 use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
+use crate::mysql::tls::{Acceptor, acceptor};
 use crate::policy::{Change, Policy, Rules};
 use crate::prefetch::Scheduler;
 use crate::report::History;
@@ -19,6 +20,7 @@ use crate::topology::Server;
 use crate::usage::{Ledger, Used, hour};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -78,7 +80,11 @@ pub struct Common {
     /// In the shared tier, all groups together.
     shared_bytes: AtomicU64,
     pub rsa: Rsa,
-    pub tls: Option<tokio_rustls::TlsAcceptor>,
+    pub tls: Option<Acceptor>,
+    /// The same for PostgreSQL.
+    pub pg_tls: Option<Acceptor>,
+    /// For requests to cancel a query of PostgreSQL: which server has given out this key.
+    pub cancel: DashMap<Bytes, (Arc<App>, Arc<Server>)>,
     /// Client connections of all groups.
     pub open: AtomicU64,
     next_conn: AtomicU32,
@@ -106,7 +112,9 @@ impl Common {
             parts: Default::default(),
             shared_bytes: AtomicU64::new(0),
             rsa: Rsa::generate()?,
-            tls: crate::mysql::tls::acceptor(&cfg.tls)?,
+            tls: acceptor(&cfg.tls, None)?,
+            pg_tls: acceptor(&cfg.tls, Some("postgresql"))?,
+            cancel: DashMap::new(),
             open: AtomicU64::new(0),
             next_conn: AtomicU32::new(0),
             cfg,

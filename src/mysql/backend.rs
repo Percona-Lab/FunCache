@@ -97,6 +97,15 @@ impl Backend {
         })
     }
 
+    /// TLS on an open connection, checked as configured.
+    pub async fn encrypt(&self, s: &Server, c: &mut Conn) -> Result<()> {
+        let conn = self.tls.as_ref().context("TLS is off")?;
+        let name = s.name.clone().context("bad host name")?;
+        let Io::Plain(tcp) = std::mem::replace(&mut c.io, Io::Gone) else { bail!("already encrypted") };
+        c.io = Io::Client(Box::new(conn.connect(name, tcp).await.context("TLS to the server")?));
+        Ok(())
+    }
+
     /// Server description, connecting once to learn it if needed.
     pub async fn info(&self, s: &Server) -> Result<Arc<ServerInfo>> {
         if let Some(i) = s.info.load_full() {
@@ -124,7 +133,7 @@ impl Backend {
     }
 
     /// Connect, from the local addresses in turn. Each has at most 64,000 ports for one server.
-    async fn dial(&self, to: &str) -> std::io::Result<Sock> {
+    pub async fn dial(&self, to: &str) -> std::io::Result<Sock> {
         if net::is_path(to) {
             return UnixStream::connect(to).await.map(Sock::Unix);
         }
@@ -211,7 +220,7 @@ impl Backend {
         match &self.tls {
             // Nothing leaves the machine.
             _ if c.is_unix() => {}
-            Some(conn) if server_caps & cap::SSL != 0 => {
+            Some(_) if server_caps & cap::SSL != 0 => {
                 l.caps |= cap::SSL;
                 let mut b = BytesMut::new();
                 // The server goes by these flags also for the packet that follows.
@@ -221,9 +230,7 @@ impl Backend {
                 b.put_bytes(0, 23);
                 c.send_packet(seq, &b).await?;
                 seq = seq.wrapping_add(1);
-                let name = s.name.clone().context("bad host name")?;
-                let Io::Plain(tcp) = std::mem::replace(&mut c.io, Io::Gone) else { bail!("already encrypted") };
-                c.io = Io::Client(Box::new(conn.connect(name, tcp).await.context("TLS to the server")?));
+                self.encrypt(s, &mut c).await?;
             }
             Some(_) if self.cfg.tls != BackendTls::Preferred => bail!("the server does not offer TLS"),
             _ => {}

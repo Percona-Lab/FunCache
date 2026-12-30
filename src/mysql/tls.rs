@@ -7,7 +7,15 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use std::sync::Arc;
 
-pub fn acceptor(c: &config::Tls) -> Result<Option<tokio_rustls::TlsAcceptor>> {
+/// Accepts TLS from clients.
+pub struct Acceptor {
+    pub tls: tokio_rustls::TlsAcceptor,
+    /// Our certificate.
+    pub cert: CertificateDer<'static>,
+}
+
+/// `protocol`: for clients that ask for it by name (ALPN).
+pub fn acceptor(c: &config::Tls, protocol: Option<&str>) -> Result<Option<Acceptor>> {
     if c.mode == TlsMode::Off {
         return Ok(None);
     }
@@ -26,11 +34,13 @@ pub fn acceptor(c: &config::Tls) -> Result<Option<tokio_rustls::TlsAcceptor>> {
             )
         }
     };
-    let cfg = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    let cert = certs.first().context("tls.cert: no certificate in the file")?.clone();
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    Ok(Some(Arc::new(cfg).into()))
+    cfg.alpn_protocols = protocol.into_iter().map(|p| p.as_bytes().to_vec()).collect();
+    Ok(Some(Acceptor { tls: Arc::new(cfg).into(), cert }))
 }
 
 pub fn connector(c: &config::Backend) -> Result<tokio_rustls::TlsConnector> {
