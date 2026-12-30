@@ -3524,7 +3524,7 @@
    },
    "type": "table",
    "title": "Queries with the most database time, with and without the cache",
-   "description": "In the selected time. The id is the one used by the funcache commands. The number of queries is set by stats.metrics_queries.",
+   "description": "In the selected time. The id is the one used by the funcache commands. Each proxy reports the queries with the most database time since its start, as many as stats.metrics_queries says; for a query that was among them only for a while, the numbers cover only that time.",
    "targets": [
     {
      "refId": "A",
@@ -3592,7 +3592,7 @@
       "type": "prometheus",
       "uid": "${datasource}"
      },
-     "expr": "max by (query, text) (funcache_query_info{db_cluster=~\"$db_cluster\",instance=~\"$instance\"})",
+     "expr": "max by (query, text) (last_over_time(funcache_query_info{db_cluster=~\"$db_cluster\",instance=~\"$instance\"}[$__range]))",
      "legendFormat": "text",
      "instant": true,
      "range": false,
