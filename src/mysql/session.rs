@@ -685,8 +685,10 @@ impl Session {
                     for v in vars {
                         self.opaque |= unsafe_charset_name(&v.sql);
                         if v.name == "names" {
-                            self.set_log
-                                .retain(|o| !o.name.starts_with("character_set_") && o.name != "collation_connection");
+                            self.set_log.retain(|o| {
+                                sql::AROUND_NAMES.contains(&o.name.as_str())
+                                    || !o.name.starts_with("character_set_") && o.name != "collation_connection"
+                            });
                         }
                         if !v.chained {
                             self.set_log.retain(|o| o.name != v.name);
@@ -731,7 +733,12 @@ impl Session {
         self.plans.clear();
         // Sorted, so that sessions that made the same settings in a different order share results. Entries of
         // one variable keep their order; character set names come first because they imply other settings.
-        self.set_log.sort_by(|a, b| (a.name != "names", &a.name).cmp(&(b.name != "names", &b.name)));
+        let place = |v: &SetVar| if v.name == "names" || sql::AROUND_NAMES.contains(&v.name.as_str()) { 0 } else { 1 };
+        self.set_log.sort_by(|a, b| match (place(a), place(b)) {
+            (0, 0) => std::cmp::Ordering::Equal,
+            (1, 1) => a.name.cmp(&b.name),
+            (x, y) => x.cmp(&y),
+        });
         let mut h = blake3::Hasher::new();
         let mut put = |b: &[u8]| {
             h.update(&(b.len() as u32).to_le_bytes());

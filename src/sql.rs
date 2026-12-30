@@ -519,6 +519,9 @@ const SESSION_FN: &[&str] = &[
     "ps_current_thread_id",
     "roles_graphml",
     "icu_version",
+    // XPath expressions can read variables: '/a[$@i]'. The pattern of a query does not have its strings.
+    "extractvalue",
+    "updatexml",
 ];
 
 /// Analyse the statement pattern. Called once per digest.
@@ -777,6 +780,15 @@ fn effect(sql: &[u8], toks: &[Tok]) -> Effect {
                 Effect::Opaque
             }
         }
+        // MariaDB: compound statements outside of procedures.
+        "begin" if !matches!(w(1).as_str(), "" | "work") => Effect::Opaque,
+        "if" | "while" | "loop" | "repeat" | "for" | "case" | "declare" => Effect::Opaque,
+        // MariaDB: ANALYZE UPDATE ... does it, too.
+        "analyze"
+            if toks.iter().any(|t| ["insert", "update", "delete", "replace"].iter().any(|k| word_eq(sql, t, k))) =>
+        {
+            Effect::Write(None)
+        }
         "lock" => Effect::LockTables,
         "unlock" => Effect::UnlockTables,
         "kill" => match toks.last().filter(|t| t.t == T::Num) {
@@ -921,6 +933,9 @@ fn original(sql: &[u8], t: &Tok) -> String {
     if t.t == T::Ident { x[1..x.len() - 1].replace("``", "`") } else { x }
 }
 
+/// What SET NAMES does depends on these, so it matters which came first.
+pub const AROUND_NAMES: &[&str] = &["character_set_collations", "default_collation_for_utf8mb4"];
+
 fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
     let mut vars = vec![];
     let mut opaque = false;
@@ -983,7 +998,10 @@ fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
         }
         let val = &part[p + 1..];
         opaque |= val.iter().any(|t| t.t == T::UserVar);
-        let chained = val.iter().any(|t| matches!(t.t, T::SysVar | T::P(b'(')));
+        // With it, "WHERE id IS NULL" finds the last inserted row, once.
+        opaque |= name == "sql_auto_is_null" && !val.last().is_some_and(|t| t.text(sql) == b"0");
+        let chained =
+            AROUND_NAMES.contains(&name.as_str()) || val.iter().any(|t| matches!(t.t, T::SysVar | T::P(b'(')));
         vars.push(SetVar { name, sql: format!("SET {}", raw(part)), chained });
     }
     Effect::Set { vars, opaque }
@@ -1189,6 +1207,15 @@ mod tests {
             e => panic!("{e:?}"),
         };
         assert_eq!(v("SET NAMES utf8mb4 COLLATE utf8mb4_bin"), ("names".into(), false));
+        assert_eq!(v("SET character_set_collations='x=y'"), ("character_set_collations+".into(), false));
+        let e = |q: &str| effects(q.as_bytes(), &scan(q.as_bytes(), false)).remove(0);
+        for (q, opaque) in [("SET sql_auto_is_null=1", true), ("SET SESSION sql_auto_is_null = 0", false)] {
+            assert!(matches!(e(q), Effect::Set { opaque: o, .. } if o == opaque), "{q}");
+        }
+        assert_eq!((e("begin"), e("BEGIN WORK")), (Effect::None, Effect::None));
+        assert_eq!(e("begin not atomic insert into t values (1); end"), Effect::Opaque);
+        assert_eq!(e("ANALYZE FORMAT=JSON UPDATE t SET a=1"), Effect::Write(None));
+        assert_eq!(e("ANALYZE TABLE t"), Effect::None);
         assert_eq!(
             v("set session sql_mode='A,B', @@session.time_zone = '+00:00', autocommit=1, @x=1"),
             ("sql_mode,time_zone".into(), false)

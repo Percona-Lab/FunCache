@@ -534,7 +534,10 @@ impl Scanner {
             },
             St::PrepareOk => {
                 if p.len() < 9 {
-                    return Err(io::Error::other("bad response to prepare"));
+                    // MySQL 9.7 says only OK when the user may not SET GLOBAL. There is no statement then.
+                    let s = self.ok(p, at)?;
+                    self.end(s);
+                    return Ok(());
                 }
                 let cols = u16::from_le_bytes([p[5], p[6]]) as u64;
                 let params = u16::from_le_bytes([p[7], p[8]]);

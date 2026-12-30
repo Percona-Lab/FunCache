@@ -28,9 +28,11 @@ procs = {}
 
 
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """Below the ports of outgoing connections, which could take it before the proxy does."""
+    while True:
+        with socket.socket() as s:
+            try: s.bind(("127.0.0.1", random.randrange(12_000, 32_000))); return s.getsockname()[1]
+            except OSError: pass
 
 
 class Proxy:
@@ -543,6 +545,20 @@ def settings_that_change_results(P):
         b.encoding = d.encoding
         eq(q(b, "/* sqlcache: ttl=30s */ " + sql), want2, name + " in a batch")
     assert differ >= 6, differ
+    # What SET NAMES does can depend on an earlier setting.
+    other = "set session character_set_collations='utf8mb4=utf8mb4_bin'" if MARIADB else "set session default_collation_for_utf8mb4=utf8mb4_general_ci"
+    got = set()
+    for before in (["set names utf8mb4"], [other, "set names utf8mb4"], ["set names utf8mb4", other], ["set names utf8mb4", other, "set names utf8mb4"]):
+        d, c = direct(db=DB), P.connect(RU, RP)
+        for x in before: q(d, x); q(c, x)
+        for _ in range(2):
+            s = "/* sqlcache: ttl=30s */ select collation('a') from sv"; got.add(one(d, s)); eq(one(c, s), one(d, s), str(before))
+    eq(len(got), 2)
+    # XPath expressions can read variables. The column makes it a query of a table.
+    q(direct(db=DB), "create table sx (x text)"); q(direct(db=DB), "insert into sx values ('<a><b>b1</b><b>b2</b></a>')")
+    c = P.connect()
+    for i in (1, 2, 1): q(c, f"set @i={i}"); eq(one(c, "/* sqlcache: ttl=30s */ select extractvalue(x, '/a/b[$@i]') from sx"), f"b{i}")
+    q(direct(db=DB), "drop table sx")
 
 
 @test("local")
@@ -887,6 +903,15 @@ def prepared_statements(P):
     def run(k, *a):
         k.execute(s, a); return k.fetchall()
     a = run(k, 1, "row 1")
+    # Not a statement for users without the privilege. MySQL 9.7 does not even answer with an error.
+    pair = direct("app", "app-pw", DB), P.connect()
+    got = []
+    for x in pair:
+        x._execute_command(0x16, "set global sort_buffer_size=300000")
+        try: got.append(bytes(x._read_packet()._data[5:]))
+        except pymysql.err.MySQLError as e: got.append(e.args)
+        eq(one(x, "select 5"), 5)
+    eq(got[1], got[0])
     c2 = P.connector()
     eq(run(k, 1, "row 1"), a); eq(run(c2.cursor(prepared=True), 1, "row 1"), a)
     b = run(k, 2, "row 2")
