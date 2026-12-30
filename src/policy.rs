@@ -100,9 +100,12 @@ pub struct Rules {
     pub tables: BTreeMap<String, TableRule>,
     /// Keyed by query id, 16 hex digits.
     pub queries: BTreeMap<String, QueryRule>,
-    /// Limits of users that are tenants; what is not set here is as configured.
+    /// Limits of the server group; what is not set here is as configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<Quota>,
+    /// Limits of users in it. `*` = every user.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub tenants: BTreeMap<String, Quota>,
+    pub user_quotas: BTreeMap<String, Quota>,
 }
 
 /// Results produced before these times (ms since epoch) must not be used any more.
@@ -305,7 +308,8 @@ pub enum Change {
     User(String, Option<UserRule>),
     Table(String, Option<TableRule>),
     Query(String, Option<QueryRule>),
-    Tenant(String, Option<Quota>),
+    /// Of a user, or of the whole group.
+    Quota(Option<String>, Option<Quota>),
     FlushAll,
     FlushTable(String),
     FlushQuery(String),
@@ -334,8 +338,8 @@ impl Change {
                     "a query id has 16 hex digits"
                 );
             }
-            Change::Tenant(n, q) => {
-                anyhow::ensure!(!n.is_empty(), "empty user name");
+            Change::Quota(n, q) => {
+                anyhow::ensure!(n.as_deref() != Some(""), "empty user name");
                 q.iter().try_for_each(Quota::check)?;
             }
             Change::FlushAll => {}
@@ -354,7 +358,8 @@ impl Change {
             Change::User(k, v) => put(&mut r.users, k, v),
             Change::Table(k, v) => put(&mut r.tables, k, v),
             Change::Query(k, v) => put(&mut r.queries, k, v),
-            Change::Tenant(k, v) => put(&mut r.tenants, k, v),
+            Change::Quota(Some(k), v) => put(&mut r.user_quotas, k, v),
+            Change::Quota(None, v) => r.quota = v.clone(),
             Change::FlushAll => f.all = now,
             Change::FlushTable(t) => drop(f.tables.insert(t.clone(), now)),
             Change::FlushQuery(q) => drop(f.queries.insert(q.clone(), now)),
@@ -367,7 +372,8 @@ impl Rules {
         (self.users.into_iter().map(|(k, v)| Change::User(k, Some(v))))
             .chain(self.tables.into_iter().map(|(k, v)| Change::Table(k, Some(v))))
             .chain(self.queries.into_iter().map(|(k, v)| Change::Query(k, Some(v))))
-            .chain(self.tenants.into_iter().map(|(k, v)| Change::Tenant(k, Some(v))))
+            .chain(self.user_quotas.into_iter().map(|(k, v)| Change::Quota(Some(k), Some(v))))
+            .chain(self.quota.map(|q| Change::Quota(None, Some(q))))
     }
 }
 

@@ -83,7 +83,8 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/v1/rules/users/{name}", put(put_user).delete(del_user))
         .route("/v1/rules/tables/{name}", put(put_table).delete(del_table))
         .route("/v1/rules/queries/{id}", put(put_query).delete(del_query))
-        .route("/v1/rules/tenants/{name}", patch(patch_tenant).delete(del_tenant))
+        .route("/v1/rules/quota", patch(patch_group).delete(del_group))
+        .route("/v1/rules/quota/{user}", patch(patch_user).delete(del_user_quota))
         .route("/v1/flush", post(flush))
         .layer(from_fn_with_state(app.clone(), auth))
         .with_state(app)
@@ -119,10 +120,14 @@ async fn status(State(all): S, uri: Uri) -> Out {
 /// What the groups use, side by side.
 async fn groups(State(all): S, uri: Uri) -> Out {
     let one = |a: &Arc<App>| {
-        let t = a.reg.stripes.totals();
+        let (t, quota) = (a.reg.stripes.totals(), a.quota.load());
         json!({
             "server_group": a.cfg.cluster,
-            "limit": limit_of(&a.limit, t.waited, t.waited_us),
+            "suspended": quota.suspended == Some(true),
+            "limit": limit_of(&a.limit),
+            "waited": t.waited,
+            "waited_ms": t.waited_us / 1000,
+            "request_units": t.units / 1000,
             "queries": t.queries,
             "from_cache": t.hit_local + t.hit_shared + t.coalesced,
             "database_ms": t.backend_us / 1000,
@@ -131,15 +136,15 @@ async fn groups(State(all): S, uri: Uri) -> Out {
             "sent_bytes": t.bytes.iter().sum::<u64>(),
             "local_bytes": t.local_bytes,
             "local_entries": t.local_entries,
-            "local_quota_bytes": a.cfg.quota.local_size.map(|s| s.0),
-            "local_max_bytes": a.local.map.capacity(),
+            "local_quota_bytes": quota.local_size.map(|s| s.0),
+            "local_max_bytes": a.local().capacity(),
             "evicted": t.evicted,
             "shared_bytes": a.shared.as_ref().map(|s| s.bytes.load(Relaxed)),
-            "shared_quota_bytes": a.cfg.quota.shared_size.map(|s| s.0),
+            "shared_quota_bytes": quota.shared_size.map(|s| s.0),
             "shared_max_bytes": a.shared.as_ref().map(|_| a.cfg.fdb.max_size.0),
             "connections": a.reg.open.load(Relaxed),
             "connections_elsewhere": a.elsewhere.load(Relaxed),
-            "connections_quota": a.cfg.quota.max_connections,
+            "connections_quota": quota.max_connections,
             "connections_max": a.cfg.max_connections,
             "connections_refused": t.too_many_connections,
         })
@@ -147,16 +152,14 @@ async fn groups(State(all): S, uri: Uri) -> Out {
     Ok(Json(chosen(&all, &uri)?.iter().map(one).collect()))
 }
 
-/// The limit of database time, in milliseconds per second. null = none.
-fn limit_of(l: &Limiter, waited: u64, waited_us: u64) -> Value {
+/// The limit of request units. null = none.
+fn limit_of(l: &Limiter) -> Value {
     let Some(r) = l.rate() else { return Value::Null };
     json!({
-        "database_ms_per_second": r.earn / 1000,
-        "burst_ms_per_second": r.burst / 1000,
-        "saved_up_ms": l.saved_us().unwrap_or(0) / 1000,
-        "can_save_ms": r.save / 1000,
-        "waited": waited,
-        "waited_ms": waited_us / 1000,
+        "units_per_second": r.earn / 1000,
+        "burst_units_per_second": r.burst / 1000,
+        "saved_up_units": l.saved_up().unwrap_or(0) / 1000,
+        "can_save_units": r.save / 1000,
     })
 }
 
@@ -165,31 +168,36 @@ struct AskUsage {
     since: String,
     #[serde(default)]
     hours: bool,
+    #[serde(default)]
+    users: bool,
     user: Option<String>,
 }
-/// By server group, or by user if users are tenants; in total or by hour.
+/// By server group or by user; in total or by hour.
 async fn usage(State(all): S, uri: Uri, Query(q): Query<AskUsage>) -> Out {
     let bad = |m: &str| Fail(StatusCode::BAD_REQUEST, m.into());
     let ms = crate::sql::parse_duration_ms(&q.since).filter(|m| *m > 0).ok_or(bad("since: for example 6h or 7d"))?;
+    let by_user = q.users || q.user.is_some();
     let from = hour(now_ms().saturating_sub(ms));
     let mut out = vec![];
     for a in &chosen(&all, &uri)? {
         a.account().await;
         let mut sum: BTreeMap<(u32, String), Used> = BTreeMap::new();
         for ((h, user), u) in a.ledger.read(a.state.as_ref(), from).await? {
-            if user.is_empty() == a.tenants.on() || q.user.as_ref().is_some_and(|x| *x != user) {
+            if user.is_empty() == by_user || q.user.as_ref().is_some_and(|x| *x != user) {
                 continue;
             }
             sum.entry((if q.hours { h } else { 0 }, user)).or_default().add(&u);
         }
         let mut rows: Vec<_> = sum.into_iter().collect();
-        rows.sort_by_key(|((h, _), u)| (*h, std::cmp::Reverse(u.sums[2])));
+        rows.sort_by_key(|((h, _), u)| (*h, std::cmp::Reverse(u.sums[8])));
         for ((h, user), u) in rows {
-            let [queries, from_cache, database_us, refresh_us, saved_us, sent_bytes, waited_us, refused] = u.sums;
+            let [queries, from_cache, database_us, refresh_us, saved_us, sent_bytes, waited_us, refused, units] =
+                u.sums;
             out.push(json!({
                 "server_group": a.cfg.cluster,
-                "user": a.tenants.on().then_some(user),
+                "user": by_user.then_some(user),
                 "hour": q.hours.then(|| hour_text(h)),
+                "request_units": units / 1000,
                 "queries": queries,
                 "from_cache": from_cache,
                 "database_ms": database_us / 1000,
@@ -206,21 +214,21 @@ async fn usage(State(all): S, uri: Uri, Query(q): Query<AskUsage>) -> Out {
     Ok(Json(Value::Array(out)))
 }
 
-/// What each user uses, if users are tenants.
+/// What each user uses.
 async fn users(State(all): S, uri: Uri) -> Out {
     let groups = chosen(&all, &uri)?;
-    if !groups.iter().any(|a| a.tenants.on()) {
-        return Err(Fail(StatusCode::BAD_REQUEST, "usage is counted by user only with tenants.by = \"user\"".into()));
-    }
     let mut out: Vec<(u64, Value)> = vec![];
     for a in &groups {
         for t in &a.tenants.all {
             let (u, quota) = (t.usage(), t.quota.load());
             let v = json!({
                 "server_group": a.cfg.cluster,
-                "limit": limit_of(&t.limit, u.waited, u.waited_us),
+                "limit": limit_of(&t.limit),
+                "waited": u.waited,
+                "waited_ms": u.waited_us / 1000,
                 "suspended": t.suspended(),
                 "user": t.name,
+                "request_units": u.units / 1000,
                 "queries": u.queries,
                 "from_cache": u.from_cache,
                 "database_ms": u.backend_us / 1000,
@@ -239,7 +247,7 @@ async fn users(State(all): S, uri: Uri) -> Out {
                 "connections_quota": quota.max_connections,
                 "connections_refused": u.refused,
             });
-            out.push((u.backend_us, v));
+            out.push((u.units, v));
         }
     }
     out.sort_by_key(|x| std::cmp::Reverse(x.0));
@@ -310,14 +318,14 @@ async fn status_of(a: &App) -> Value {
         },
         "servers": servers_of(a),
         // The bytes and entries of this group; the space may be shared with others.
-        "local_cache": { "entries": t.local_entries, "bytes": t.local_bytes, "max_bytes": a.local.map.capacity(),
+        "local_cache": { "entries": t.local_entries, "bytes": t.local_bytes, "max_bytes": a.local().capacity(),
             "own": a.own_local() },
         "shared_cache": a.shared.as_ref().map(|s| json!({
             "available": !s.down.load(Relaxed), "bytes": s.bytes.load(Relaxed),
-            "max_bytes": a.cfg.fdb.max_size.0, "quota_bytes": a.cfg.quota.shared_size.map(|q| q.0),
+            "max_bytes": a.cfg.fdb.max_size.0, "quota_bytes": a.quota.load().shared_size.map(|q| q.0),
             "full": s.full.load(Relaxed) })),
         "shared_state": state,
-        "running_queries_shared_by_clients": a.local.flights.len(),
+        "running_queries_shared_by_clients": a.local().flights.len(),
         "totals": totals(a),
         "nodes": nodes,
     })
@@ -451,21 +459,32 @@ async fn put_user(One(a): One, Path(n): Path<String>, Json(r): Json<UserRule>) -
 async fn del_user(One(a): One, Path(n): Path<String>) -> Out {
     change(&a, Change::User(n, None)).await
 }
+type Fields = Json<serde_json::Map<String, Value>>;
 /// Change what is given. null = as configured.
-async fn patch_tenant(One(a): One, Path(n): Path<String>, Json(new): Json<serde_json::Map<String, Value>>) -> Out {
-    if !a.tenants.on() {
-        return Err(Fail(StatusCode::BAD_REQUEST, "users have limits only with tenants.by = \"user\"".into()));
-    }
-    let old = a.policy.load().rules.tenants.get(&n).cloned().unwrap_or_default();
-    let mut v = serde_json::to_value(old).map_err(anyhow::Error::from)?;
+async fn patch_quota(a: &App, user: Option<String>, Json(new): Fields) -> Out {
+    let rules = a.policy.load().rules.clone();
+    let old = match &user {
+        Some(u) => rules.user_quotas.get(u).cloned(),
+        None => rules.quota,
+    };
+    let mut v = serde_json::to_value(old.unwrap_or_default()).map_err(anyhow::Error::from)?;
     for (k, x) in new {
         v[k] = x;
     }
     let q: Quota = serde_json::from_value(v).map_err(anyhow::Error::from)?;
-    change(&a, Change::Tenant(n, Some(q.clone()).filter(|q| *q != Quota::default()))).await
+    change(a, Change::Quota(user, Some(q).filter(|q| *q != Quota::default()))).await
 }
-async fn del_tenant(One(a): One, Path(n): Path<String>) -> Out {
-    change(&a, Change::Tenant(n, None)).await
+async fn patch_user(One(a): One, Path(u): Path<String>, new: Fields) -> Out {
+    patch_quota(&a, Some(u), new).await
+}
+async fn patch_group(One(a): One, new: Fields) -> Out {
+    patch_quota(&a, None, new).await
+}
+async fn del_user_quota(One(a): One, Path(u): Path<String>) -> Out {
+    change(&a, Change::Quota(Some(u), None)).await
+}
+async fn del_group(One(a): One) -> Out {
+    change(&a, Change::Quota(None, None)).await
 }
 async fn put_table(One(a): One, Path(n): Path<String>, Json(r): Json<TableRule>) -> Out {
     change(&a, Change::Table(n, Some(r))).await
@@ -635,7 +654,7 @@ fn metrics_of(a: &App, p: &mut Page) {
         "Space for these results. Groups with the same value of the label cache use the same space.",
     );
     let cache = if a.own_local() { a.cfg.cluster.as_str() } else { "common" };
-    p.line("local_cache_max_bytes", &[("cache", cache)], a.local.map.capacity() as f64);
+    p.line("local_cache_max_bytes", &[("cache", cache)], a.local().capacity() as f64);
     p.split(
         "local_cache_removed_total",
         "reason",
@@ -657,7 +676,7 @@ fn metrics_of(a: &App, p: &mut Page) {
             "fdb.max_size, for all server groups together.",
             a.cfg.fdb.max_size.0 as f64,
         );
-        if let Some(q) = a.cfg.quota.shared_size {
+        if let Some(q) = a.quota.load().shared_size {
             p.one("shared_cache_quota_bytes", "gauge", "quota.shared_size of this server group.", q.0 as f64);
         }
         p.split(
@@ -723,7 +742,7 @@ fn metrics_of(a: &App, p: &mut Page) {
 
     p.one("connections_open", "gauge", "Client connections.", a.reg.open.load(Relaxed) as f64);
     p.count("connections_total", "Client connections since the start.", t.connections);
-    let max = a.cfg.quota.max_connections.unwrap_or(a.cfg.max_connections);
+    let max = a.quota.load().max_connections.unwrap_or(a.cfg.max_connections);
     p.one(
         "connections_max",
         "gauge",
@@ -731,17 +750,15 @@ fn metrics_of(a: &App, p: &mut Page) {
         max as f64,
     );
     p.count("connections_refused_total", "Clients refused because of too many connections.", t.too_many_connections);
+    let units = |n: u64| n as f64 / 1000.0;
+    let help = "What the proxy did for clients, in units of a small answer from local memory.";
+    p.one("request_units_total", "counter", help, units(t.units));
     if let Some(r) = a.limit.rate() {
-        p.one(
-            "database_time_limit",
-            "gauge",
-            "quota.database_time: seconds of database time per second.",
-            secs(r.earn as u64),
-        );
-        let saved = secs(a.limit.saved_us().unwrap_or(0));
-        p.one("database_time_saved_up_seconds", "gauge", "Unused database time that is left for a burst.", saved);
+        p.one("request_units_limit", "gauge", "Limit of the server group, per second.", units(r.earn as u64));
+        let saved = units(a.limit.saved_up().unwrap_or(0));
+        p.one("request_units_saved_up", "gauge", "Unused units that are left for a burst.", saved);
     }
-    p.count("limit_waits_total", "Queries that waited because of a limit of database time.", t.waited);
+    p.count("limit_waits_total", "Queries that waited because of a limit of request units.", t.waited);
     p.one("limit_wait_seconds_total", "counter", "How long they waited.", secs(t.waited_us));
     p.count("login_failures_total", "Refused logins.", t.auth_failed);
     p.one("pool_idle_connections", "gauge", "Database connections waiting in the pool.", a.backend.idle_len() as f64);
@@ -777,12 +794,13 @@ fn metrics_of(a: &App, p: &mut Page) {
     p.one("query_patterns", "gauge", "Query patterns seen.", a.reg.digests.len() as f64);
 
     let mut users: Vec<_> = a.tenants.all.iter().map(|t| (t.usage(), t.clone())).collect();
-    users.sort_by_key(|(u, _)| std::cmp::Reverse(u.backend_us + u.saved_us));
-    users.truncate(a.cfg.tenants.metrics);
+    users.sort_by_key(|(u, _)| std::cmp::Reverse(u.units));
+    users.truncate(a.cfg.stats.metrics_users);
     if !users.is_empty() {
         type Get = fn(&UsageCounts, &Tenant) -> f64;
-        let each: [(&str, &str, &str, Get); 13] = [
+        let each: [(&str, &str, &str, Get); 14] = [
             ("queries_total", "counter", "Queries.", |u, _| u.queries as f64),
+            ("request_units_total", "counter", "Request units.", |u, _| u.units as f64 / 1000.0),
             ("from_cache_total", "counter", "Queries answered without the database.", |u, _| u.from_cache as f64),
             ("database_seconds_total", "counter", "Database time, refreshes included.", |u, _| secs(u.backend_us)),
             ("database_saved_seconds_total", "counter", "Database time that the cache avoided.", |u, _| {
@@ -802,7 +820,7 @@ fn metrics_of(a: &App, p: &mut Page) {
             ),
             ("connections_open", "gauge", "Client connections.", |_, t| t.open.load(Relaxed) as f64),
             ("connections_refused_total", "counter", "Refused because of the quota.", |u, _| u.refused as f64),
-            ("limit_waits_total", "counter", "Queries that waited because of the limit of database time.", |u, _| {
+            ("limit_waits_total", "counter", "Queries that waited because of a limit of request units.", |u, _| {
                 u.waited as f64
             }),
             ("limit_wait_seconds_total", "counter", "How long they waited.", |u, _| secs(u.waited_us)),
@@ -812,7 +830,7 @@ fn metrics_of(a: &App, p: &mut Page) {
             p.head(
                 &name,
                 kind,
-                &format!("By user, for the {} with the most database time. {help}", a.cfg.tenants.metrics),
+                &format!("By user, for the {} with the most request units. {help}", a.cfg.stats.metrics_users),
             );
             users.iter().for_each(|(u, t)| p.line(&name, &[("user", &t.name)], get(u, t)));
         }

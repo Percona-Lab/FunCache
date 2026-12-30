@@ -151,7 +151,9 @@ counters!(
         too_large: AtomicU64,
         /// Refused because of max_connections or the quota.
         too_many_connections: AtomicU64,
-        /// Queries that waited because of the limit of database time.
+        /// Thousandths of request units.
+        units: AtomicU64,
+        /// Queries that waited for request units.
         waited: AtomicU64,
         waited_us: AtomicU64,
         /// In the local cache now, for this group. Results still being sent to a client are included.

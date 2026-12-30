@@ -1040,6 +1040,8 @@ def server_groups(_):
         assert time.time() - t < 20, "the quota of the shared cache has no effect"
         time.sleep(0.3)
     eq(full("b"), False)
+    # 20 MB of new results against a limit of 2 MB.
+    assert 1_700_000 < use()["a"]["shared_bytes"] < 2_600_000, use()["a"]
     for text in ("server group", "8.0 MB", "of 3"):
         assert text in P.ctl("groups"), P.ctl("groups")
     P.ctl("-g", "a", "flush", "--all")
@@ -1058,6 +1060,27 @@ def server_groups(_):
               'funcache_connections_max{db_cluster="b"} 3', 'funcache_shared_cache_quota_bytes{db_cluster="a"} 2097152',
               f'funcache_server_primary{{db_cluster="b",server="{HOST}:{PORT}"}} 1'):
         assert x in m, x
+
+    # The sizes of a group while it is in use, on both proxies.
+    big = lambda c, i: q(c, f"/* sqlcache: ttl=60s */ select b, {i} from sg_big where id={i % 5 + 1}")
+    useq = lambda: {g["server_group"]: g for g in json.loads(Q.ctl("groups", "--json"))}
+    code, err = P.ctl("-g", "b", "set", "quota", "--local-size", "38MB", ok=False)
+    assert code and "has room for 31 MB" in err, err
+    P.ctl("-g", "b", "set", "quota", "--local-size", "20MB", "--shared-size", "1MB")
+    until(lambda: useq()["b"]["local_quota_bytes"] == 20 << 20, "limit known to the other proxy", 5)
+    eq((useq()["b"]["local_max_bytes"], useq()["a"]["local_max_bytes"]), (20 << 20, 8 << 20))
+    b = at(P, P.port_b)
+    [big(b, i) for i in range(100)]
+    x = use()["b"]
+    assert 15 << 20 < x["local_bytes"] <= 20 << 20 and x["shared_bytes"] < 1_600_000, x
+    P.ctl("-g", "b", "set", "quota", "--local-size", "2MB")
+    until(lambda: use()["b"]["local_bytes"] <= 2 << 20, "less memory", 5)
+    big(b, 1000); hits = use()["b"]["from_cache"]; big(b, 1000)
+    eq(use()["b"]["from_cache"], hits + 1, "caches in the smaller part")
+    P.ctl("-g", "b", "unset", "quota")
+    until(lambda: use()["b"]["local_max_bytes"] == 32 << 20, "back in the common part", 5)
+    big(b, 1000); hits = use()["b"]["from_cache"]; big(b, 1000)
+    eq((use()["b"]["from_cache"], use()["b"]["shared_quota_bytes"]), (hits + 1, None))
 
 
 @test("users1", "users2")
@@ -1113,14 +1136,14 @@ def users_as_tenants(P, Q):
     assert x["ten_a"]["sent_bytes"] > 4_000_000 and x["ten_a"]["database_ms"] > 0
     eq(one(b, s + "1"), ub, "still cached")
 
-    # Shared cache: the sum is exact, known to all proxies, and stops new results at 1 MB (after compression).
-    until(lambda: use()["ten_a"]["shared_bytes"] > 1 << 20, "size in the shared cache")
+    # Shared cache: the sum is exact and known to all proxies. The limit of 1 MB holds although 4 MB came at once.
     n = one(at("ten_a", Q), "select 1")
-    until(lambda: use(Q)["ten_a"]["shared_bytes"] == use()["ten_a"]["shared_bytes"], "same size on both proxies")
-    before = use()["ten_a"]["shared_bytes"]
+    until(lambda: 900_000 < use(Q)["ten_a"]["shared_bytes"] == use()["ten_a"]["shared_bytes"], "same size on both proxies")
+    before = use()["ten_a"]
+    assert before["shared_bytes"] <= 1_250_000 and before["shared_not_stored"] >= 25, before
     for i in range(5):
         q(a, f"/* sqlcache: ttl=100s */ select b, 100 + {i} from ten_big where id={i + 1}")
-    eq(use()["ten_a"]["shared_not_stored"], 5)
+    assert use()["ten_a"]["shared_not_stored"] >= before["shared_not_stored"] + 4, use()["ten_a"]
     small = use()["ten_b"]["shared_bytes"]
     assert 0 < small < 1000, small
     # Replacing a result does not count it twice, and what expires is given back.
@@ -1130,7 +1153,7 @@ def users_as_tenants(P, Q):
     time.sleep(6)
     assert use()["ten_b"]["shared_bytes"] < 102_000, use()["ten_b"]
     until(lambda: use()["ten_b"]["shared_bytes"] == small, "expired results are given back")
-    eq(use()["ten_a"]["shared_bytes"], before, "of a")
+    assert use()["ten_a"]["shared_bytes"] <= 1_250_000, "of a"
     m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
     assert re.search(r'funcache_user_queries_total{db_cluster="default",user="ten_b"} \d+', m), "metrics"
     assert "ten_big" in P.ctl("users") and "of 1.0 MB" in P.ctl("users"), P.ctl("users")
@@ -1150,71 +1173,91 @@ def limits_while_running(P, Q):
     v = table("lim")
     at = lambda u, p=P: p.connect(u, u + "-pw")
     use = lambda p=P: {x["user"]: x for x in json.loads(p.ctl("users", "--json"))}
-    rules = lambda p=P: json.loads(p.ctl("rules"))["rules"].get("tenants", {})
+    group = lambda p=P: json.loads(p.ctl("groups", "--json"))[0]
+    rules = lambda p=P: [json.loads(p.ctl("rules"))["rules"].get(k) for k in ("quota", "user_quotas")]
+    none = rules()
     a, b, aq = at("lim_a"), at("lim_b"), at("lim_a", Q)
 
-    # Limits change on all proxies, one by one; "default" takes one back.
-    P.ctl("set", "tenant", "lim_a", "--max-connections", "3", "--local-size", "2MB")
-    P.ctl("set", "tenant", "lim_a", "--local-size", "default")
-    eq(rules(), {"lim_a": {"max_connections": 3}})
+    # Everyone is counted, with no limits by default. They change on all proxies, one by one; "default" takes one back.
+    x = use()
+    assert x["lim_a"]["limit"] is None and x["lim_a"]["connections_quota"] is None and group()["limit"] is None, x
+    P.ctl("set", "quota", "--user", "lim_a", "--max-connections", "3", "--local-size", "2MB")
+    P.ctl("set", "quota", "--user", "lim_a", "--local-size", "default")
+    eq(rules()[1], {"lim_a": {"max_connections": 3}})
     until(lambda: use(Q)["lim_a"]["connections_quota"] == 3, "limit known to the other proxy", 5)
     until(lambda: use()["lim_a"]["connections_elsewhere"] == 1, "connections of the other proxy", 10)
     more = at("lim_a")
     raises(1203, lambda: at("lim_a"))
     more.close()
-    code, err = P.ctl("set", "tenant", "lim_a", "--database-time", "1ms", ok=False)
-    assert code and "at least 10ms" in err, err
-    code, err = P.ctl("set", "tenant", "lim_a", ok=False)
+    P.ctl("set", "quota", "--user", "*", "--max-connections", "7")
+    until(lambda: use()["lim_b"]["connections_quota"] == 7, "limit of every user", 5)
+    eq(use()["lim_a"]["connections_quota"], 3)
+    P.ctl("unset", "quota", "--user", "*")
+    code, err = P.ctl("set", "quota", "--user", "lim_a", "--request-units", "2000000000", ok=False)
+    assert code and "at most" in err, err
+    code, err = P.ctl("set", "quota", "--user", "lim_a", ok=False)
     assert code and "which limit" in err, err
 
-    # Database time: 200 ms per second and 400 ms saved, for both proxies together.
-    P.ctl("set", "tenant", "lim_a", "--database-time", "200ms", "--burst-seconds", "2", "--max-connections", "0")
-    until(lambda: use(Q)["lim_a"]["limit"] and use()["lim_a"]["limit"], "limit known", 5)
+    # A user may use 200 units per second and has 400 saved, the whole group 500 and 500, on both proxies together.
+    # Answers from memory count too: 1 unit each.
+    P.ctl("set", "quota", "--user", "lim_a", "--request-units", "200", "--burst-seconds", "2", "--max-connections", "0")
+    until(lambda: all(use(p)["lim_a"]["limit"] for p in (P, Q)), "limit known", 5)
     cached = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
-    one(a, cached)
-    cs = [(at("lim_a", p), at("lim_b", p)) for p in (P, Q) for _ in range(4)]
-    before = [use(p)["lim_a"]["database_ms"] for p in (P, Q)]
-    fast, done = [], threading.Event()
-    def slow(i):
-        end = time.time() + 5
-        while time.time() < end:
-            q(cs[i][0], "select sleep(0.05), %d" % i)
-    def hits():
-        while not done.is_set():
-            t = time.time(); one(a, cached); fast.append(time.time() - t); time.sleep(0.01)
-    def other():
-        t = time.time()
-        for _ in range(20):
-            q(b, "select sleep(0.02)")
-        return time.time() - t
-    with cf.ThreadPoolExecutor(2) as x:
-        h, o = x.submit(hits), x.submit(other)
-        t = time.time(); parallel(8, slow); took = time.time() - t
-        done.set(); h.result()
-        assert o.result() < 1.5, "the limit of one user slows down another"
-    used = sum(use(p)["lim_a"]["database_ms"] for p in (P, Q)) - sum(before)
+    cs = [(at("lim_a", p), at("lim_b", p)) for p in (P, Q) for _ in range(3)]
+    [one(c, cached) for pair in cs for c in pair]
+    units = lambda: [sum(use(p)[u]["request_units"] for p in (P, Q)) for u in ("lim_a", "lim_b")]
+    hits = lambda: sum(use(p)[u]["from_cache"] for p in (P, Q) for u in ("lim_a", "lim_b"))
+    def hot(seconds):
+        """Both users ask for a cached result as fast as they can. Returns units per user and the time."""
+        u0, h0, t = units(), hits(), time.time()
+        def go(i):
+            while time.time() < t + seconds:
+                one(cs[i // 2][i % 2], cached)
+        parallel(12, go)
+        took, u1 = time.time() - t, units()
+        got = [y - x for x, y in zip(u0, u1)]
+        assert abs(sum(got) - (hits() - h0)) <= 0.05 * sum(got) + 8, (got, hits() - h0)
+        return got, took
+    (ua, ub), took = hot(4)
     want = 400 + 200 * took
-    assert 0.6 * want < used < 1.4 * want + 100, f"used {used} ms in {took:.1f} s, expected about {want:.0f}"
-    assert sorted(fast)[len(fast) * 9 // 10] < 0.02, "answers from the cache wait"
-    x = use()["lim_a"]["limit"]
-    assert x["waited"] > 3 and x["waited_ms"] > 5000 and x["saved_up_ms"] < 200, x
-    # In a transaction nothing waits, since it may hold locks. What it uses counts.
+    assert 0.8 * want < ua < 1.15 * want + 50, f"used {ua} units in {took:.1f} s, expected about {want:.0f}"
+    print(f"      user: {ua} units in {took:.1f} s, allowed {want:.0f}; the other {ub}")
+    assert ub > 4 * ua, f"the limit of one user slows down another: {ub}"
+    x = use()["lim_a"]
+    assert x["waited"] > 3 and x["waited_ms"] > 3000 and x["limit"]["saved_up_units"] < 200, x
+    P.ctl("set", "quota", "--request-units", "500", "--burst-seconds", "1")
+    until(lambda: all(group(p)["limit"] for p in (P, Q)), "limit of the group known", 5)
+    (ua, ub), took = hot(4)
+    want = 500 + 500 * took
+    assert 0.8 * want < ua + ub < 1.15 * want + 50 and 100 < ua < 1.3 * (400 + 200 * took) and ub > ua / 2, (ua, ub, took)
+    print(f"      group: {ua} + {ub} units in {took:.1f} s, allowed {want:.0f}")
+    x = use()["lim_b"]
+    assert x["limit"] is None and x["waited_ms"] > 1000, f"waiting for the limit of the group is not shown: {x}"
+    P.ctl("unset", "quota")
+    until(lambda: group()["limit"] is None and group(Q)["limit"] is None, "limit of the group removed", 5)
+
+    # Large results cost more. In a transaction nothing waits, since it may hold locks, but it counts.
+    P.ctl("set", "quota", "--user", "lim_a", "--request-units", "20", "--burst-seconds", "1", "--burst-request-units", "20")
+    until(lambda: use()["lim_a"]["limit"]["units_per_second"] == 20, "new limit", 5)
     q(a, "set autocommit=0"); one(a, f"select count(*) from {v}")
-    t = time.time()
-    for _ in range(10):
-        q(a, "select sleep(0.05)")
-    assert time.time() - t < 0.9, "waited in a transaction"
+    before, t = use()["lim_a"]["request_units"], time.time()
+    for _ in range(4):
+        q(a, "select repeat('x', 500000)")
+    assert time.time() - t < 0.5, "waited in a transaction"
+    n = use()["lim_a"]["request_units"] - before
+    assert 40 <= n <= 60, f"{n} units"
     t = time.time()
     q(a, "commit"); q(a, "set autocommit=1")
     assert time.time() - t < 0.1, "commit waited"
-    one(a, "select 1"); assert time.time() - t > 0.7, "the debt of the transaction is forgotten"
-    for text in ("time limit", "200 ms/s", "saved up"):
+    one(a, cached); assert time.time() - t > 0.7, "the debt of the transaction is forgotten"
+    for text in ("limit", "20/s", "saved up"):
         assert text in P.ctl("users"), P.ctl("users")
     m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
     assert re.search(r'funcache_user_limit_wait_seconds_total{db_cluster="default",user="lim_a"} [1-9]', m), "metrics"
-    P.ctl("unset", "tenant", "lim_a")
+    assert re.search(r'funcache_user_request_units_total{db_cluster="default",user="lim_b"} [1-9]', m), "metrics"
+    P.ctl("unset", "quota", "--user", "lim_a")
     until(lambda: use()["lim_a"]["limit"] is None, "limit removed", 5)
-    t = time.time(); [q(a, "select sleep(0.05)") for _ in range(10)]
+    t = time.time(); [q(a, cached) for _ in range(100)]
     assert time.time() - t < 0.9, "still limited"
 
     # Suspended: the sessions end everywhere, others stay, and new ones are refused.
@@ -1230,15 +1273,24 @@ def limits_while_running(P, Q):
     raises(1045, lambda: P.connect("lim_a", "wrong"))
     assert "suspended" in P.ctl("users")
     P.ctl("resume", "lim_a")
-    eq((one(at("lim_a"), "select 1"), rules()), (1, {}))
+    eq((one(at("lim_a"), "select 1"), rules()), (1, none))
+    # The same for the whole group.
+    code, err = P.ctl("suspend", ok=False)
+    assert code and "--everyone" in err, err
+    Q.ctl("suspend", "--everyone")
+    until(lambda: gone(b), "sessions of a suspended group end", 5)
+    raises(3118, lambda: at("lim_b"))
+    P.ctl("resume", "--everyone")
+    until(lambda: not group()["suspended"] and not group(Q)["suspended"], "resumed", 5)
+    b = at("lim_b"); eq(one(b, "select 1"), 1)
 
     # Usage by hour: from both proxies, exact, and still there after a restart.
-    total = lambda: {x["user"]: x for x in json.loads(P.ctl("usage", "--since", "2h", "--json"))}
-    Q.ctl("usage")
+    total = lambda: {x["user"]: x for x in json.loads(P.ctl("usage", "--users", "--since", "2h", "--json"))}
+    assert "default" in Q.ctl("usage")
     x, y = total(), [use(p) for p in (P, Q)]
     for u in ("lim_a", "lim_b"):
         eq(x[u]["queries"], sum(z[u]["queries"] for z in y), u)
-    assert x["lim_a"]["max_connections"] >= 9 and x["lim_a"]["waited_ms"] > 5000, x
+    assert x["lim_a"]["max_connections"] >= 7 and x["lim_a"]["request_units"] > 1000 and x["lim_a"]["waited_ms"] > 5000, x
     P.p.send_signal(signal.SIGTERM); P.p.wait(10); P.start()
     time.sleep(1)
     for u in ("lim_a", "lim_b"):
@@ -1302,8 +1354,8 @@ CONFIGS = {
     "statsonly": PLAIN,
     "quiet": PLAIN + "[stats]\ntiming = false\nsample = 0\nhistory = false\nmetrics_queries = 0\n",
     "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
-    **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[tenants]\nby = "user"\n[tenants.quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[tenants.users.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},
-    **{k: PLAIN + FD + '[tenants]\nby = "user"\n' for k in ("rates1", "rates2")},
+    **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[user_quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[user_quotas.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},
+    **{k: PLAIN + FD for k in ("rates1", "rates2")},
     "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
 

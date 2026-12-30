@@ -2,6 +2,7 @@
 
 use crate::app::{Acquired, App, Job, Msg};
 use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
+use crate::limiter::Work;
 use crate::mysql::backend::{Exec, replay, rerun, reset};
 use crate::stats::{add, inc, now_ms};
 use anyhow::Result;
@@ -59,7 +60,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     let at = if want { (e.s.expires - lead(&e.s)).max(now) } else { e.s.expires };
     e.wanted.store(want, Relaxed);
     app.sched.at(at, &e);
-    app.local.insert(&e);
+    app.local().insert(&e);
 }
 
 pub async fn run(app: Arc<App>) {
@@ -69,13 +70,13 @@ pub async fn run(app: Arc<App>) {
         tick.tick().await;
         let now = now_ms();
         if app.sched.len() > 2 * app.reg.stripes.totals().local_entries as usize + 1000 {
-            app.sched.clean(|(_, created, key)| app.local.map.peek(key).is_some_and(|e| e.s.created == *created));
+            app.sched.clean(|(_, created, key)| app.local().peek(key).is_some_and(|e| e.s.created == *created));
         }
         for (_, created, key) in app.sched.due(now) {
             // Not found: evicted, so not popular enough. Different: already replaced by a newer result.
-            let Some(e) = app.local.map.peek(&key).filter(|e| e.s.created == created) else { continue };
+            let Some(e) = app.local().peek(&key).filter(|e| e.s.created == created) else { continue };
             if e.s.expires <= now {
-                app.local.map.remove_if(&key, |x| x.s.created == created);
+                app.local().remove(&key, created);
                 let t = app.reg.t();
                 inc(&t.expired);
                 // It was popular, and the next client has to wait.
@@ -127,11 +128,12 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     if grant.prefetch == Some(false) || e.flushed(&policy) {
         return Next::LetExpire;
     }
-    // Database time is short: leave it to queries that someone waits for.
-    if app.limit.exhausted() || spec.ctx.tenant.as_ref().is_some_and(|t| t.limit.exhausted()) {
+    // Units are short: leave them to queries that someone waits for.
+    if app.limit.exhausted() || spec.ctx.tenant.limit.exhausted() {
         return Next::LetExpire;
     }
-    let Join::Leader(flight) = app.local.flights.join(e.key, app.cfg.cache.max_same_query) else {
+    let local = app.local();
+    let Join::Leader(flight) = local.flights.join(e.key, app.cfg.cache.max_same_query) else {
         return Next::LetExpire;
     };
     let lease = match app.acquire(e.key, e.s.created, grant.ttl_ms, None).await {
@@ -172,13 +174,9 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     inc(&c.refresh);
     add(&t.refresh_us, x.us);
     add(&c.refresh_us, x.us);
-    app.limit.settle(0, x.us);
-    if let Some(t) = &spec.ctx.tenant {
-        t.limit.settle(0, x.us);
-        let u = t.u();
-        add(&u.backend_us, x.us);
-        add(&u.refresh_us, x.us);
-    }
+    app.charge(&spec.ctx.tenant, 0, Work::Fill.cost(x.bytes));
+    add(&spec.ctx.tenant.u().backend_us, x.us);
+    add(&spec.ctx.tenant.u().refresh_us, x.us);
     add(&t.refresh_same, same);
     add(&c.refresh_same, same);
     if let Some(l) = lease {

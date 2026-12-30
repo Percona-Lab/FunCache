@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Only ever added to.
-pub const FIELDS: usize = 8;
+pub const FIELDS: usize = 9;
 pub type Sums = [u64; FIELDS];
 
 /// One tenant in one hour, or several of them together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Used {
-    /// queries, from_cache, database_us, refresh_us, saved_us, sent_bytes, waited_us, refused
+    /// queries, from_cache, database_us, refresh_us, saved_us, sent_bytes, waited_us, refused, thousandths of request units
     pub sums: Sums,
     /// The most at one time.
     pub shared_bytes: u64,
@@ -131,7 +131,7 @@ mod tests {
     #[tokio::test]
     async fn ledger() {
         let l = Ledger::default();
-        let used = |q, shared| Used { sums: [q, 0, 0, 0, 0, 0, 0, 0], shared_bytes: shared, connections: 0 };
+        let used = |q, shared| Used { sums: [q, 0, 0, 0, 0, 0, 0, 0, 0], shared_bytes: shared, connections: 0 };
         let w = async |h, q, s| l.write(None, h, vec![("a".into(), used(q, s)), ("idle".into(), used(0, 0))]).await;
         w(100, 5, 10).await.unwrap();
         w(100, 7, 30).await.unwrap();

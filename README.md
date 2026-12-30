@@ -95,7 +95,7 @@ Worth caching
 [Reports and monitoring](docs/monitoring.md) explains the numbers, the Prometheus metrics and the
 [Grafana dashboard](contrib/grafana/funcache.json).
 
-Other commands: `status`, `servers`, `groups`, `users`, `rules`, `unset`, `flush --all | --table db.t | --query id`. They use the HTTP interface
+Other commands: `status`, `servers`, `groups`, `users`, `usage`, `rules`, `unset`, `suspend`, `flush --all | --table db.t | --query id`. They use the HTTP interface
 on `admin.listen`.
 
 ## What to expect from cached results
@@ -143,9 +143,9 @@ The normal port always leads to the primary. When another server becomes the pri
 again. It does not do the failover itself, and it does not split one session between servers. `[[group]]` adds more databases to the
 same proxy, each at its own port, or at the same one with the user deciding. See [several servers, replicas and server groups](docs/server-groups.md).
 
-If customers share a server, `[tenants] by = "user"` counts what each user takes and can limit it: memory, storage, connections, and time on
-the database, which can be saved up for bursts. Limits can be changed and users suspended while running, and `funcache usage` has
-the records by hour. The same limits exist for server groups.
+Every server group and every user is counted: request units (what the cache does for them), memory, storage, connections, database time saved.
+Nothing is limited by default. [Limits](docs/server-groups.md#tenants-usage-and-limits) can be set for groups, for users, or both, and changed while running;
+`funcache usage` has the records by hour.
 
 ## Connection pooling
 

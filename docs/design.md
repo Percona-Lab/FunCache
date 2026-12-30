@@ -102,9 +102,9 @@ with made-up servers. Rules we settled on:
   former primary with old data could take over as soon as the current one is out of sight.
 - Sessions move by ending. Moving them silently would lose their state, or need the clients' passwords.
 
-### Users as tenants
+### Limits of users
 
-A user with a quota has a list of its results in the local tier, oldest first. When it is over the limit, results are taken
+Every session belongs to a server group and to a user in it, and both count what it does. A user with a limit of local memory has a list of its results in the local tier, oldest first. When it is over the limit, results are taken
 from the front; one that was used since the last look goes to the end once more. A separate cache for every user would need
 memory set aside for each, which does not work with thousands of accounts.
 
@@ -114,22 +114,41 @@ and picks the group and the server when it reads the login packet. The password 
 In FoundationDB the index entry of a result says whose it is and how large, and a sum per user is changed in the same
 transaction that stores, replaces or removes it.
 
-### Limits of database time
+### Request units
 
-This follows [FunDB](https://github.com/Percona-Lab/FunDB)'s request units, with time on the database as the unit: it is what the proxy
-can measure, and what the cache saves. One key per tenant (`limiter.rs`) has two buckets. The savings fill with what the tenant earns, and hold
+This follows [FunDB](https://github.com/Percona-Lab/FunDB)'s request units, but counts what the cache does. We had first limited the time that queries
+take on the database. That is wrong for a cache: once a popular result is stored, it costs no database time at all, and can still take all of
+a proxy.
+
+The weights (`Work` in `limiter.rs`) are the processor time of the proxy, measured with results of 100 bytes to 1 MB:
+
+| µs per query | 100 B | 10 KB | 100 KB | 1 MB |
+|---|---|---|---|---|
+| answered from local memory | 29 | 33 | 55 | 325 |
+| answered from FoundationDB | 190 | 217 | 465 | 1,700 |
+| passed on | 69 | 77 | 155 | 600 |
+| not in the cache, stored locally | 82 | 112 | 300 | 1,350 |
+| the same, and stored in FoundationDB | 520 | 587 | 855 | 3,450 |
+
+One key per tenant has two buckets. The savings fill with what the tenant earns, and hold
 what it earns in `burst_seconds`. The other one fills with the burst rate and holds one second of it. Proxies take from both
 at once, up to what can be used in 200 ms, and before it is needed. So a busy tenant costs about five small transactions per second
-in each proxy, not one per query.
+in each proxy, not one per query. When nothing is left, each proxy asks again after 25 ms at the earliest: with more, the transactions of the proxies
+get in each other's way.
 
-A query takes the average time of its pattern when it starts, and the difference is settled at the end. Without that, many slow queries
-could start together before the first one is counted. Those who have to wait stand in line, in order of arrival.
+A query takes the price of an answer from memory when it starts, and the difference is settled at the end. Those who have to wait stand in line, in order of
+arrival.
+
+### Sizes in FoundationDB
+
+A sum per user is exact; the size of a group is FoundationDB's estimate, which costs nothing to keep. Each proxy looks at both about once per second and adds what it
+stores itself until then. Without that, a limit of 5 MB ended at 15 MB when 3 MB of new results arrived per second.
 
 Usage by hour is kept with atomic additions, so proxies never conflict there.
 
 ## FoundationDB
 
-Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies, their statistics, connections, saved database time and usage records live under `s/`; a version key is watched, so changes
+Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies, their statistics, connections, saved request units and usage records live under `s/`; a version key is watched, so changes
 reach all proxies at once. Results live under `e/`, compressed with LZ4 and split into 90 kB values.
 `l/` holds leases and `x/` an index by expiry time that every proxy helps to sweep.
 

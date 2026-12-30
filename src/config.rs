@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ms(pub u64);
@@ -93,8 +94,12 @@ section!(Config {
     stats: Stats = Stats::default(),
     monitor: Monitor = Monitor::default(),
     reads: Reads = Reads::default(),
+    /// Of the whole group.
     quota: Quota = Quota::default(),
-    tenants: Tenants = Tenants::default(),
+    /// Of every user in it. local_size is a limit here; no memory is set aside.
+    user_quota: Quota = Quota::default(),
+    /// Different values for some users.
+    user_quotas: BTreeMap<String, Quota> = Default::default(),
     /// Set by `groups()`.
     users: Vec<String> = vec![],
     /// Several server groups in one process. Without any, the settings above describe the only one.
@@ -130,8 +135,12 @@ section!(Group {
     reads: Reads = Reads::default(),
     prefetch: Option<Prefetch> = None,
     policy: Policy = Policy::default(),
+    /// Of the whole group.
     quota: Quota = Quota::default(),
-    tenants: Tenants = Tenants::default(),
+    /// Of every user in it. local_size is a limit here; no memory is set aside.
+    user_quota: Quota = Quota::default(),
+    /// Different values for some users.
+    user_quotas: BTreeMap<String, Quota> = Default::default(),
 });
 
 section!(Account { user: String = String::new(), password: String = String::new() });
@@ -144,7 +153,7 @@ section!(Monitor {
     /// Find the other servers of the group.
     discover: bool = true,
     /// Different accounts for some servers, by address.
-    servers: std::collections::BTreeMap<String, Account> = Default::default(),
+    servers: BTreeMap<String, Account> = Default::default(),
 });
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -165,7 +174,7 @@ section!(Reads {
     share_results: bool = true,
 });
 
-/// What a tenant may use. 0 = no limit.
+/// What a server group, or a user in it, may use. 0 = no limit.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Quota {
@@ -179,16 +188,16 @@ pub struct Quota {
     /// Over all proxies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<usize>,
-    /// Database time per second, over all proxies. Queries wait when it is used up.
+    /// Per second, over all proxies: what the cache does for this tenant. Queries wait when they are used up.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub database_time: Option<Ms>,
+    pub request_units: Option<u64>,
     /// What is not used is saved, up to what is earned in this time. Default: 900.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst_seconds: Option<u64>,
-    /// The most that can be used per second while there are savings. Default: 4 times database_time.
+    /// The most that can be used per second while there are savings. Default: 4 times request_units.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub burst_database_time: Option<Ms>,
-    /// Only for users: no logins.
+    pub burst_request_units: Option<u64>,
+    /// No logins.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspended: Option<bool>,
 }
@@ -199,9 +208,9 @@ impl Quota {
             local_size: o.local_size.or(self.local_size),
             shared_size: o.shared_size.or(self.shared_size),
             max_connections: o.max_connections.or(self.max_connections),
-            database_time: o.database_time.or(self.database_time),
+            request_units: o.request_units.or(self.request_units),
             burst_seconds: o.burst_seconds.or(self.burst_seconds),
-            burst_database_time: o.burst_database_time.or(self.burst_database_time),
+            burst_request_units: o.burst_request_units.or(self.burst_request_units),
             suspended: o.suspended.or(self.suspended),
         }
     }
@@ -210,45 +219,16 @@ impl Quota {
         self.local_size = self.local_size.filter(|s| s.0 > 0);
         self.shared_size = self.shared_size.filter(|s| s.0 > 0);
         self.max_connections = self.max_connections.filter(|n| *n > 0);
-        self.database_time = self.database_time.filter(|t| t.0 > 0);
+        self.request_units = self.request_units.filter(|n| *n > 0);
         self.burst_seconds = self.burst_seconds.filter(|n| *n > 0);
-        self.burst_database_time = self.burst_database_time.filter(|t| t.0 > 0);
+        self.burst_request_units = self.burst_request_units.filter(|n| *n > 0);
         self
     }
     pub fn check(&self) -> Result<()> {
-        // Below that, the pauses between queries would be too long.
-        ensure!(self.database_time.is_none_or(|t| t.0 == 0 || t.0 >= 10), "database_time: at least 10ms per second");
         ensure!(self.burst_seconds.is_none_or(|n| n <= 30 * 86_400), "burst_seconds: at most 30 days");
-        let most = 100_000_000;
-        ensure!(
-            [self.database_time, self.burst_database_time].iter().flatten().all(|t| t.0 <= most),
-            "database_time: too large"
-        );
+        let all = [self.request_units, self.burst_request_units];
+        ensure!(all.iter().flatten().all(|n| *n <= 1_000_000_000), "request_units: at most 1000000000 per second");
         Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum TenantBy {
-    Group,
-    User,
-}
-
-section!(Tenants {
-    /// user: count the usage of every user, and apply quotas to each.
-    by: TenantBy = TenantBy::Group,
-    /// For every user. local_size is a limit here; no memory is set aside.
-    quota: Quota = Quota::default(),
-    /// Different values for some users.
-    users: std::collections::BTreeMap<String, Quota> = Default::default(),
-    /// Show this many users one by one in /metrics.
-    metrics: usize = 50,
-});
-
-impl Tenants {
-    pub fn quota_of(&self, user: &str) -> Quota {
-        self.users.get(user).map_or(self.quota.clone(), |u| self.quota.with(u))
     }
 }
 
@@ -328,6 +308,8 @@ section!(Stats {
     history: bool = true,
     /// Show this many query patterns one by one in /metrics.
     metrics_queries: usize = 20,
+    /// And this many users.
+    metrics_users: usize = 20,
 });
 
 impl Config {
@@ -352,7 +334,8 @@ impl Config {
             policy: g.policy.clone(),
             quota: g.quota.clone().effective(),
             users: g.users.clone(),
-            tenants: g.tenants.clone(),
+            user_quota: g.user_quota.clone(),
+            user_quotas: g.user_quotas.clone(),
             group: vec![],
             ..self.clone()
         };
@@ -380,8 +363,10 @@ impl Config {
                     && self.cluster == d.cluster
                     && self.backend.address == d.backend.address
                     && self.reads.listen.is_none()
-                    && self.tenants.by == d.tenants.by,
-                "with groups, set listen, name, backend, reads and tenants in each group"
+                    && self.quota == d.quota
+                    && self.user_quota == d.user_quota
+                    && self.user_quotas.is_empty(),
+                "with groups, set listen, name, backend, reads and quotas in each group"
             );
         }
         let common = groups.iter().any(|g| g.quota.local_size.is_none());
@@ -433,15 +418,11 @@ impl Config {
     }
 
     fn check_group(&self) -> Result<()> {
-        [&self.quota, &self.tenants.quota].into_iter().chain(self.tenants.users.values()).try_for_each(Quota::check)?;
-        ensure!(self.quota.suspended.is_none(), "suspended: only for users, in tenants");
+        [&self.quota, &self.user_quota].into_iter().chain(self.user_quotas.values()).try_for_each(Quota::check)?;
         ensure!(
             self.prefetch.user.is_some() == self.prefetch.password.is_some(),
             "prefetch: set both user and password"
         );
-        let t = &self.tenants;
-        let none = t.quota == Quota::default();
-        ensure!(t.by == TenantBy::User || none && t.users.is_empty(), "tenants: quotas for users need by = \"user\"");
         let n = self.backend.address.0.len();
         ensure!(n > 0, "backend.address: no server");
         ensure!(self.monitor.interval.0 >= 100, "monitor.interval: at least 100ms");
@@ -496,17 +477,13 @@ mod tests {
         assert!(ok(port).unwrap_err().contains("set users in all but one"));
         assert!(ok(&format!("{port}users = [\"x\"]")).is_ok());
         assert!(ok(&format!("{port}users = [\"x\", \"x\"]")).unwrap_err().contains("in two groups"));
-        assert!(ok("quota.database_time = \"5ms\"").unwrap_err().contains("at least 10ms"));
-        assert!(ok("quota.suspended = true").is_err());
-        assert!(ok("[tenants.quota]\nmax_connections = 5").unwrap_err().contains("by ="));
-        let t = ok(
-            "[tenants]\nby = \"user\"\n[tenants.quota]\nmax_connections = 5\n[tenants.users.x]\nlocal_size = \"1MB\"",
-        );
-        let q = t.unwrap().tenants.quota_of("x");
+        assert!(ok("quota.request_units = 2000000000").unwrap_err().contains("at most"));
+        let q = ok("[user_quota]\nmax_connections = 5\n[user_quotas.x]\nlocal_size = \"1MB\"").unwrap();
+        let q = q.user_quota.with(&q.user_quotas["x"]);
         assert_eq!((q.max_connections, q.local_size.unwrap().0), (Some(5), 1 << 20));
-        let text = serde_json::to_string(&Quota { database_time: Some(Ms(1500)), ..q }).unwrap();
-        assert_eq!(text, r#"{"local_size":"1MB","max_connections":5,"database_time":"1500ms"}"#);
-        assert_eq!(serde_json::from_str::<Quota>(&text).unwrap().database_time, Some(Ms(1500)));
+        let text = serde_json::to_string(&Quota { request_units: Some(1500), ..q }).unwrap();
+        assert_eq!(text, r#"{"local_size":"1MB","max_connections":5,"request_units":1500}"#);
+        assert_eq!(serde_json::from_str::<Quota>(&text).unwrap().request_units, Some(1500));
         let zero: Quota = toml::from_str("max_connections = 0\nshared_size = \"0\"").unwrap();
         assert_eq!(zero.effective(), Quota::default());
     }

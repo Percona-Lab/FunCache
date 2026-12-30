@@ -6,7 +6,7 @@
 //!   x/<bucket u64><key16>  expiry index, swept in the background
 //!   s/r/{u,t,q}/<name>     rules        s/f/{a,t/..,q/..}  flush times
 //!   s/v                    version, watched by all proxies
-//!   s/b/{g,u/<user>}       saved database time     s/t/<node>  its connections by user
+//!   s/u/{g,u/<user>}       saved request units     s/t/<node>  its connections by user
 //!   s/h/<hour><user>       usage: sums; s/m/{s,c}/<hour><user>: highest shared size and connections
 //!   s/n/<node>             proxies      s/q/<node>/<digest> their statistics
 
@@ -50,7 +50,7 @@ mod stub {
         pub async fn release(&self, _: Key) -> Result<()> {
             match *self {}
         }
-        pub async fn put(&self, _: Key, _: &Stored, _: Option<&str>) -> Result<bool> {
+        pub async fn put(&self, _: Key, _: &Stored, _: &str) -> Result<Option<u64>> {
             match *self {}
         }
         pub async fn size(&self) -> Result<u64> {
@@ -319,7 +319,7 @@ mod real {
             tr.atomic_op(&k, &(if add { size } else { -size }).to_le_bytes(), MutationType::Add);
             tr.atomic_op(&k, &0i64.to_le_bytes(), MutationType::CompareAndClear);
         }
-        /// Bytes of the results of each user, if users are tenants.
+        /// Bytes of the results of each user.
         pub async fn tenant_sizes(&self) -> Result<std::collections::HashMap<String, u64>> {
             let tr = self.trx()?;
             let base = self.k("c/", b"");
@@ -328,10 +328,10 @@ mod real {
             Ok(rows.iter().map(|(k, v)| (String::from_utf8_lossy(&k[base.len()..]).into_owned(), size(v))).collect())
         }
 
-        /// Store a result and release the lease in one step. False if a newer result is there already, which happens
+        /// Store a result and release the lease in one step. Returns its size there, None if a newer result is there already, which happens
         /// if this process stood still for so long that another proxy took over.
         /// `tenant`: whose space it takes.
-        pub async fn put(&self, key: Key, s: &Stored, tenant: Option<&str>) -> Result<bool> {
+        pub async fn put(&self, key: Key, s: &Stored, tenant: &str) -> Result<Option<u64>> {
             let head = postcard::to_stdvec(s)?;
             let body = lz4_flex::compress_prepend_size(&s.wire);
             let lz = body.len() < s.wire.len();
@@ -342,13 +342,13 @@ mod real {
             v.extend_from_slice(if lz { &body } else { &s.wire });
             anyhow::ensure!(v.len() < 9 << 20, "result too large for one transaction");
             let x = self.due(key, s.expires);
-            let owner = tenant.map_or(vec![], |t| [&(v.len() as u32).to_le_bytes(), t.as_bytes()].concat());
+            let owner = [&(v.len() as u32).to_le_bytes(), tenant.as_bytes()].concat();
             let first = self.chunk(key, 0);
             retry!(self, tr, {
                 let old = tr.get(&first, false).await?;
                 if let Some((o, ..)) = old.and_then(|v| header(&v)) {
                     if o.created > s.created && o.expires > now_ms() {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     let due = self.due(key, o.expires);
                     if let Some(owner) = tr.get(&due, false).await? {
@@ -364,14 +364,16 @@ mod real {
                 tr.set(&x, &owner);
                 self.account(&tr, &owner, true);
                 tr.clear(&self.lease(key));
-                Ok(true)
+                Ok(Some(v.len() as u64))
             })
         }
 
-        /// Take up to `want` of a tenant's database time.
+        /// Take up to `want` of a tenant's request units.
         pub async fn draw(&self, name: &str, want: i64, r: &Rate) -> Result<(Savings, i64)> {
-            let k = self.k("s/b/", name.as_bytes());
+            let k = self.k("s/u/", name.as_bytes());
             retry!(self, tr, {
+                // Other proxies draw at the same time: soon try again.
+                tr.set_option(O::MaxRetryDelay(10))?;
                 let old = tr.get(&k, false).await?.and_then(|v| postcard::from_bytes(&v).ok());
                 let (s, got) = Savings::draw(old, now_ms(), want, r);
                 tr.set(&k, &postcard::to_stdvec(&s).unwrap_or_default());
@@ -512,7 +514,10 @@ mod real {
                         ("r/t/", n) => {
                             serde_json::from_slice::<TableRule>(&v).map(|x| drop(r.tables.insert(n.into(), x)))
                         }
-                        ("r/n/", n) => serde_json::from_slice::<Quota>(&v).map(|x| drop(r.tenants.insert(n.into(), x))),
+                        ("r/n/", n) => {
+                            serde_json::from_slice::<Quota>(&v).map(|x| drop(r.user_quotas.insert(n.into(), x)))
+                        }
+                        ("r/g/", _) => serde_json::from_slice::<Quota>(&v).map(|x| r.quota = Some(x)),
                         (_, n) => serde_json::from_slice::<QueryRule>(&v).map(|x| drop(r.queries.insert(n.into(), x))),
                     };
                     if let Err(e) = ok {
@@ -547,7 +552,8 @@ mod real {
                         Change::User(n, v) => (format!("r/u/{n}"), v.as_ref().map(serde_json::to_vec)),
                         Change::Table(n, v) => (format!("r/t/{n}"), v.as_ref().map(serde_json::to_vec)),
                         Change::Query(n, v) => (format!("r/q/{n}"), v.as_ref().map(serde_json::to_vec)),
-                        Change::Tenant(n, v) => (format!("r/n/{n}"), v.as_ref().map(serde_json::to_vec)),
+                        Change::Quota(Some(n), v) => (format!("r/n/{n}"), v.as_ref().map(serde_json::to_vec)),
+                        Change::Quota(None, v) => ("r/g/".into(), v.as_ref().map(serde_json::to_vec)),
                         Change::FlushAll => ("f/a".into(), Some(Ok(now.to_be_bytes().to_vec()))),
                         Change::FlushTable(n) => (format!("f/t/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
                         Change::FlushQuery(n) => (format!("f/q/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),

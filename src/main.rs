@@ -58,12 +58,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Compare the users in the same way, if they are tenants (tenants.by = "user")
+    /// Compare the users in the server groups in the same way
     Users {
         #[arg(long)]
         json: bool,
     },
-    /// What was used by hour, of each server group, or of each user if users are tenants
+    /// What server groups and users have used, by hour or in total
     Usage {
         /// For example 6h, 7d, 30d
         #[arg(long, default_value = "24h")]
@@ -71,16 +71,19 @@ enum Cmd {
         /// One line per hour
         #[arg(long)]
         hours: bool,
+        /// One line per user instead of server group
+        #[arg(long)]
+        users: bool,
         /// Only this user
         #[arg(long)]
         user: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Refuse a user, and end the sessions, on all proxies. Needs tenants.by = "user"
-    Suspend { user: String },
-    /// Let a suspended user in again
-    Resume { user: String },
+    /// Refuse a user, or everyone in the server group, and end their sessions, on all proxies
+    Suspend(Whom),
+    /// Let them in again
+    Resume(Whom),
     /// Show the database servers with their role, lag and sessions
     Servers {
         #[arg(long)]
@@ -119,6 +122,15 @@ enum Cmd {
     Flush(Flush),
 }
 
+#[derive(Args)]
+#[group(required = true)]
+struct Whom {
+    user: Option<String>,
+    /// The whole server group
+    #[arg(long)]
+    everyone: bool,
+}
+
 #[derive(Subcommand)]
 enum Set {
     /// Cache all queries of a user
@@ -147,25 +159,28 @@ enum Set {
         #[arg(long)]
         hard: bool,
     },
-    /// Change the limits of a user on all proxies, at once. What is not named stays; 0 = no limit, default = as configured
-    Tenant {
-        name: String,
-        /// Local memory for each proxy, for example 64MB
+    /// Limit the server group, or one user in it, on all proxies at once. What is not named stays as it is;
+    /// 0 = no limit, default = as configured
+    Quota {
+        /// This user; '*' = every user, each on its own. Without it, the group as a whole
+        #[arg(long)]
+        user: Option<String>,
+        /// Local memory of each proxy, for example 64MB. For a group it is set aside, for a user it is a limit
         #[arg(long)]
         local_size: Option<String>,
         #[arg(long)]
         shared_size: Option<String>,
         #[arg(long)]
         max_connections: Option<String>,
-        /// Database time per second, for example 500ms
+        /// Per second: what the cache does for them. A small answer from local memory is one unit
         #[arg(long)]
-        database_time: Option<String>,
-        /// Unused time can be saved for this many seconds
+        request_units: Option<String>,
+        /// Unused units can be saved, up to what is earned in this many seconds
         #[arg(long)]
         burst_seconds: Option<String>,
         /// The most per second while there are savings
         #[arg(long)]
-        burst_database_time: Option<String>,
+        burst_request_units: Option<String>,
     },
     /// Cache a query pattern
     Query {
@@ -180,8 +195,10 @@ enum Set {
 #[derive(Subcommand)]
 enum Unset {
     /// Back to the configured limits
-    Tenant {
-        name: String,
+    Quota {
+        /// Of this user; without it, of the server group
+        #[arg(long)]
+        user: Option<String>,
     },
     User {
         name: String,
@@ -335,6 +352,10 @@ fn ctl(cli: &Cli) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         Ok(())
     };
+    let quota_of = |user: &Option<String>| match user {
+        Some(u) => format!("/v1/rules/quota/{}", enc(u)),
+        None => "/v1/rules/quota".into(),
+    };
     let done = |v: Result<Value>| v.map(|_| println!("ok"));
     match &cli.cmd {
         Cmd::Serve { .. } => unreachable!(),
@@ -352,18 +373,18 @@ fn ctl(cli: &Cli) -> Result<()> {
             print!("{}", if path == "/v1/servers" { report::servers_text(&v) } else { report::usage_text(&v, users) });
             Ok(())
         }
-        Cmd::Usage { since, hours, user, json } => {
+        Cmd::Usage { since, hours, users, user, json } => {
             let user = user.as_ref().map(|u| format!("&user={}", enc(u))).unwrap_or_default();
-            let v = call("GET", &format!("/v1/usage?since={}&hours={hours}{user}", enc(since)), None)?;
+            let v = call("GET", &format!("/v1/usage?since={}&hours={hours}&users={users}{user}", enc(since)), None)?;
             if *json {
                 return show(v);
             }
             print!("{}", report::used_text(&v));
             Ok(())
         }
-        Cmd::Suspend { user } | Cmd::Resume { user } => {
-            let v = if matches!(cli.cmd, Cmd::Suspend { .. }) { json!(true) } else { Value::Null };
-            done(call("PATCH", &format!("/v1/rules/tenants/{}", enc(user)), Some(json!({ "suspended": v }))))
+        Cmd::Suspend(w) | Cmd::Resume(w) => {
+            let v = if matches!(cli.cmd, Cmd::Suspend(_)) { json!(true) } else { Value::Null };
+            done(call("PATCH", &quota_of(&w.user), Some(json!({ "suspended": v }))))
         }
         Cmd::Report { since, json } => {
             let format = if *json { "json" } else { "text" };
@@ -394,23 +415,23 @@ fn ctl(cli: &Cli) -> Result<()> {
             Set::Table { name, ttl, hard } => {
                 call("PUT", &format!("/v1/rules/tables/{}", enc(name)), Some(json!({ "ttl": ttl, "hard": hard })))
             }
-            Set::Tenant {
-                name,
+            Set::Quota {
+                user,
                 local_size,
                 shared_size,
                 max_connections,
-                database_time,
+                request_units,
                 burst_seconds,
-                burst_database_time,
+                burst_request_units,
             } => {
                 let mut b = serde_json::Map::new();
                 for (k, v, number) in [
                     ("local_size", local_size, false),
                     ("shared_size", shared_size, false),
                     ("max_connections", max_connections, true),
-                    ("database_time", database_time, false),
+                    ("request_units", request_units, true),
                     ("burst_seconds", burst_seconds, true),
-                    ("burst_database_time", burst_database_time, false),
+                    ("burst_request_units", burst_request_units, true),
                 ] {
                     let Some(v) = v else { continue };
                     let v = match v.as_str() {
@@ -421,7 +442,7 @@ fn ctl(cli: &Cli) -> Result<()> {
                     b.insert(k.into(), v);
                 }
                 anyhow::ensure!(!b.is_empty(), "say which limit to change, see --help");
-                call("PATCH", &format!("/v1/rules/tenants/{}", enc(name)), Some(Value::Object(b)))
+                call("PATCH", &quota_of(user), Some(Value::Object(b)))
             }
             Set::Query { id, ttl, prefetch } => call(
                 "PUT",
@@ -430,7 +451,7 @@ fn ctl(cli: &Cli) -> Result<()> {
             ),
         }),
         Cmd::Unset(u) => done(match u {
-            Unset::Tenant { name } => call("DELETE", &format!("/v1/rules/tenants/{}", enc(name)), None),
+            Unset::Quota { user } => call("DELETE", &quota_of(user), None),
             Unset::User { name } => call("DELETE", &format!("/v1/rules/users/{}", enc(name)), None),
             Unset::Table { name } => call("DELETE", &format!("/v1/rules/tables/{}", enc(name)), None),
             Unset::Query { id } => call("DELETE", &format!("/v1/rules/queries/{}", enc(id)), None),

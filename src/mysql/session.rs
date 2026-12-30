@@ -5,6 +5,7 @@ use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, ex
 use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, exact, wait};
+use crate::limiter::Work;
 use crate::policy::{Grant, InTransaction, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
@@ -79,10 +80,9 @@ struct Session {
     /// To be closed as soon as the client can be expected to cope with it.
     leaving: bool,
     _at: Placed,
-    /// If users are tenants.
-    seat: Option<Seat>,
+    seat: Seat,
     _member: Member,
-    /// Database time taken from the limits for the query that comes next, in microseconds.
+    /// Taken from the limits for the current query, before its cost is known.
     guess: u64,
     registered: bool,
     /// For statistics: where the current answer came from, and why it could not come from the cache.
@@ -126,7 +126,7 @@ impl Member {
         let r = &self.0;
         let n = r.reg.open.load(Relaxed) + r.elsewhere.load(Relaxed);
         r.reg.open.load(Relaxed) > r.cfg.max_connections as u64
-            || r.cfg.quota.max_connections.is_some_and(|m| n > m as u64)
+            || r.quota.load().max_connections.is_some_and(|m| n > m as u64)
     }
 }
 impl Drop for Member {
@@ -212,7 +212,7 @@ pub async fn serve(port: Arc<Port>, tcp: TcpStream) {
             app.conn_ids.insert(id, open);
             // The servers may have changed during the login.
             s.leaving = app.conn_ids.get(&id).is_some_and(|o| !app.right_server(&o));
-            if app.tenants.suspended(&s.login.user) {
+            if app.suspended(&s.login.user) {
                 cut.notify_one();
             }
             let r = tokio::select! {
@@ -373,7 +373,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
     if pooled {
         inc(&app.reg.t().pool_reused);
     }
-    let seat = match app.tenants.seat(&login.user) {
+    let seat = match app.seat(&login.user) {
         Ok(s) => s,
         Err(why) => {
             client.send(&refused(app, why, seq.wrapping_add(1), &login.user)).await?;
@@ -717,7 +717,7 @@ impl Session {
                 set_log: self.set_log.iter().map(|s| s.sql.clone()).collect(),
                 replayable: can_replay(self.charset),
                 stats: self.app.reg.stripes.clone(),
-                tenant: self.seat.as_ref().map(|s| s.0.clone()),
+                tenant: self.seat.0.clone(),
             })
         };
         self.about.get_or_insert_with(new).clone()
@@ -784,8 +784,7 @@ impl Session {
         let mut seq = f[3];
         match relay(&mut self.client, &mut seq, &mut self.back.c, r, &self.app.common.rsa).await? {
             Verdict::Ok(ok) => {
-                self.seat = None;
-                self.seat = match self.app.tenants.seat(&l.user) {
+                self.seat = match self.app.seat(&l.user) {
                     Ok(s) => s,
                     Err(why) => {
                         self.client.send(&refused(&self.app, why, seq.wrapping_add(1), &l.user)).await?;
@@ -859,7 +858,7 @@ impl Session {
     /// SET, COMMIT, KILL and the like never wait.
     async fn wait_to_write(&mut self, d: &Digest, fx: &[Effect]) {
         if fx.iter().any(|e| matches!(e, Effect::Write(_) | Effect::Opaque)) {
-            self.wait_for_time(d).await;
+            self.wait_for_units(d).await;
         }
     }
 
@@ -871,6 +870,7 @@ impl Session {
             Some(s) => self.pass(&frame(0, s), Expect::Prepare).await?,
             None => self.pass(f, Expect::Prepare).await?,
         };
+        self.charge(Work::Pass, x.bytes);
         if let Some((id, params)) = x.stmt.filter(|_| x.error.is_none()) {
             let digest = self.app.reg.digest(&sql, &sc);
             let mut h = blake3::Hasher::new();
@@ -941,7 +941,7 @@ impl Session {
     fn count(&mut self, d: &Digest, r: Result<(), No>) {
         let t = self.app.reg.t();
         inc(&t.queries);
-        self.seat.iter().for_each(|s| inc(&s.0.u().queries));
+        inc(&self.seat.0.u().queries);
         inc(&d.c.calls);
         let now = now_ms();
         if d.last_seen.load(Relaxed) != now {
@@ -961,41 +961,36 @@ impl Session {
         }
     }
 
-    /// Before a query goes to the server: wait if the tenant has used up its database time.
+    /// Before a query: wait if the user or the server group has used up its request units.
     /// Not in a transaction or with locked tables, where others may be waiting for this session.
-    async fn wait_for_time(&mut self, d: &Digest) {
-        let mine = self.seat.as_ref().map(|s| s.0.limit.clone()).filter(|l| l.on());
-        let group = &self.app.limit;
-        if mine.is_none() && !group.on() || self.locked || self.status & status::IN_TRANS != 0 {
+    async fn wait_for_units(&mut self, d: &Digest) {
+        let (mine, group) = (&self.seat.0.limit, &self.app.limit);
+        if !mine.on() && !group.on() || self.locked || self.status & status::IN_TRANS != 0 {
             return;
         }
-        // Like the earlier runs of this pattern. The difference is settled at the end.
-        let runs = d.c.backend_calls.load(Relaxed);
-        let guess = d.c.backend_us.load(Relaxed).checked_div(runs).unwrap_or(1000);
-        let mut waited = match &mine {
-            Some(l) => l.take(guess).await,
-            None => Duration::ZERO,
-        };
-        waited += group.take(guess).await;
+        // At least an answer from memory, as large as others of this pattern. The rest is settled at the end.
+        let bytes = d.c.bytes.load(Relaxed).checked_div(d.c.backend_calls.load(Relaxed)).unwrap_or(0);
+        let guess = Work::Local.cost(bytes);
+        let waited = mine.take(guess).await + group.take(guess).await;
         self.guess = guess;
         // Less than that is not a limit, only the time to ask FoundationDB.
         if waited >= Duration::from_millis(10) {
             let us = waited.as_micros() as u64;
-            let t = self.app.reg.t();
+            let (t, u) = (self.app.reg.t(), self.seat.0.u());
             inc(&t.waited);
             add(&t.waited_us, us);
-            if let Some(u) = self.seat.as_ref().map(|s| s.0.u()) {
-                inc(&u.waited);
-                add(&u.waited_us, us);
-            }
+            inc(&u.waited);
+            add(&u.waited_us, us);
         }
+    }
+    fn charge(&mut self, w: Work, bytes: u64) {
+        let guess = std::mem::take(&mut self.guess);
+        self.app.charge(&self.seat.0, guess, w.cost(bytes));
     }
 
     /// The server ran a query for the client.
     fn ran(&mut self, d: &Digest, x: &Exec) {
-        let guess = std::mem::take(&mut self.guess);
-        self.app.limit.settle(guess, x.us);
-        self.seat.iter().for_each(|s| s.0.limit.settle(guess, x.us));
+        self.charge(if self.why.is_some() { Work::Pass } else { Work::Fill }, x.bytes);
         self.app.reg.backend(d, x.us, x.bytes, x.error.is_some());
         let t = self.app.reg.t();
         let source = if let Some(i) = self.why {
@@ -1005,10 +1000,8 @@ impl Session {
             Source::Miss
         };
         add(&t.bytes[source as usize], x.bytes);
-        if let Some(s) = &self.seat {
-            add(&s.0.u().backend_us, x.us);
-            add(&s.0.u().sent_bytes, x.bytes);
-        }
+        add(&self.seat.0.u().backend_us, x.us);
+        add(&self.seat.0.u().sent_bytes, x.bytes);
     }
 
     /// Count an answer that did not need the server.
@@ -1021,16 +1014,17 @@ impl Session {
             Source::Waited => (&t.coalesced, &d.c.coalesced),
             Source::Miss | Source::Direct => return,
         };
+        let work = if let Source::Shared = source { Work::Shared } else { Work::Local };
         inc(all);
         inc(one);
         add(&t.bytes[source as usize], bytes as u64);
         add(&t.saved_us, saved_us);
-        if let Some(u) = self.seat.as_ref().map(|s| s.0.u()) {
-            inc(&u.from_cache);
-            add(&u.saved_us, saved_us);
-            add(&u.sent_bytes, bytes as u64);
-        }
+        let u = self.seat.0.u();
+        inc(&u.from_cache);
+        add(&u.saved_us, saved_us);
+        add(&u.sent_bytes, bytes as u64);
         add(&d.c.saved_us, saved_us);
+        self.charge(work, bytes as u64);
     }
 
     fn plan(&mut self, d: &Digest, dir: Option<Directive>) -> Plan {
@@ -1098,6 +1092,7 @@ impl Session {
         let plan = self.plan(d, directive);
         let ok = plan.grant.map(drop).and_then(|_| self.allowed(d));
         self.count(d, ok);
+        self.wait_for_units(d).await;
         if ok.is_err() || len3(f) == 0xff_ffff {
             return self.direct(f, key, d).await;
         }
@@ -1106,7 +1101,6 @@ impl Session {
 
     /// Run on the server without storing the result.
     async fn direct(&mut self, f: &Bytes, key: Key, d: &Digest) -> Result<()> {
-        self.wait_for_time(d).await;
         let hash = d.shape.block.is_none() && self.app.reg.sampled(d, key);
         let x = self.pass_with(f, Expect::Result, Want { hash, ..Default::default() }).await?;
         self.ran(d, &x);
@@ -1129,6 +1123,7 @@ impl Session {
 
     async fn cached(&mut self, r: Request<'_>) -> Result<()> {
         let app = self.app.clone();
+        let local = app.local();
         let Ok(grant) = r.plan.grant else { return self.direct(r.frame, r.key, r.digest).await };
         self.register();
         let floor =
@@ -1143,15 +1138,15 @@ impl Session {
         }
         let mut gate = None;
         for _ in 0..8 {
-            if let Some(e) = app.local.map.get(&r.key).filter(|e| fresh(e)) {
+            if let Some(e) = local.get(&r.key).filter(|e| fresh(e)) {
                 return self.reply(&e, Source::Local).await;
             }
             // What a replica returns now may be too old to be kept.
             let Some(behind) = self.behind_ms().filter(|b| *b < grant.ttl_ms) else { break };
-            if !may_fill || app.local.skipped(r.key, now_ms()) {
+            if !may_fill || local.skipped(r.key, now_ms()) {
                 break;
             }
-            let flight = match app.local.flights.join(r.key, app.cfg.cache.max_same_query) {
+            let flight = match local.flights.join(r.key, app.cfg.cache.max_same_query) {
                 Join::Leader(f) => f,
                 Join::Follower(w) => {
                     gate = Some(w.gate);
@@ -1174,7 +1169,7 @@ impl Session {
                 }
             };
             // Someone may have finished between the lookup and joining.
-            if let Some(e) = app.local.map.get(&r.key).filter(|e| fresh(e)) {
+            if let Some(e) = local.get(&r.key).filter(|e| fresh(e)) {
                 flight.finish(Outcome::Done(e.clone()));
                 return self.reply(&e, Source::Local).await;
             }
@@ -1185,7 +1180,7 @@ impl Session {
                 tables: r.plan.tables.clone(),
                 directive: r.directive,
             });
-            let early = app.local.evictions.early(r.key);
+            let early = local.evictions.early(r.key);
             let min_created = floor.max(now_ms().saturating_sub(grant.ttl_ms));
             let lease = match app.acquire(r.key, min_created, grant.ttl_ms, Some(deadline)).await {
                 Acquired::Hit(s) => {
@@ -1201,15 +1196,12 @@ impl Session {
             inc(&r.digest.c.miss);
             inc(&app.reg.t().miss);
             add(&app.reg.t().early_miss, early as u64);
-            self.wait_for_time(r.digest).await;
             let started = now_ms();
-            // That may have taken a while. If the lag is unknown now, the result is not kept.
-            let behind = if self.guess > 0 { self.behind_ms().unwrap_or(started) } else { behind };
-            let created = started - behind.min(started);
+            let created = started - behind;
             // Shared between the callback for oversized results and the normal end.
             let mut hold = Some((flight, lease));
             let mut too_large = || {
-                app.local.skip.insert(r.key, now_ms() + grant.ttl_ms.max(10_000));
+                local.skip.insert(r.key, now_ms() + grant.ttl_ms.max(10_000));
                 inc(&app.reg.t().too_large);
                 r.digest.not_cacheable.fetch_add(1, Relaxed);
                 if let Some((f, _)) = hold.take() {
@@ -1240,7 +1232,7 @@ impl Session {
                     (None, Some(1317 | 3024 | 1969 | 1927), _) => flight.finish(Outcome::Abandoned),
                     (None, Some(_), Some(w)) => flight.finish(Outcome::Error(w)),
                     _ => {
-                        app.local.skip.insert(r.key, now_ms() + grant.ttl_ms);
+                        local.skip.insert(r.key, now_ms() + grant.ttl_ms);
                         r.digest.not_cacheable.fetch_add(1, Relaxed);
                         flight.finish(Outcome::NotShareable);
                     }

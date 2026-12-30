@@ -3,14 +3,15 @@
 use crate::cache::fdb::{Fdb, Got};
 use crate::cache::{Key, Local, Spec, Stored};
 use crate::config::Config;
-use crate::limiter::Limiter;
+use crate::config::Quota;
+use crate::limiter::{Limiter, Work};
 use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
 use crate::policy::{Change, Policy, Rules};
 use crate::prefetch::Scheduler;
 use crate::report::History;
 use crate::stats::{Registry, add, inc, now_ms};
-use crate::tenants::{Tenant, Tenants};
+use crate::tenants::{Refused, Seat, Tenant, Tenants};
 use crate::topology::Server;
 use crate::usage::{Ledger, Used, hour};
 use anyhow::{Context, Result};
@@ -69,6 +70,10 @@ pub struct Common {
     shared: Option<Fdb>,
     /// For groups without a part of their own.
     local: Arc<Local>,
+    /// The parts of cache.local_size that groups have for themselves.
+    parts: Mutex<HashMap<String, u64>>,
+    /// In the shared tier, all groups together.
+    shared_bytes: AtomicU64,
     pub rsa: Rsa,
     pub tls: Option<tokio_rustls::TlsAcceptor>,
     /// Client connections of all groups.
@@ -89,22 +94,38 @@ impl Common {
             (Some(s), None) if cfg.fdb.cache => Some(s.group("")),
             _ => None,
         };
-        let own: u64 = cfg.groups().iter().filter_map(|g| g.quota.local_size).map(|s| s.0).sum();
         Ok(Common {
             node: format!("{node:016x}"),
             started: now_ms(),
             state,
             shared,
-            local: Arc::new(Local::new(
-                cfg.cache.local_size.0.saturating_sub(own).max(1 << 20),
-                cfg.cache.max_result.0,
-            )),
+            local: Arc::new(Local::new(cfg.cache.local_size.0, cfg.cache.max_result.0)),
+            parts: Default::default(),
+            shared_bytes: AtomicU64::new(0),
             rsa: Rsa::generate()?,
             tls: crate::mysql::tls::acceptor(&cfg.tls)?,
             open: AtomicU64::new(0),
             next_conn: AtomicU32::new(0),
             cfg,
         })
+    }
+
+    /// Give a group a part of local memory for itself, or none. What is left is for the others.
+    fn set_part(&self, group: &str, size: Option<u64>) {
+        let mut parts = self.parts.lock();
+        match size {
+            Some(s) => parts.insert(group.into(), s),
+            None => parts.remove(group),
+        };
+        let rest = self.cfg.cache.local_size.0.saturating_sub(parts.values().sum()).max(1 << 20);
+        self.local.resize(rest);
+    }
+    /// Is that possible?
+    fn check_part(&self, group: &str, size: u64) -> Result<()> {
+        let others: u64 = self.parts.lock().iter().filter(|p| p.0 != group).map(|p| p.1).sum();
+        let free = self.cfg.cache.local_size.0.saturating_sub(others + (1 << 20));
+        anyhow::ensure!(size <= free, "local_size: cache.local_size has room for {} MB", free >> 20);
+        Ok(())
     }
 
     pub fn conn_id(&self) -> u32 {
@@ -127,7 +148,9 @@ pub struct App {
     pub elsewhere: AtomicU64,
     pub ledger: Ledger,
     pub history: Option<History>,
-    pub local: Arc<Local>,
+    local: ArcSwap<Local>,
+    /// As it applies now.
+    pub quota: ArcSwap<Quota>,
     pub shared: Option<Arc<Shared>>,
     /// Holds rules and statistics; may be a different cluster than `shared`.
     pub state: Option<Arc<Fdb>>,
@@ -154,18 +177,16 @@ impl App {
     pub fn new(common: &Arc<Common>, cfg: Config) -> Result<Self> {
         let state = common.state.as_ref().map(|s| Arc::new(s.group(&cfg.cluster)));
         let shared = common.shared.as_ref().map(|s| Arc::new(s.group(&cfg.cluster)));
-        let local = match cfg.quota.local_size {
-            Some(s) => Arc::new(Local::new(s.0, cfg.cache.max_result.0)),
-            None => common.local.clone(),
-        };
         let reg = Registry::new(cfg.stats.sample);
-        Ok(App {
+        let quota = cfg.quota.clone();
+        let app = App {
             common: common.clone(),
             node: common.node.clone(),
             started: common.started,
             policy: Default::default(),
-            local,
-            tenants: Tenants::new(&cfg.tenants, state.clone()),
+            local: ArcSwap::new(common.local.clone()),
+            quota: Default::default(),
+            tenants: Tenants::new(&cfg, state.clone()),
             limit: Limiter::new("g", state.clone(), &cfg.quota),
             elsewhere: AtomicU64::new(0),
             ledger: Default::default(),
@@ -188,12 +209,77 @@ impl App {
             conn_ids: DashMap::new(),
             change_lock: Mutex::new(()),
             cfg,
-        })
+        };
+        app.set_quota(quota);
+        Ok(app)
     }
 
     /// Has this group a part of the local cache for itself?
     pub fn own_local(&self) -> bool {
-        self.cfg.quota.local_size.is_some()
+        self.quota.load().local_size.is_some()
+    }
+    pub fn local(&self) -> Arc<Local> {
+        self.local.load_full()
+    }
+
+    /// New limits for the whole group, which apply at once.
+    fn set_quota(&self, q: Quota) {
+        let old = self.quota.swap(Arc::new(q.clone()));
+        self.limit.set(&q);
+        if old.local_size == q.local_size {
+            return;
+        }
+        let size = q.local_size.map(|s| s.0);
+        let now = self.local();
+        match (old.local_size, size) {
+            (Some(_), Some(s)) => now.resize(s),
+            (None, Some(s)) => {
+                self.local.store(Arc::new(Local::new(s, self.cfg.cache.max_result.0)));
+                now.retain(|e| !Arc::ptr_eq(&e.spec.ctx.stats, &self.reg.stripes));
+            }
+            _ => self.local.store(self.common.local.clone()),
+        }
+        self.common.set_part(&self.cfg.cluster, size);
+    }
+
+    /// For a user that the server has let in.
+    pub fn seat(&self, user: &str) -> Result<Seat, Refused> {
+        if self.quota.load().suspended == Some(true) { Err(Refused::Suspended) } else { self.tenants.seat(user) }
+    }
+    pub fn suspended(&self, user: &str) -> bool {
+        self.quota.load().suspended == Some(true) || self.tenants.suspended(user)
+    }
+
+    /// Count work for a user. `guess` was taken from the limits before.
+    pub fn charge(&self, tenant: &Tenant, guess: u64, cost: u64) {
+        add(&self.reg.t().units, cost);
+        self.limit.settle(guess, cost);
+        add(&tenant.u().units, cost);
+        tenant.limit.settle(guess, cost);
+    }
+
+    /// Is there room for another result in the shared tier? What this proxy stored since the last look at the real
+    /// size is included.
+    fn room(&self, s: &Shared, tenant: &Tenant, bytes: u64) -> bool {
+        let fits = |used: &AtomicU64, max: Option<u64>| max.is_none_or(|m| used.load(Relaxed) + bytes <= m);
+        // One result too large for what is left does not mean that others are.
+        let full = |used: &AtomicU64, max: Option<u64>| max.is_some_and(|m| used.load(Relaxed) > m / 20 * 19);
+        if s.full.load(Relaxed) || tenant.shared_full.load(Relaxed) {
+            return false;
+        }
+        let sums = [
+            (&s.bytes, self.quota.load().shared_size.map(|q| q.0)),
+            (&self.common.shared_bytes, Some(self.cfg.fdb.max_size.0)),
+            (&tenant.shared_bytes, tenant.quota.load().shared_size.map(|q| q.0)),
+        ];
+        let ok = sums.iter().all(|x| fits(x.0, x.1));
+        if !ok && sums[..2].iter().any(|x| full(x.0, x.1)) {
+            s.set_full(&self.cfg.cluster, true);
+        }
+        if !ok && full(sums[2].0, sums[2].1) {
+            tenant.shared_full.store(true, Relaxed);
+        }
+        ok
     }
 
     /// Is a session where it belongs? Reading from the primary is always correct, so sessions that were placed there
@@ -269,14 +355,15 @@ impl App {
                 p.rules.tables.len(),
                 p.rules.queries.len()
             );
-            self.tenants.apply(&p.rules.tenants, &self.local);
-            self.policy.store(Arc::new(p));
-            if self.tenants.on() {
-                self.conn_ids
-                    .iter()
-                    .filter(|c| self.tenants.suspended(&c.user.lock()))
-                    .for_each(|c| c.cut.notify_one());
+            let quota = self.cfg.quota.with(p.rules.quota.as_ref().unwrap_or(&Quota::default())).effective();
+            if quota != **self.quota.load() {
+                let text = serde_json::to_string(&quota).unwrap_or_default();
+                tracing::info!("server group {}: new limits {text}", self.cfg.cluster);
+                self.set_quota(quota);
             }
+            self.tenants.apply(&p.rules.user_quotas, &self.local());
+            self.policy.store(Arc::new(p));
+            self.conn_ids.iter().filter(|c| self.suspended(&c.user.lock())).for_each(|c| c.cut.notify_one());
         }
     }
 
@@ -288,15 +375,24 @@ impl App {
         let sent = t.bytes.iter().sum();
         let refused = t.too_many_connections;
         let whole = Used {
-            sums: [t.queries, hits, t.backend_us, t.refresh_us, t.saved_us, sent, t.waited_us, refused],
+            sums: [t.queries, hits, t.backend_us, t.refresh_us, t.saved_us, sent, t.waited_us, refused, t.units],
             shared_bytes: shared(self.shared.as_ref().map(|s| &s.bytes)),
             connections: self.reg.open.load(Relaxed) + self.elsewhere.load(Relaxed),
         };
         let mut all = vec![(String::new(), whole)];
         for t in &self.tenants.all {
             let u = t.usage();
-            let sums =
-                [u.queries, u.from_cache, u.backend_us, u.refresh_us, u.saved_us, u.sent_bytes, u.waited_us, u.refused];
+            let sums = [
+                u.queries,
+                u.from_cache,
+                u.backend_us,
+                u.refresh_us,
+                u.saved_us,
+                u.sent_bytes,
+                u.waited_us,
+                u.refused,
+                u.units,
+            ];
             let connections = t.open.load(Relaxed) + t.elsewhere.load(Relaxed);
             all.push((t.name.clone(), Used { sums, shared_bytes: shared(Some(&t.shared_bytes)), connections }));
         }
@@ -350,6 +446,11 @@ impl App {
     /// Change rules or flush. Takes effect here at once and on other proxies within moments.
     pub async fn change(&self, changes: Vec<Change>) -> Result<()> {
         let changes: Vec<Change> = changes.into_iter().map(Change::check).collect::<Result<_>>()?;
+        for c in &changes {
+            if let Change::Quota(None, Some(Quota { local_size: Some(s), .. })) = c {
+                self.common.check_part(&self.cfg.cluster, s.0)?;
+            }
+        }
         if let Some(s) = &self.state {
             s.change(&changes).await?;
             let (rules, flushes, ..) = s.load().await?;
@@ -448,6 +549,15 @@ pub struct Shared {
     pub bytes: AtomicU64,
 }
 
+impl Shared {
+    fn set_full(&self, group: &str, full: bool) {
+        if full != self.full.swap(full, Relaxed) {
+            let what = if full { "full, storing nothing new" } else { "accepting results again" };
+            tracing::warn!("{group}: shared cache is {what} ({} bytes)", self.bytes.load(Relaxed));
+        }
+    }
+}
+
 pub enum Acquired {
     Hit(Stored),
     /// Run the query. With a lease, other proxies wait for the result.
@@ -477,19 +587,23 @@ impl Lease {
         Lease { app, shared, key, renew, stored: false }
     }
     /// Publish the result in the background.
-    pub fn store(mut self, s: Stored, tenant: Option<Arc<Tenant>>) {
-        let over = tenant.as_ref().filter(|t| t.shared_full.load(Relaxed));
-        if self.shared.full.load(Relaxed) || over.is_some() {
-            tenant.iter().for_each(|t| inc(&t.u().not_stored));
+    pub fn store(mut self, s: Stored, tenant: Arc<Tenant>) {
+        // The final size is known after compression.
+        if !self.app.room(&self.shared, &tenant, s.wire.len() as u64 / 4) {
+            inc(&tenant.u().not_stored);
             inc(&self.app.reg.t().shared_full);
             return;
         }
         self.stored = true;
         let (app, shared, key) = (self.app.clone(), self.shared.clone(), self.key);
         tokio::spawn(async move {
-            match shared.fdb.put(key, &s, tenant.as_ref().map(|t| t.name.as_str())).await {
-                Ok(false) => {}
-                Ok(true) => {
+            match shared.fdb.put(key, &s, &tenant.name).await {
+                Ok(None) => {}
+                Ok(Some(size)) => {
+                    for sum in [&shared.bytes, &app.common.shared_bytes, &tenant.shared_bytes] {
+                        add(sum, size);
+                    }
+                    app.charge(&tenant, 0, Work::Store.cost(s.wire.len() as u64));
                     let t = app.reg.t();
                     inc(&t.shared_stored);
                     add(&t.shared_stored_bytes, s.wire.len() as u64);
@@ -583,28 +697,28 @@ pub fn start_tasks(app: &Arc<App>) {
     if let Some(s) = app.shared.clone() {
         let a = app.clone();
         tokio::spawn(async move {
+            let mut i = 0;
             loop {
                 if let (Ok(n), Ok(all)) = (s.fdb.size().await, s.fdb.size_of_all().await) {
                     s.bytes.store(n, Relaxed);
-                    let over = a.cfg.quota.shared_size.is_some_and(|q| n > q.0);
-                    let full = over || all > a.cfg.fdb.max_size.0;
-                    if full != s.full.swap(full, Relaxed) {
-                        tracing::warn!(
-                            "{}: shared cache is {} ({n} bytes)",
-                            a.cfg.cluster,
-                            if full { "full, storing nothing new" } else { "accepting results again" }
-                        );
-                    }
+                    a.common.shared_bytes.store(all, Relaxed);
+                    let was = s.full.load(Relaxed);
+                    // Once full, wait until there is noticeable room.
+                    let over = |n: u64, max: u64| n > max || was && n > max / 20 * 19;
+                    let full =
+                        a.quota.load().shared_size.is_some_and(|q| over(n, q.0)) || over(all, a.cfg.fdb.max_size.0);
+                    s.set_full(&a.cfg.cluster, full);
                 }
-                if a.tenants.on() {
-                    if let Ok(sizes) = s.fdb.tenant_sizes().await {
-                        a.tenants.set_shared(&sizes);
-                    }
+                if let Ok(sizes) = s.fdb.tenant_sizes().await {
+                    a.tenants.set_shared(&sizes);
                 }
-                while matches!(s.fdb.sweep().await, Ok(500..)) {}
-                // Spread the sweeps of several proxies.
-                let jitter = u64::from_str_radix(&a.node[..4], 16).unwrap_or(0) % 2000;
-                tokio::time::sleep(Duration::from_millis(4_000 + jitter)).await;
+                i = (i + 1) % 4;
+                if i == 0 {
+                    while matches!(s.fdb.sweep().await, Ok(500..)) {}
+                }
+                // Spread the work of several proxies.
+                let jitter = u64::from_str_radix(&a.node[..4], 16).unwrap_or(0) % 500;
+                tokio::time::sleep(Duration::from_millis(1_000 + jitter)).await;
             }
         });
     }

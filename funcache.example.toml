@@ -41,30 +41,30 @@ fallback = "primary"
 share_results = true
 
 [quota]
-# For server groups that share a proxy. None is set by default.
+# Limits for the whole server group (without [[group]]: for everyone together). None is set by default.
+# All limits can be used at the same time and changed while running: funcache set quota ...
 # A part of cache.local_size for this group alone; groups without it share the rest.
 # local_size = "64MB"
 # Limit in the shared cache, over all proxies.
 # shared_size = "200MB"
 # max_connections = 1000
+# What the cache does for them, per second, over all proxies. A small answer from local memory is 1 unit; large ones,
+# FoundationDB and the server cost more. Queries wait when the units are used up, those with a cached answer too.
+# request_units = 20000
+# burst_seconds = 900            # unused units can be saved, up to what is earned in this time
+# burst_request_units = 80000    # the most per second while there are savings; default: 4 times request_units
 
-[tenants]
-# user: every MySQL user is a tenant. Their usage is counted one by one, see "funcache users", and can be limited.
-by = "group"
-# Show this many users one by one in /metrics.
-metrics = 50
-# Limits for every user; none is set by default. No memory is set aside for them. They can also be changed while
-# running: funcache set tenant NAME ...
-# [tenants.quota]
+[user_quota]
+# The same for every MySQL user in the group, each on its own. local_size is only a limit here: no memory is set aside.
 # local_size = "16MB"
 # shared_size = "100MB"
 # max_connections = 50
-# database_time = "200ms"        # per second. Queries wait when it is used up; answers from the cache are free.
-# burst_seconds = 900            # unused time can be saved, up to what is earned in this time
-# burst_database_time = "800ms"  # the most per second while there are savings; default: 4 times database_time
-# Different values for one user; the others stay as above:
-# [tenants.users.big_customer]
+# request_units = 2000
+
+# For one user; what is not named stays as above.
+# [user_quotas.big_customer]
 # local_size = "128MB"
+# suspended = true               # refuse the user
 
 [tls]
 # TLS towards clients: on or off. Without cert and key a self-signed certificate is made at start.
@@ -142,9 +142,11 @@ sample = 8
 history = true
 # Show this many query patterns one by one in /metrics. 0 = totals only.
 metrics_queries = 20
+# The same for users.
+metrics_users = 20
 
 # Several server groups in one proxy, each with its own port, servers, rules, results and statistics. listen, backend,
-# reads, policy, quota and tenants are then set per group; monitor and prefetch can be. Everything else is common.
+# reads, policy, quota, user_quota and user_quotas are then set per group; monitor and prefetch can be. Everything else is common.
 # [[group]]
 # name = "shop"
 # listen = "0.0.0.0:3307"
@@ -155,7 +157,9 @@ metrics_queries = 20
 # [group.quota]
 # local_size = "128MB"
 # max_connections = 2000
-# database_time = "2s"
+# request_units = 50000
+# [group.user_quota]
+# max_connections = 100
 #
 # [[group]]
 # name = "blog"

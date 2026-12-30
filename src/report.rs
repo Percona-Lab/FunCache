@@ -335,10 +335,10 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
         .filter_map(|(id, c)| Some(Row { c: *c, ..a.reg.digests.get(id)?.row() }))
         .filter(|r| r.c.calls > 0 || r.c.refresh > 0)
         .collect();
-    let max = a.cfg.quota.shared_size.map_or(a.cfg.fdb.max_size.0, |q| q.0.min(a.cfg.fdb.max_size.0));
+    let max = a.quota.load().shared_size.map_or(a.cfg.fdb.max_size.0, |q| q.0.min(a.cfg.fdb.max_size.0));
     let shared = a.shared.as_ref().map(|x| (!x.down.load(Relaxed), x.bytes.load(Relaxed), max));
     let t = a.reg.stripes.totals();
-    let local = (t.local_entries as usize, t.local_bytes, a.local.map.capacity());
+    let local = (t.local_entries as usize, t.local_bytes, a.local().capacity());
     let mut r = make(&s, rows, local, shared, a.cfg.prefetch.enabled);
     r.node = a.node.clone();
     r.server_group = a.cfg.cluster.clone();
@@ -853,10 +853,11 @@ pub fn usage_text(v: &Value, users: bool) -> String {
     let of = |used: String, limit: Option<String>| limit.map_or(used.clone(), |l| format!("{used} of {l}"));
     let mut t = vec![row(&[
         "server group",
+        "units",
+        "share",
         "queries",
         "from cache",
         "database time",
-        "share",
         "saved",
         "sent",
         "local cache",
@@ -868,10 +869,11 @@ pub fn usage_text(v: &Value, users: bool) -> String {
     for r in &list {
         t.push(vec![
             r["server_group"].as_str().unwrap_or("").into(),
+            n(num(r, "request_units")),
+            share(r, "request_units"),
             n(num(r, "queries")),
             p(pct(num(r, "from_cache"), num(r, "queries"))),
             d(num(r, "database_ms") as f64),
-            share(r, "database_ms"),
             d(num(r, "saved_ms") as f64),
             size(num(r, "sent_bytes")),
             of(size(num(r, "local_bytes")), r["local_quota_bytes"].as_u64().map(size)),
@@ -885,14 +887,16 @@ pub fn usage_text(v: &Value, users: bool) -> String {
             n(num(r, "connections_refused")),
         ]);
     }
-    if list.iter().any(|r| r["limit"].is_object()) {
-        t[0].extend(row(&["time limit", "saved up", "waited"]));
+    // A user can wait because of a limit of the group too.
+    if list.iter().any(|r| r["limit"].is_object() || num(r, "waited_ms") > 0) {
+        t[0].extend(row(&["limit", "saved up", "waited"]));
         for (row, r) in t[1..].iter_mut().zip(&list) {
-            let (l, ms) = (&r["limit"], |k: &str| d(num(&r["limit"], k) as f64));
+            let (l, ms) = (&r["limit"], num(r, "waited_ms"));
             row.extend(match l.is_object() {
-                true => [format!("{}/s", ms("database_ms_per_second")), ms("saved_up_ms"), ms("waited_ms")],
-                false => ["-".into(), "-".into(), "-".into()],
+                true => [format!("{}/s", n(num(l, "units_per_second"))), n(num(l, "saved_up_units"))],
+                false => ["-".into(), "-".into()],
             });
+            row.push(if ms > 0 { d(ms as f64) } else { "-".into() });
         }
     }
     if list.iter().any(|r| r["suspended"] == true) {
@@ -921,12 +925,13 @@ pub fn used_text(v: &Value) -> String {
         .filter(|f| has(f.0))
         .collect();
     let mut head: Vec<String> = first.iter().map(|f| f.1.into()).collect();
-    head.extend(row(&["queries", "from cache", "database time", "saved", "sent", "waited"]));
+    head.extend(row(&["units", "queries", "from cache", "database time", "saved", "sent", "waited"]));
     head.extend(row(&["most in shared cache", "most connections", "refused"]));
     let mut t = vec![head];
     for r in &list {
         let mut l: Vec<String> = first.iter().map(|f| r[f.0].as_str().unwrap_or("").into()).collect();
         l.extend([
+            n(num(r, "request_units")),
             n(num(r, "queries")),
             p(pct(num(r, "from_cache"), num(r, "queries"))),
             d(num(r, "database_ms") as f64),

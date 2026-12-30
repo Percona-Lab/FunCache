@@ -1,7 +1,7 @@
-//! Limits the time that a tenant uses on the database, over all proxies.
+//! Request units: what the cache does for a tenant, and a limit for it over all proxies.
 //!
-//! A tenant earns database time all the time and saves what it does not use, up to a maximum. Its queries wait when
-//! nothing is left. Answers from the cache cost nothing.
+//! A tenant earns units all the time and saves what it does not use, up to a maximum. Its queries wait when nothing is
+//! left, those with an answer in the cache too: a popular result can keep a proxy as busy as a slow query a database.
 
 use crate::cache::fdb::Fdb;
 use crate::config::Quota;
@@ -13,7 +13,35 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// All in microseconds of database time.
+/// What the proxy did. All numbers here are in thousandths of a unit.
+///
+/// The weights are measured processor time of the proxy, with a small answer from local memory (about 25 us) as 1.
+#[derive(Clone, Copy, Debug)]
+pub enum Work {
+    /// Answered from local memory, or together with another client's query.
+    Local,
+    /// Answered from FoundationDB.
+    Shared,
+    /// Passed on to the database.
+    Pass,
+    /// The same, and the result was kept or could have been.
+    Fill,
+    /// Written to FoundationDB, in addition.
+    Store,
+}
+impl Work {
+    pub fn cost(self, bytes: u64) -> u64 {
+        let (each, per_100_kb) = match self {
+            Work::Local => (1, 1),
+            Work::Shared => (7, 5),
+            Work::Pass => (2, 2),
+            Work::Fill => (3, 4),
+            Work::Store => (15, 10),
+        };
+        each * 1000 + bytes * per_100_kb / 100
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rate {
     /// Earned per second.
@@ -26,8 +54,8 @@ pub struct Rate {
 
 impl Rate {
     pub fn of(q: &Quota) -> Option<Self> {
-        let earn = q.database_time?.0 as i64 * 1000;
-        let burst = q.burst_database_time.map_or(4 * earn, |b| b.0 as i64 * 1000).max(earn);
+        let earn = q.request_units? as i64 * 1000;
+        let burst = q.burst_request_units.map_or(4 * earn, |b| b as i64 * 1000).max(earn);
         Some(Rate { earn, burst, save: earn * q.burst_seconds.unwrap_or(900).max(1) as i64 })
     }
 }
@@ -64,6 +92,7 @@ pub struct Limiter {
     have: AtomicI64,
     /// Those who have to wait stand in line.
     turn: tokio::sync::Mutex<()>,
+    waiting: AtomicU64,
     /// Without FoundationDB, or while it does not answer: the savings with this proxy.
     own: Mutex<Option<Savings>>,
     own_until: AtomicU64,
@@ -72,8 +101,22 @@ pub struct Limiter {
     saved: AtomicI64,
 }
 
-/// Look again after at most this long.
-const PAUSE_MS: i64 = 100;
+/// When nothing is left, look again after this long. Not more often: all proxies draw from the same key.
+const PAUSE_MS: std::ops::RangeInclusive<i64> = 25..=100;
+
+/// One in the line, also if the client goes away meanwhile.
+struct InLine<'a>(&'a AtomicU64);
+impl<'a> InLine<'a> {
+    fn new(n: &'a AtomicU64) -> Self {
+        n.fetch_add(1, Relaxed);
+        InLine(n)
+    }
+}
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
 
 impl Limiter {
     pub fn new(name: &str, state: Option<Arc<Fdb>>, q: &Quota) -> Arc<Self> {
@@ -83,6 +126,7 @@ impl Limiter {
             rate: Default::default(),
             have: AtomicI64::new(0),
             turn: Default::default(),
+            waiting: AtomicU64::new(0),
             own: Default::default(),
             own_until: AtomicU64::new(0),
             drawing: AtomicBool::new(false),
@@ -106,11 +150,11 @@ impl Limiter {
     pub fn rate(&self) -> Option<Rate> {
         self.rate.load().as_deref().copied()
     }
-    /// Saved database time in microseconds, if there is a limit.
-    pub fn saved_us(&self) -> Option<u64> {
+    /// If there is a limit.
+    pub fn saved_up(&self) -> Option<u64> {
         self.on().then(|| self.saved.load(Relaxed).max(0) as u64)
     }
-    /// Nothing left: no time to spend on refreshes.
+    /// Nothing left: no refreshes.
     pub fn exhausted(&self) -> bool {
         self.on() && self.have.load(Relaxed) <= 0 && self.saved.load(Relaxed) <= 0
     }
@@ -126,7 +170,9 @@ impl Limiter {
                 }
                 Err(e) => {
                     tracing::debug!("limit of {}: {e:#}", self.name);
-                    self.own_until.store(now + 5_000, Relaxed);
+                    // Once can be a coincidence.
+                    let again = now < self.own_until.load(Relaxed) + 10_000;
+                    self.own_until.store(now + if again { 5_000 } else { 500 }, Relaxed);
                 }
             }
         }
@@ -137,19 +183,16 @@ impl Limiter {
         got
     }
 
-    /// Wait until a query may start that probably takes `guess` microseconds. Returns for how long it waited.
+    /// Wait until a query may start that probably costs `guess`. Returns for how long it waited.
     pub async fn take(self: &Arc<Self>, guess: u64) -> Duration {
         let Some(r) = self.rate() else { return Duration::ZERO };
         // What is drawn at once: the most that can be used in 200 ms.
-        let part = (r.burst / 5).max(1);
+        let part = (r.burst / 5).max(1000);
         let mut waited = Duration::ZERO;
-        let first = self.turn.try_lock();
-        if first.is_err() || self.have.load(Relaxed) <= 0 {
+        if self.have.load(Relaxed) <= 0 || self.waiting.load(Relaxed) > 0 {
             let start = Instant::now();
-            let _turn = match first {
-                Ok(t) => t,
-                Err(_) => self.turn.lock().await,
-            };
+            let _one = InLine::new(&self.waiting);
+            let _turn = self.turn.lock().await;
             while self.have.load(Relaxed) <= 0 {
                 let missing = 1 - self.have.load(Relaxed);
                 let got = self.draw(missing + part, &r).await;
@@ -158,7 +201,7 @@ impl Limiter {
                 }
                 let per_s = if self.saved.load(Relaxed) > 0 { r.burst } else { r.earn };
                 let ms = (missing - got).max(0) * 1000 / per_s.max(1);
-                tokio::time::sleep(Duration::from_millis(ms.clamp(5, PAUSE_MS) as u64)).await;
+                tokio::time::sleep(Duration::from_millis(ms.clamp(*PAUSE_MS.start(), *PAUSE_MS.end()) as u64)).await;
             }
             waited = start.elapsed();
         }
@@ -175,10 +218,10 @@ impl Limiter {
         waited
     }
 
-    /// The query took `us`, and `guess` was taken for it.
-    pub fn settle(&self, guess: u64, us: u64) {
-        if self.on() {
-            self.have.fetch_add(guess as i64 - us as i64, Relaxed);
+    /// The query cost `cost`, and `guess` was taken for it.
+    pub fn settle(&self, guess: u64, cost: u64) {
+        if guess != cost && self.on() {
+            self.have.fetch_add(guess as i64 - cost as i64, Relaxed);
         }
     }
 }
@@ -186,15 +229,19 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Ms;
 
-    fn quota(ms: u64, burst: u64, seconds: u64) -> Quota {
+    fn quota(units: u64, burst: u64, seconds: u64) -> Quota {
         Quota {
-            database_time: Some(Ms(ms)),
-            burst_database_time: Some(Ms(burst)),
+            request_units: Some(units),
+            burst_request_units: Some(burst),
             burst_seconds: Some(seconds),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn costs() {
+        assert_eq!((Work::Local.cost(0), Work::Local.cost(100_000), Work::Shared.cost(1000)), (1000, 2000, 7050));
     }
 
     #[test]
@@ -221,12 +268,12 @@ mod tests {
         let (s, _) = Savings::draw(Some(s), 10_000_000, 0, &r);
         assert_eq!((s.saved, s.ready), (1_000_000, 400_000));
         assert!(Rate::of(&Quota::default()).is_none());
-        assert_eq!(Rate::of(&Quota { database_time: Some(Ms(10)), ..Default::default() }).unwrap().burst, 40_000);
+        assert_eq!(Rate::of(&Quota { request_units: Some(10), ..Default::default() }).unwrap().burst, 40_000);
     }
 
     #[tokio::test]
     async fn evenly_at_the_limit() {
-        // 100 ms per second, 1 s of savings = 100 ms; queries of 10 ms by 20 clients.
+        // 100 units per second, 1 s of savings = 100; queries of 10 units by 20 clients.
         let l = Limiter::new("t", None, &quota(100, 1000, 1));
         let done = Arc::new(AtomicU64::new(0));
         let t: Vec<_> = (0..20)
@@ -248,6 +295,6 @@ mod tests {
         assert!((25..=35).contains(&n), "{n}");
         assert!(l.exhausted());
         l.set(&Quota::default());
-        assert_eq!((l.take(1_000_000).await, l.saved_us()), (Duration::ZERO, None));
+        assert_eq!((l.take(1_000_000).await, l.saved_up()), (Duration::ZERO, None));
     }
 }

@@ -8,9 +8,9 @@ Ways to look at the same numbers:
 | `funcache queries` | All query patterns, sorted by `load`, `calls`, `repeat`, `hits`, `saved` or `refresh` |
 | `/metrics` | Prometheus, with an [example dashboard](../contrib/grafana/funcache.json) for Grafana |
 | `funcache status` | All counters as JSON |
-| `funcache groups` | [Server groups](server-groups.md#who-uses-what) side by side: load, savings, memory, storage, connections |
+| `funcache groups` | [Server groups](server-groups.md#who-uses-what) side by side: request units, load, savings, memory, storage, connections |
 | `funcache usage --since 7d` | What each group or user has used, [by hour or in total](server-groups.md#usage-by-hour), from all proxies |
-| `funcache users` | The same for each user, if [users are tenants](server-groups.md#users-as-tenants) |
+| `funcache users` | The same for each user |
 | `funcache servers` | The database servers with role, lag and sessions |
 
 `report` and `queries` have `--json`. `funcache report --since 1h` looks at the last hour only, up to `24h`.
@@ -82,9 +82,9 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_server_up{server}`, `funcache_server_lag_seconds{server}`, `funcache_server_sessions{server}` | with a monitoring user |
 | `funcache_local_cache_bytes`, `funcache_local_cache_max_bytes{cache}` | groups with the same `cache` use the same space, so add up the limit with `sum(max by (instance, cache) (...))` |
 | `funcache_connections_open`, `funcache_connections_max`, `funcache_connections_refused_total` | the limit is the quota of the group, if it has one |
-| `funcache_limit_wait_seconds_total`, `funcache_limit_waits_total` | queries that waited because of a [limit of database time](server-groups.md#database-time) |
-| `funcache_database_time_limit`, `funcache_database_time_saved_up_seconds` | the limit of the group, and what is left for bursts |
-| `funcache_user_*{user}` | with `tenants.by = "user"`: load, savings, memory, storage, connections and waiting times of the busiest users |
+| `funcache_limit_wait_seconds_total`, `funcache_limit_waits_total` | queries that waited because of a [limit of request units](server-groups.md#request-units) |
+| `funcache_request_units_total`, `funcache_request_units_limit`, `funcache_request_units_saved_up` | what the cache does for the group, its limit, and what is left for bursts |
+| `funcache_user_*{user}` | units, load, savings, memory, storage, connections and waiting times of the busiest users |
 | `funcache_query_*{query}` | the query patterns with the most database time; `funcache_query_info` has their text |
 
 Query texts contain no values: these are replaced by `?`.
@@ -112,4 +112,5 @@ timing = true          # response times
 sample = 8             # candidates: follow one statement in 8; 0 = off
 history = true         # report --since
 metrics_queries = 20   # patterns in /metrics; 0 = totals only
+metrics_users = 20     # the same for users
 ```

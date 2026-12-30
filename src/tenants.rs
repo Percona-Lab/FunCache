@@ -1,10 +1,10 @@
-//! Usage and quotas of single users, for servers that many customers share.
+//! Usage and quotas of the users in a server group.
 //!
 //! A result belongs to the user whose query produced it, also if others may use it.
 
 use crate::cache::fdb::Fdb;
 use crate::cache::{Entry, Key, Local};
-use crate::config::{Quota, TenantBy, Tenants as Settings};
+use crate::config::{Config, Quota};
 use crate::limiter::Limiter;
 use crate::stats::{inc, stripe};
 use arc_swap::ArcSwap;
@@ -28,7 +28,9 @@ crate::stats::counters!(
         evicted: AtomicU64,
         refused: AtomicU64,
         not_stored: AtomicU64,
-        /// Queries that waited because of the limit of database time.
+        /// Thousandths of request units.
+        units: AtomicU64,
+        /// Queries that waited for request units.
         waited: AtomicU64,
         waited_us: AtomicU64,
     }
@@ -85,13 +87,13 @@ impl Tenant {
     fn shrink(&self, local: &Local, max: u64, held: &mut VecDeque<(Key, u64)>) {
         let mut now = self.usage();
         if held.len() as u64 > 2 * now.local_entries + 100 {
-            held.retain(|(k, c)| local.map.peek(k).is_some_and(|e| e.s.created == *c));
+            held.retain(|(k, c)| local.peek(k).is_some_and(|e| e.s.created == *c));
         }
         // Everyone gets one more chance if it was used since the last look.
         let mut chances = held.len();
         while now.local_bytes > max {
             let Some((key, created)) = held.pop_front() else { break };
-            let Some(e) = local.map.peek(&key).filter(|e| e.s.created == created) else { continue };
+            let Some(e) = local.peek(&key).filter(|e| e.s.created == created) else { continue };
             if chances > 0 && e.used_since_last_look() {
                 chances -= 1;
                 held.push_back((key, created));
@@ -111,8 +113,8 @@ impl Tenant {
         let mut held = self.held.lock();
         if old.local_size.is_none() {
             // Nobody kept a list until now.
-            let mine = |e: &Arc<Entry>| e.spec.ctx.tenant.as_ref().is_some_and(|t| std::ptr::eq(&**t, self));
-            let mut all: Vec<_> = local.map.iter().filter(|(_, e)| mine(e)).map(|(k, e)| (k, e.s.created)).collect();
+            let mine = |e: &Arc<Entry>| std::ptr::eq(&*e.spec.ctx.tenant, self);
+            let mut all: Vec<_> = local.all().iter().filter(|e| mine(e)).map(|e| (e.key, e.s.created)).collect();
             all.sort_by_key(|x| x.1);
             *held = all.into();
         }
@@ -140,7 +142,9 @@ impl Drop for Seat {
 
 #[derive(Default)]
 pub struct Tenants {
-    cfg: Settings,
+    /// For every user, and for some.
+    every: Quota,
+    some: BTreeMap<String, Quota>,
     /// Limits that were set while running.
     set: ArcSwap<BTreeMap<String, Quota>>,
     state: Option<Arc<Fdb>>,
@@ -148,15 +152,17 @@ pub struct Tenants {
 }
 
 impl Tenants {
-    pub fn new(cfg: &Settings, state: Option<Arc<Fdb>>) -> Self {
-        Tenants { cfg: cfg.clone(), state, ..Default::default() }
+    pub fn new(cfg: &Config, state: Option<Arc<Fdb>>) -> Self {
+        Tenants { every: cfg.user_quota.clone(), some: cfg.user_quotas.clone(), state, ..Default::default() }
     }
     pub fn quota_of(&self, user: &str) -> Quota {
-        let q = self.cfg.quota_of(user);
-        self.set.load().get(user).map_or(q.clone(), |s| q.with(s)).effective()
+        let set = self.set.load();
+        // What names the user counts more; of the same kind, what was set while running.
+        let all = [Some(&self.every), set.get("*"), self.some.get(user), set.get(user)];
+        all.into_iter().flatten().fold(Quota::default(), |a, q| a.with(q)).effective()
     }
     pub fn apply(&self, set: &BTreeMap<String, Quota>, local: &Local) {
-        if !self.on() || **self.set.load() == *set {
+        if **self.set.load() == *set {
             return;
         }
         self.set.store(Arc::new(set.clone()));
@@ -170,7 +176,7 @@ impl Tenants {
         }
     }
     pub fn suspended(&self, user: &str) -> bool {
-        self.on() && self.all.get(user).is_some_and(|t| t.suspended())
+        self.all.get(user).is_some_and(|t| t.suspended())
     }
     /// How many connections each user has here.
     pub fn connections(&self) -> HashMap<String, u64> {
@@ -179,15 +185,9 @@ impl Tenants {
     pub fn set_elsewhere(&self, n: &HashMap<String, u64>) {
         self.all.iter().for_each(|t| t.elsewhere.store(n.get(&t.name).copied().unwrap_or(0), Relaxed));
     }
-    pub fn on(&self) -> bool {
-        self.cfg.by == TenantBy::User
-    }
 
     /// For a user that the server has let in.
-    pub fn seat(&self, user: &str) -> Result<Option<Seat>, Refused> {
-        if !self.on() {
-            return Ok(None);
-        }
+    pub fn seat(&self, user: &str) -> Result<Seat, Refused> {
         // An empty name stands for the whole group in the shared records.
         let user = if user.is_empty() { "(anonymous)" } else { user };
         let known = self.all.get(user).map(|t| t.clone());
@@ -202,7 +202,7 @@ impl Tenants {
             inc(&seat.0.u().refused);
             return Err(if full { Refused::TooMany } else { Refused::Suspended });
         }
-        Ok(Some(seat))
+        Ok(seat)
     }
 
     /// Sizes in the shared tier, by user.
@@ -210,7 +210,9 @@ impl Tenants {
         for t in &self.all {
             let n = sizes.get(&t.name).copied().unwrap_or(0);
             t.shared_bytes.store(n, Relaxed);
-            let full = t.quota.load().shared_size.is_some_and(|q| n >= q.0);
+            // Once full, wait until there is noticeable room.
+            let near = |q: &crate::config::Size| n > q.0 || t.shared_full.load(Relaxed) && n > q.0 / 20 * 19;
+            let full = t.quota.load().shared_size.as_ref().is_some_and(near);
             if full != t.shared_full.swap(full, Relaxed) {
                 tracing::info!("user {}: shared cache quota {}", t.name, if full { "reached" } else { "free again" });
             }
@@ -224,8 +226,8 @@ mod tests {
 
     #[test]
     fn connections() {
-        let cfg: Settings =
-            toml::from_str("by = \"user\"\nquota.max_connections = 2\nusers.big.max_connections = 3").unwrap();
+        let cfg: Config =
+            toml::from_str("user_quota.max_connections = 2\nuser_quotas.big.max_connections = 3").unwrap();
         let t = Tenants::new(&cfg, None);
         let a = t.seat("a").unwrap();
         let _b = t.seat("a").unwrap();
@@ -239,16 +241,18 @@ mod tests {
         // New limits replace the configured ones, one by one, and can be taken back.
         let local = Local::new(1 << 20, 1 << 16);
         let set =
-            toml::from_str("a = { suspended = true }\nbig = { max_connections = 0, database_time = \"1s\" }").unwrap();
+            toml::from_str("a = { suspended = true }\nbig = { max_connections = 0, request_units = 1000 }").unwrap();
         t.apply(&set, &local);
         assert_eq!(t.seat("a").err(), Some(Refused::Suspended));
         assert!(t.suspended("a") && !t.suspended("big") && t.seat("big").is_ok());
-        assert_eq!(t.all.get("big").unwrap().limit.saved_us(), Some(900_000_000));
+        assert_eq!(t.all.get("big").unwrap().limit.saved_up(), Some(900_000_000));
         t.apply(&Default::default(), &local);
         assert!(t.seat("a").is_ok());
         // Connections to other proxies count.
         t.set_elsewhere(&[("b".to_string(), 2)].into());
         assert_eq!(t.seat("b").err(), Some(Refused::TooMany));
-        assert!(Tenants::default().seat("a").unwrap().is_none());
+        // For everybody, except those with a limit of their own.
+        t.apply(&toml::from_str("'*' = { max_connections = 1 }").unwrap(), &local);
+        assert_eq!((t.quota_of("new").max_connections, t.quota_of("big").max_connections), (Some(1), Some(3)));
     }
 }

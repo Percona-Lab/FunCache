@@ -6,6 +6,7 @@ use crate::policy::Policy;
 use crate::sql::Directive;
 use crate::stats::{Digest, Stripes, add, inc, now_ms};
 use crate::tenants::Tenant;
+use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use quick_cache::OptionsBuilder;
@@ -31,8 +32,8 @@ pub struct Ctx {
     pub replayable: bool,
     /// Counters of the server group.
     pub stats: Arc<Stripes>,
-    /// If users are tenants: the one of this session.
-    pub tenant: Option<Arc<Tenant>>,
+    /// The user, with limits and counters.
+    pub tenant: Arc<Tenant>,
 }
 
 /// How to run the query again, for refreshes.
@@ -108,10 +109,9 @@ impl Drop for Entry {
         if *self.kept.get_mut() {
             t.local_entries.fetch_sub(1, Relaxed);
             t.local_bytes.fetch_sub(self.weight(), Relaxed);
-            if let Some(u) = self.spec.ctx.tenant.as_ref().map(|t| t.u()) {
-                u.local_entries.fetch_sub(1, Relaxed);
-                u.local_bytes.fetch_sub(self.weight(), Relaxed);
-            }
+            let u = self.spec.ctx.tenant.u();
+            u.local_entries.fetch_sub(1, Relaxed);
+            u.local_bytes.fetch_sub(self.weight(), Relaxed);
         }
         if !self.refreshed {
             return;
@@ -166,10 +166,9 @@ impl Entry {
             let t = self.spec.ctx.stats.mine();
             inc(&t.local_entries);
             add(&t.local_bytes, self.weight());
-            if let Some(u) = self.spec.ctx.tenant.as_ref().map(|t| t.u()) {
-                inc(&u.local_entries);
-                add(&u.local_bytes, self.weight());
-            }
+            let u = self.spec.ctx.tenant.u();
+            inc(&u.local_entries);
+            add(&u.local_bytes, self.weight());
         }
     }
     pub fn used_since_last_look(&self) -> bool {
@@ -235,7 +234,7 @@ impl Evictions {
     fn note(&self, e: &Entry) {
         if e.s.expires > now_ms() && !e.replaced.load(Relaxed) {
             inc(&e.spec.ctx.stats.mine().evicted);
-            e.spec.ctx.tenant.iter().for_each(|t| inc(&t.u().evicted));
+            inc(&e.spec.ctx.tenant.u().evicted);
             self.slot(e.key).store(Self::tag(e.key) << 32 | (e.s.expires / 1000) & 0xffff_ffff, Relaxed);
         }
     }
@@ -265,8 +264,12 @@ impl quick_cache::Lifecycle<Key, Arc<Entry>> for Evictions {
     }
 }
 
+type Map = Cache<Key, Arc<Entry>, Weigh, quick_cache::DefaultHashBuilder, Evictions>;
+
 pub struct Local {
-    pub map: Cache<Key, Arc<Entry>, Weigh, quick_cache::DefaultHashBuilder, Evictions>,
+    map: ArcSwap<Map>,
+    /// The largest result that will be stored.
+    max_result: u64,
     pub evictions: Evictions,
     /// Statements that turned out not to be cacheable (too large, with warnings): until when to skip.
     pub skip: Cache<Key, u64>,
@@ -274,39 +277,75 @@ pub struct Local {
 }
 
 impl Local {
-    /// `max_result`: the largest result that will be stored.
     pub fn new(size: u64, max_result: u64) -> Self {
-        // The cache is divided into parts with their own locks. A result must fit into one part, together with others.
-        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
-        let parts = (size / (4 * max_result.max(1))).clamp(1, 4 * cpus);
-        let opt = OptionsBuilder::new()
-            .estimated_items_capacity((size / 2000).clamp(1000, 50_000_000) as usize)
-            .weight_capacity(size)
-            .shards(1 << parts.ilog2())
-            .build()
-            .expect("all required options are set");
         let evictions = Evictions::new(size);
         Local {
-            map: Cache::with_options(opt, Weigh, Default::default(), evictions.clone()),
+            map: ArcSwap::from_pointee(Self::make(size, max_result, &evictions)),
+            max_result,
             evictions,
             skip: Cache::new(20_000),
             flights: Flights::default(),
         }
     }
+    /// The cache is divided into parts with their own locks. A result must fit into one part, together with others.
+    fn parts(size: u64, max_result: u64) -> u32 {
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+        (size / (4 * max_result.max(1))).clamp(1, 4 * cpus).ilog2()
+    }
+    fn make(size: u64, max_result: u64, evictions: &Evictions) -> Map {
+        let opt = OptionsBuilder::new()
+            .estimated_items_capacity((size / 2000).clamp(1000, 50_000_000) as usize)
+            .weight_capacity(size)
+            .shards(1 << Self::parts(size, max_result))
+            .build()
+            .expect("all required options are set");
+        Cache::with_options(opt, Weigh, Default::default(), evictions.clone())
+    }
+    /// Another size, while in use.
+    pub fn resize(&self, size: u64) {
+        let old = self.map.load_full();
+        if old.capacity() == size {
+            return;
+        }
+        if Self::parts(old.capacity(), self.max_result) == Self::parts(size, self.max_result) {
+            return old.set_capacity(size);
+        }
+        let new = Arc::new(Self::make(size, self.max_result, &self.evictions));
+        self.map.store(new.clone());
+        for (k, e) in old.iter().filter(|(k, _)| new.peek(k).is_none()) {
+            new.insert(k, e);
+        }
+    }
+    pub fn get(&self, key: &Key) -> Option<Arc<Entry>> {
+        self.map.load().get(key)
+    }
+    pub fn peek(&self, key: &Key) -> Option<Arc<Entry>> {
+        self.map.load().peek(key)
+    }
+    pub fn all(&self) -> Vec<Arc<Entry>> {
+        self.map.load().iter().map(|(_, e)| e).collect()
+    }
+    pub fn retain(&self, f: impl Fn(&Entry) -> bool) {
+        self.map.load().retain(|_, e| f(e));
+    }
+    pub fn remove(&self, key: &Key, created: u64) -> Option<Arc<Entry>> {
+        self.map.load().remove_if(key, |x| x.s.created == created).map(|x| x.1)
+    }
+    pub fn capacity(&self) -> u64 {
+        self.map.load().capacity()
+    }
     pub fn insert(&self, e: &Arc<Entry>) {
         e.keep();
         // The cache calls on_evict for replaced results too.
-        if let Some(old) = self.map.peek(&e.key) {
+        if let Some(old) = self.peek(&e.key) {
             old.replaced.store(true, Relaxed);
         }
-        self.map.insert(e.key, e.clone());
-        if let Some(t) = e.spec.ctx.tenant.clone() {
-            t.trim(self, e);
-        }
+        self.map.load().insert(e.key, e.clone());
+        e.spec.ctx.tenant.trim(self, e);
     }
     /// Remove a result before its time.
     pub fn make_room(&self, key: &Key, created: u64) {
-        if let Some((_, e)) = self.map.remove_if(key, |x| x.s.created == created) {
+        if let Some(e) = self.remove(key, created) {
             self.evictions.note(&e);
         }
     }
@@ -403,11 +442,11 @@ mod tests {
     fn largest_results_fit() {
         for (size, max) in [(64 << 20, 4 << 20), (256 << 20, 4 << 20), (256 << 20, 8 << 20), (4 << 30, 8 << 20)] {
             let l = Local::new(size, max);
-            assert!(l.map.shard_capacity() >= 4 * max, "{size} {max}");
-            assert!(l.map.capacity() >= size);
+            assert!(l.map.load().shard_capacity() >= 4 * max, "{size} {max}");
+            assert!(l.capacity() >= size);
         }
         // Smaller than one result: still works.
-        assert_eq!(Local::new(1 << 20, 4 << 20).map.num_shards(), 1);
+        assert_eq!(Local::new(1 << 20, 4 << 20).map.load().num_shards(), 1);
     }
 
     #[test]
@@ -424,7 +463,7 @@ mod tests {
             set_log: vec![],
             replayable: true,
             stats: stats.clone(),
-            tenant: None,
+            tenant: crate::tenants::Tenants::default().seat("a").unwrap().0.clone(),
         };
         let digest = reg.digest(&sql, &crate::sql::scan(&sql, false));
         let spec =
@@ -444,12 +483,23 @@ mod tests {
         // A newer result in place of an older one is no lack of space.
         (0..5).for_each(|_| put(1));
         let t = stats.totals();
-        assert_eq!((t.evicted, t.local_entries, t.local_bytes), (0, 1, l.map.weight()));
+        assert_eq!((t.evicted, t.local_entries, t.local_bytes), (0, 1, l.map.load().weight()));
         assert!(!l.evictions.early(1));
         (2..300).for_each(put);
         let t = stats.totals();
-        assert_eq!((t.local_entries, t.local_bytes), (l.map.len() as u64, l.map.weight()));
+        assert_eq!((t.local_entries, t.local_bytes), (l.map.load().len() as u64, l.map.load().weight()));
         assert_eq!(t.evicted, 299 - t.local_entries);
+        // Another size, with more or fewer parts: what fits stays.
+        let before = t.local_entries;
+        l.resize(64 << 20);
+        assert!(l.map.load().num_shards() > 1 && l.all().len() as u64 == before);
+        assert_eq!((stats.totals().local_entries, l.capacity()), (before, 64 << 20));
+        (300..600).for_each(put);
+        assert_eq!(stats.totals().local_entries, before + 300);
+        l.resize(1 << 20);
+        let t = stats.totals();
+        assert_eq!((t.local_entries, t.local_bytes), (l.map.load().len() as u64, l.map.load().weight()));
+        assert!(t.local_bytes > 900_000 && t.local_bytes <= 1 << 20, "{}", t.local_bytes);
         drop(l);
         assert_eq!(stats.totals().local_bytes, 0);
     }
