@@ -41,7 +41,7 @@ direct connection. (Use `/* */` then: MySQL warns about unknown hints in `/*+ */
 5. **Look for transactions.** By default, queries in a transaction always go to the database. Some frameworks open one around
    everything: see below.
 6. **Check it.** `funcache explain "SELECT ..." --user app --database shop`, or the MCP tool `explain_query`, says whether it
-   would be cached and why not. Then compare the counters in `funcache queries` after running the code.
+   would be cached and why not. Then compare the counters in `funcache queries --since 10m` after running the code.
 
 ## How old may it be?
 

@@ -746,6 +746,22 @@ pub fn start_tasks(app: &Arc<App>) {
             tokio::time::sleep(a.cfg.fdb.exchange_interval.get()).await;
         }
     });
+    let a = app.clone();
+    tokio::spawn(async move {
+        let mut last = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let half_lives = last.elapsed().as_secs_f64() / a.cfg.stats.metrics_recent.get().as_secs_f64();
+            last = Instant::now();
+            let keep = 0.5f64.powf(half_lives);
+            if a.cfg.stats.metrics_queries > 0 {
+                a.reg.digests.iter().for_each(|d| d.recent.tick(d.load_us(), keep));
+            }
+            if a.cfg.stats.metrics_users > 0 {
+                a.tenants.all.iter().for_each(|t| t.recent.tick(t.usage().units, keep));
+            }
+        }
+    });
     if app.history.is_some() {
         let a = app.clone();
         tokio::spawn(async move {

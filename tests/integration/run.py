@@ -811,6 +811,10 @@ def report_and_metrics(P):
     one(c, f"select u from {w} where id=1"); one(c, f"select u from {w} where id=1")
     assert pattern(P, w)["hit_local"] >= 1
     assert P.ctl("report", "--since", "0s", ok=False)[0] != 0
+    for since in ("1m", "start"):
+        x = [r for r in json.loads(P.ctl("queries", "--since", since, "--json")) if r["id"] == i][0]
+        assert x["calls"] >= 60, (since, x["calls"])
+    assert "start" in P.ctl("queries", "--since", "soon", ok=False)[1]
 
 
 @test("local")

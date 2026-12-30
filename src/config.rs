@@ -409,9 +409,11 @@ section!(Stats {
     /// Keep the numbers of the last 24 hours in memory, for `funcache report --since`.
     history: bool = true,
     /// Show this many query patterns one by one in /metrics.
-    metrics_queries: usize = 20,
+    metrics_queries: usize = 100,
     /// And this many users.
     metrics_users: usize = 20,
+    /// These are the ones with the most load lately: what is older than this counts half, twice as old a quarter.
+    metrics_recent: Ms = Ms(600_000),
 });
 
 impl Config {
@@ -561,6 +563,7 @@ impl Config {
         let f = &self.fdb;
         ensure!(f.share_gain.is_finite() && f.share_gain >= 0.0, "fdb.share_gain: a number, not negative");
         ensure!(f.lock_first.is_finite() && f.lock_first >= 0.0, "fdb.lock_first: a number, not negative");
+        ensure!(self.stats.metrics_recent.0 >= 1_000, "stats.metrics_recent: at least 1s");
         ensure!((0.0..=1.0).contains(&f.share_min_found), "fdb.share_min_found: from 0 to 1");
         ensure!(i.min_ttl.0 <= crate::policy::MAX_TTL_MS, "invalidation.min_ttl: at most 24h");
         Ok(())

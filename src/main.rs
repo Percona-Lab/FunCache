@@ -101,7 +101,7 @@ enum Cmd {
     },
     /// Is the cache worth it, and what could be better?
     Report {
-        /// Look at the last 10m, 1h, 1d, ...; without it, everything since the proxy started
+        /// Look at the last 10m, 1h, ...; "start" = everything since the proxy started. Default: the last day
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
@@ -114,7 +114,10 @@ enum Cmd {
         sort: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
-        /// Add up all proxies that share the state
+        /// Look at the last 10m, 1h, ...; "start" = everything since the proxy started. Default: the last day
+        #[arg(long, conflicts_with = "all_nodes")]
+        since: Option<String>,
+        /// Add up all proxies that share the state, since their start
         #[arg(long)]
         all_nodes: bool,
         #[arg(long)]
@@ -479,8 +482,10 @@ fn ctl(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Rules => show(call("GET", "/v1/rules", None)?),
-        Cmd::Queries { sort, limit, all_nodes, json } => {
-            let v = call("GET", &format!("/v1/queries?sort={}&limit={limit}&all_nodes={all_nodes}", enc(sort)), None)?;
+        Cmd::Queries { sort, limit, since, all_nodes, json } => {
+            let since = since.as_ref().map(|s| format!("&since={}", enc(s))).unwrap_or_default();
+            let path = format!("/v1/queries?sort={}&limit={limit}&all_nodes={all_nodes}{since}", enc(sort));
+            let v = call("GET", &path, None)?;
             if *json {
                 return show(v);
             }

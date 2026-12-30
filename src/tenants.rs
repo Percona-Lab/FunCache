@@ -7,7 +7,7 @@ use crate::cache::{Entry, Key, Local};
 use crate::config::{Config, Quota};
 use crate::dbload::{DEMAND, DbLimits};
 use crate::limiter::{Limiter, Rate};
-use crate::stats::{inc, stripe};
+use crate::stats::{Recent, inc, stripe};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -62,6 +62,8 @@ pub struct Tenant {
     /// In the shared tier, all proxies together.
     pub shared_bytes: AtomicU64,
     pub shared_full: AtomicBool,
+    /// Request units.
+    pub recent: Recent,
     /// What it has in the local tier, oldest first; may contain results that are gone. Only with a quota.
     held: Mutex<VecDeque<(Key, u64)>>,
 }
@@ -78,6 +80,7 @@ impl Tenant {
             elsewhere: AtomicU64::new(0),
             shared_bytes: AtomicU64::new(0),
             shared_full: AtomicBool::new(false),
+            recent: Default::default(),
             held: Default::default(),
         }
     }

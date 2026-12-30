@@ -103,7 +103,7 @@ const TOOLS: &[Tool] = &[
         about: "Share of queries answered by the cache, database time saved, response times by source, usefulness of \
                 refreshes, why queries were not cached, the queries worth caching with a suggested TTL, and advice.",
         changes: None,
-        args: r#""since":{"type":"string","description":"Only the last 10m, 1h, 1d (at most 24h). Without it, since the proxy started"}"#,
+        args: r#""since":{"type":"string","description":"The last 10m, 1h, ... (at most 24h), or start = since the proxy started. Default: the last 24h"}"#,
         required: &[],
     },
     Tool {
@@ -116,7 +116,8 @@ const TOOLS: &[Tool] = &[
         args: r#""sort":{"type":"string","enum":["load","calls","repeat","hits","saved","refresh"],"description":"load = database time (default), repeat = what caching could save, saved = what it saves now, refresh = wasted refreshes"},
 "search":{"type":"string","description":"Only patterns with this in their text, for example a table name, or with this id"},
 "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Default 20"},
-"all_proxies":{"type":"boolean","description":"Add up all proxies that share FoundationDB"}"#,
+"since":{"type":"string","description":"The last 10m, 1h, ... (at most 24h), or start = since the proxy started. Default: the last 24h. A short time shows new problems"},
+"all_proxies":{"type":"boolean","description":"Add up all proxies that share FoundationDB, since their start. Not with since"}"#,
         required: &[],
     },
     Tool {
@@ -375,8 +376,9 @@ async fn run(api: &impl Api, name: &str, args: &Map<String, Value>) -> Result<St
         }
         "list_queries" => {
             let search = text("search").map(|s| format!("&search={}", encode(s))).unwrap_or_default();
+            let since = text("since").map(|s| format!("&since={}", encode(s))).unwrap_or_default();
             let path = format!(
-                "/v1/queries?sort={}&limit={}&all_nodes={}{search}",
+                "/v1/queries?sort={}&limit={}&all_nodes={}{search}{since}",
                 encode(text("sort").unwrap_or("load")),
                 args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 200),
                 yes("all_proxies")

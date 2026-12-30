@@ -355,7 +355,7 @@ $ funcache users
 This is a test workload on two proxies: `blog` as a whole has a limit of 3,000 units per second, and its user `cobalt` one of 300. `delta` has none and
 waited because of the group. All counters start with the proxy and cover one proxy, except for the shared cache. `funcache -g shop report --since 1h`
 gives the details of one group. In Prometheus every metric has the group in the label `db_cluster`; `funcache_user_*{user}` cover the
-users with the most units, 20 unless `stats.metrics_users` says otherwise. The [dashboard](../contrib/grafana/funcache.json) compares groups and users.
+users with the most units lately, 20 unless `stats.metrics_users` says otherwise. The [dashboard](../contrib/grafana/funcache.json) compares groups and users.
 
 - Users appear after their first login; new accounts need no work on the proxy.
 - A user is a name; `'app'@'10.%'` and `'app'@'%'` are the same one.

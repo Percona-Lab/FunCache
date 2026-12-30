@@ -569,6 +569,20 @@ fn totals(a: &App) -> Value {
     v
 }
 
+/// The last day if not said otherwise, so that a new problem is not hidden by the months before. None: since the start.
+fn period(a: &App, since: Option<&str>) -> Result<Option<u64>, Fail> {
+    match since {
+        None => Ok(a.history.as_ref().map(|_| report::DAY_MS)),
+        Some("start") => Ok(None),
+        Some(s) => match crate::sql::parse_duration_ms(s).filter(|m| *m > 0) {
+            None => {
+                Err(Fail(StatusCode::BAD_REQUEST, format!("bad duration {s:?}: for example 10m, 1h, 1d, or start")))
+            }
+            ms => Ok(ms),
+        },
+    }
+}
+
 #[derive(Deserialize)]
 struct AskReport {
     since: Option<String>,
@@ -576,12 +590,7 @@ struct AskReport {
     format: String,
 }
 async fn show_report(One(a): One, Query(q): Query<AskReport>) -> Result<Response, Fail> {
-    let since = match q.since.as_deref().map(|s| crate::sql::parse_duration_ms(s).filter(|m| *m > 0).ok_or(s)) {
-        Some(Err(s)) => return Err(Fail(StatusCode::BAD_REQUEST, format!("bad duration {s:?}"))),
-        Some(Ok(ms)) => Some(ms),
-        None => None,
-    };
-    let r = report::build(&a, since)?;
+    let r = report::build(&a, period(&a, q.since.as_deref())?)?;
     Ok(if q.format == "text" { r.text().into_response() } else { Json(r).into_response() })
 }
 
@@ -591,14 +600,15 @@ struct Ask {
     /// load (time on the server), calls, repeat, hits, saved, refresh
     sort: String,
     limit: usize,
-    /// Add up all proxies.
+    /// Add up all proxies, since their start.
     all_nodes: bool,
+    since: Option<String>,
     /// In the text or the id.
     search: String,
 }
 impl Default for Ask {
     fn default() -> Self {
-        Ask { sort: "load".into(), limit: 50, all_nodes: false, search: String::new() }
+        Ask { sort: "load".into(), limit: 50, all_nodes: false, since: None, search: String::new() }
     }
 }
 
@@ -635,8 +645,15 @@ fn row_report(r: Row, a: &App) -> Report {
 }
 
 async fn queries(One(a): One, Query(q): Query<Ask>) -> Out {
-    let mut rows: Vec<Row> = a.reg.digests.iter().map(|d| d.row()).collect();
-    if let Some(s) = a.state.as_ref().filter(|_| q.all_nodes) {
+    let shared = a.state.as_ref().filter(|_| q.all_nodes);
+    if shared.is_some() && q.since.as_ref().is_some_and(|s| s != "start") {
+        return Err(Fail(StatusCode::BAD_REQUEST, "with all proxies only since=start: they share their totals".into()));
+    }
+    let mut rows = match shared {
+        Some(_) => vec![],
+        None => report::rows(&a, period(&a, q.since.as_deref())?)?.1,
+    };
+    if let Some(s) = shared {
         // This node's own numbers were published too, slightly older; the published ones are used for all.
         let mut m: HashMap<String, Row> = HashMap::new();
         for r in s.node_stats().await?.iter().filter_map(|b| serde_json::from_slice::<Row>(b).ok()) {
@@ -1126,9 +1143,8 @@ fn metrics_of(a: &App, p: &mut Page) {
     p.count("pool_reused_total", "Logins that used a pooled connection.", t.pool_reused);
     p.one("query_patterns", "gauge", "Query patterns seen.", a.reg.digests.len() as f64);
 
-    let mut users: Vec<_> = a.tenants.all.iter().map(|t| (t.usage(), t.clone())).collect();
-    users.sort_by_key(|(u, _)| std::cmp::Reverse(u.units));
-    users.truncate(a.cfg.stats.metrics_users);
+    let users = a.tenants.all.iter().map(|t| (t.usage(), t.clone()));
+    let users = stats::busiest(users, a.cfg.stats.metrics_users, |(u, t)| (&t.recent, u.units));
     if !users.is_empty() {
         type Get = fn(&UsageCounts, &Tenant) -> f64;
         let each: [(&str, &str, &str, Get); 20] = [
@@ -1188,23 +1204,20 @@ fn metrics_of(a: &App, p: &mut Page) {
             p.head(
                 &name,
                 kind,
-                &format!("By user, for the {} with the most request units. {help}", a.cfg.stats.metrics_users),
+                &format!("By user, for the {} with the most request units lately. {help}", a.cfg.stats.metrics_users),
             );
             users.iter().for_each(|(u, t)| p.line(&name, &[("user", &t.name)], get(u, t)));
         }
     }
 
-    let mut rows: Vec<Row> = match a.cfg.stats.metrics_queries {
-        0 => vec![],
-        _ => a.reg.digests.iter().map(|d| d.row()).collect(),
-    };
-    rows.sort_by_key(|r| std::cmp::Reverse(r.c.backend_us + r.c.saved_us));
-    rows.truncate(a.cfg.stats.metrics_queries);
+    let all = a.reg.digests.iter().map(|d| d.clone());
+    let rows = stats::busiest(all, a.cfg.stats.metrics_queries, |d| (&d.recent, d.load_us()));
+    let rows: Vec<Row> = rows.iter().map(|d| d.row()).collect();
     if !rows.is_empty() {
         p.head(
             "query_info",
             "gauge",
-            "Text of the query patterns with the most database time, with and without the cache.",
+            "Text of the query patterns with the most database time lately, with and without the cache.",
         );
         rows.iter().for_each(|r| {
             let text: String = r.text.chars().take(200).collect();

@@ -27,7 +27,7 @@ struct Slice {
 const KEEP: usize = 100;
 const MINUTES: usize = 60;
 const LONG_MS: u64 = 600_000;
-const DAY_MS: u64 = 86_400_000;
+pub const DAY_MS: u64 = 86_400_000;
 
 impl Slice {
     fn add(&mut self, o: &Slice) {
@@ -340,10 +340,11 @@ fn line(r: &Row) -> Line {
     }
 }
 
-pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
+/// All counters of a period, and the patterns seen in it.
+fn slice(a: &App, since_ms: Option<u64>) -> Result<Slice> {
     let now = live(&a.reg);
     let to = now.to;
-    let s = match (since_ms, &a.history) {
+    Ok(match (since_ms, &a.history) {
         // Longer ago than the start: everything.
         (Some(n), _) if to.saturating_sub(n) <= a.started => Slice { from: a.started, ..now },
         (Some(_), None) => bail!("only available with stats.history = true"),
@@ -353,13 +354,24 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
             s
         }
         (None, _) => Slice { from: a.started, ..now },
-    };
-    let rows: Vec<Row> = s
-        .queries
+    })
+}
+/// The query patterns of a period, and when it began.
+pub fn rows(a: &App, since_ms: Option<u64>) -> Result<(u64, Vec<Row>)> {
+    let s = slice(a, since_ms)?;
+    Ok((s.from, rows_of(a, &s)))
+}
+fn rows_of(a: &App, s: &Slice) -> Vec<Row> {
+    s.queries
         .iter()
         .filter_map(|(id, c)| Some(Row { c: *c, ..a.reg.digests.get(id)?.row() }))
         .filter(|r| r.c.calls > 0 || r.c.refresh > 0)
-        .collect();
+        .collect()
+}
+
+pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
+    let s = slice(a, since_ms)?;
+    let rows = rows_of(a, &s);
     let max = a.quota.load().shared_size.map_or(a.cfg.fdb.max_size.0, |q| q.0.min(a.cfg.fdb.max_size.0));
     let shared = a.shared.as_ref().map(|x| (!x.down.load(Relaxed), x.bytes.load(Relaxed), max));
     let t = a.reg.stripes.totals();

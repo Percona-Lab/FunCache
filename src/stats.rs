@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell as StdCell;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -365,6 +365,46 @@ pub struct Digest {
     pub run_us: Avg,
     /// Which part of the lookups in the shared cache found a result lately.
     pub found: Avg,
+    /// Database time, with and without the cache.
+    pub recent: Recent,
+}
+
+/// How much a pattern or user has done lately: older amounts count less and less. Counters since the start would
+/// hide a new query behind those that have run for months.
+#[derive(Default)]
+pub struct Recent {
+    /// The counter at the last tick.
+    then: AtomicU64,
+    /// Bits of a f64.
+    sum: AtomicU64,
+    shown: AtomicBool,
+}
+impl Recent {
+    /// `keep`: the part of the older sum that still counts.
+    pub fn tick(&self, total: u64, keep: f64) {
+        let old = f64::from_bits(self.sum.load(Relaxed));
+        let new = total.saturating_sub(self.then.swap(total, Relaxed));
+        self.sum.store((old * keep + new as f64).to_bits(), Relaxed);
+    }
+    fn now(&self, total: u64) -> f64 {
+        f64::from_bits(self.sum.load(Relaxed)) + total.saturating_sub(self.then.load(Relaxed)) as f64
+    }
+}
+/// The `n` with the most to do lately. `of` has their counter. Those who were among them count double, so that similar
+/// ones do not take turns, which would leave gaps in the metrics.
+pub fn busiest<T>(all: impl Iterator<Item = T>, n: usize, of: impl Fn(&T) -> (&Recent, u64)) -> Vec<T> {
+    if n == 0 {
+        return vec![];
+    }
+    let rank = |x: &T| {
+        let (r, total) = of(x);
+        r.now(total) * if r.shown.load(Relaxed) { 2.0 } else { 1.0 }
+    };
+    let mut v: Vec<(f64, T)> = all.map(|x| (rank(&x), x)).collect();
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    v.iter().enumerate().for_each(|(i, (_, x))| of(x).0.shown.store(i < n, Relaxed));
+    v.truncate(n);
+    v.into_iter().map(|x| x.1).collect()
 }
 
 /// The TTLs that are tried on samples of the queries.
@@ -385,12 +425,17 @@ impl Digest {
             ttl_ms: AtomicU64::new(0),
             run_us: Avg::default(),
             found: Avg::starting_at(1.0),
+            recent: Default::default(),
         }
     }
     pub fn rarely_cacheable(&self) -> bool {
         self.not_cacheable.load(Relaxed) >= 3
     }
 
+    /// What `recent` is about.
+    pub fn load_us(&self) -> u64 {
+        self.c.backend_us.load(Relaxed) + self.c.saved_us.load(Relaxed)
+    }
     pub fn row(&self) -> Row {
         Row {
             id: self.id_text.clone(),
@@ -577,5 +622,33 @@ mod tests {
         assert_eq!((c.sampled, c.would_hit), (20, [0, 16, 19, 19]));
         assert_eq!((c.checked, c.outdated), ([0, 16, 19, 19], [0, 0, 10, 10]));
         assert!(!Registry::new(0).sampled(&d, 8));
+    }
+
+    #[test]
+    fn new_load_is_noticed() {
+        // One has run for months, the other is new and bad.
+        let (old, new, idle) = (Recent::default(), Recent::default(), Recent::default());
+        old.tick(1_000_000_000_000, 1.0);
+        let keep = 0.5f64.powf(10.0 / 600.0);
+        let mut n = [1_000_000_000_000, 0, 0];
+        for _ in 0..6 * 60 * 24 {
+            n[0] += 1_000_000;
+            old.tick(n[0], keep);
+        }
+        let top = |n: [u64; 3], k| -> Vec<usize> {
+            busiest([(0, &old), (1, &new), (2, &idle)].into_iter(), k, |x| (x.1, n[x.0])).iter().map(|x| x.0).collect()
+        };
+        assert_eq!(top(n, 1), [0]);
+        let mut ticks = 0;
+        while top(n, 1) != [1] {
+            n[0] += 1_000_000;
+            n[1] += 5_000_000;
+            old.tick(n[0], keep);
+            new.tick(n[1], keep);
+            ticks += 1;
+        }
+        assert!(ticks < 60, "{ticks} times 10 s");
+        assert_eq!(top(n, 2), [1, 0]);
+        assert!(top(n, 0).is_empty());
     }
 }

@@ -15,7 +15,8 @@ Ways to look at the same numbers:
 | `funcache users` | The same for each user |
 | `funcache servers` | The database servers with role, lag and sessions |
 
-`report` and `queries` have `--json`. `funcache report --since 1h` looks at the last hour only, up to `24h`.
+`report` and `queries` have `--json`. Both look at the last 24 hours; `--since 10m` is better for a problem that has just started, and `--since start` shows
+everything since the proxy started. For times that are over, FunCache keeps the 100 patterns with the most database time of each piece of ten minutes.
 
 ## Reading the report
 
@@ -128,6 +129,7 @@ The counters themselves are always on. The other parts can be switched off:
 timing = true          # response times
 sample = 8             # candidates: follow one statement in 8; 0 = off
 history = true         # report --since
-metrics_queries = 20   # patterns in /metrics; 0 = totals only
+metrics_queries = 100  # patterns in /metrics; 0 = totals only
 metrics_users = 20     # the same for users
+metrics_recent = "10m" # they are chosen by their load lately
 ```

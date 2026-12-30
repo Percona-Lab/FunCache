@@ -3524,7 +3524,7 @@
    },
    "type": "table",
    "title": "Queries with the most database time, with and without the cache",
-   "description": "In the selected time. The id is the one used by the funcache commands. Each proxy reports the queries with the most database time since its start, as many as stats.metrics_queries says; for a query that was among them only for a while, the numbers cover only that time.",
+   "description": "In the selected time. The id is the one used by the funcache commands. Each proxy reports the queries with the most database time lately (stats.metrics_queries, 100 by default). For a query that was among them only for a while, the numbers cover only that time.",
    "targets": [
     {
      "refId": "A",

@@ -185,9 +185,11 @@ sample = 8
 # Keep the numbers of the last 24 hours in memory, up to about 10MB, for "funcache report --since".
 history = true
 # Show this many query patterns one by one in /metrics. 0 = totals only.
-metrics_queries = 20
+metrics_queries = 100
 # The same for users.
 metrics_users = 20
+# Shown are those with the most load lately: what is older than this counts half, what is twice as old a quarter.
+metrics_recent = "10m"
 
 # Several server groups in one proxy, each with its own port, servers, rules, results and statistics. listen, backend,
 # reads, policy, quota, user_quota and user_quotas are then set per group; monitor, invalidation and prefetch can be. Everything else is common.
