@@ -8,6 +8,7 @@ mod app;
 mod binlog;
 mod cache;
 mod config;
+mod dbload;
 mod invalidate;
 mod limiter;
 mod mcp;
@@ -195,22 +196,8 @@ enum Set {
         /// This user; '*' = every user, each on its own. Without it, the group as a whole
         #[arg(long)]
         user: Option<String>,
-        /// Local memory of each proxy, for example 64MB. For a group it is set aside, for a user it is a limit
-        #[arg(long)]
-        local_size: Option<String>,
-        #[arg(long)]
-        shared_size: Option<String>,
-        #[arg(long)]
-        max_connections: Option<String>,
-        /// Per second: what the cache does for them. A small answer from local memory is one unit
-        #[arg(long)]
-        request_units: Option<String>,
-        /// Unused units can be saved, up to what is earned in this many seconds
-        #[arg(long)]
-        burst_seconds: Option<String>,
-        /// The most per second while there are savings
-        #[arg(long)]
-        burst_request_units: Option<String>,
+        #[command(flatten)]
+        limits: Box<Limits>,
     },
     /// Cache a query pattern
     Query {
@@ -223,6 +210,51 @@ enum Set {
         #[arg(long)]
         prefetch: Option<bool>,
     },
+}
+
+/// A number or text; "default" = as configured.
+#[derive(clap::Args, serde::Serialize)]
+struct Limits {
+    /// Local memory of each proxy, for example 64MB. For a group it is set aside, for a user it is a limit
+    #[arg(long)]
+    local_size: Option<String>,
+    #[arg(long)]
+    shared_size: Option<String>,
+    #[arg(long)]
+    max_connections: Option<String>,
+    /// Per second: what the cache does for them. A small answer from local memory is one unit
+    #[arg(long)]
+    request_units: Option<String>,
+    /// Unused units can be saved, up to what is earned in this many seconds
+    #[arg(long)]
+    burst_seconds: Option<String>,
+    /// The most per second while there are savings
+    #[arg(long)]
+    burst_request_units: Option<String>,
+    /// Database: queries at the same time
+    #[arg(long)]
+    database_running: Option<String>,
+    /// Database: queries per second
+    #[arg(long)]
+    database_queries: Option<String>,
+    /// Database: seconds of run time per second; 0.5 = half a query at any time, on average
+    #[arg(long)]
+    database_time: Option<String>,
+    /// The most database queries per second while there are savings
+    #[arg(long)]
+    burst_database_queries: Option<String>,
+    /// The most database time per second while there are savings
+    #[arg(long)]
+    burst_database_time: Option<String>,
+    /// Longest run time of one query, for example 30s. MySQL ends only SELECT, MariaDB every statement
+    #[arg(long)]
+    database_timeout: Option<String>,
+    /// How long queries wait for these limits before they fail, for example 10s; 0 = as long as it takes
+    #[arg(long)]
+    database_wait: Option<String>,
+    /// true: do not enforce the database limits, only count what they would do
+    #[arg(long)]
+    database_trial: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -467,31 +499,24 @@ fn ctl(cli: &Cli) -> Result<()> {
                 &format!("/v1/rules/tables/{}", enc(name)),
                 Some(json!({ "ttl": ttl, "min_ttl": min_ttl, "hard": hard })),
             ),
-            Set::Quota {
-                user,
-                local_size,
-                shared_size,
-                max_connections,
-                request_units,
-                burst_seconds,
-                burst_request_units,
-            } => {
+            Set::Quota { user, limits } => {
                 let mut b = serde_json::Map::new();
-                for (k, v, number) in [
-                    ("local_size", local_size, false),
-                    ("shared_size", shared_size, false),
-                    ("max_connections", max_connections, true),
-                    ("request_units", request_units, true),
-                    ("burst_seconds", burst_seconds, true),
-                    ("burst_request_units", burst_request_units, true),
-                ] {
-                    let Some(v) = v else { continue };
-                    let v = match v.as_str() {
+                let Value::Object(all) = serde_json::to_value(limits)? else { unreachable!() };
+                for (k, v) in all {
+                    let Some(v) = v.as_str() else { continue };
+                    let text = ["local_size", "shared_size", "database_timeout", "database_wait"].contains(&k.as_str());
+                    let v = match v {
                         "default" => Value::Null,
-                        v if number => json!(v.parse::<u64>().with_context(|| format!("{k}: not a number: {v}"))?),
-                        v => json!(v),
+                        v if text => json!(v),
+                        // A number, or true and false.
+                        v => serde_json::from_str::<Value>(v)
+                            .ok()
+                            .filter(|x| {
+                                x.is_number() && k != "database_trial" || x.is_boolean() && k == "database_trial"
+                            })
+                            .with_context(|| format!("{k}: not possible: {v}"))?,
                     };
-                    b.insert(k.into(), v);
+                    b.insert(k, v);
                 }
                 anyhow::ensure!(!b.is_empty(), "say which limit to change, see --help");
                 call("PATCH", &quota_of(user), Some(Value::Object(b)))

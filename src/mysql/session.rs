@@ -5,6 +5,7 @@ use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, ex
 use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, exact, wait};
+use crate::dbload::{Held, Late, Waited};
 use crate::invalidate::Old;
 use crate::limiter::Work;
 use crate::policy::{Grant, InTransaction, Mins, No, Policy, qualify};
@@ -87,6 +88,8 @@ struct Session {
     _member: Member,
     /// Taken from the limits for the current query, before its cost is known.
     guess: u64,
+    /// What the current query holds of the limits of the database, for the user and the group.
+    held: Vec<Held>,
     registered: bool,
     /// For statistics: where the current answer came from, and why it could not come from the cache.
     source: Option<Source>,
@@ -421,6 +424,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
         _member: member,
         seat,
         guess: 0,
+        held: vec![],
         registered: false,
         source: None,
         why: None,
@@ -462,6 +466,7 @@ struct Request<'a> {
     directive: Option<Directive>,
     plan: Plan,
     cmd: Cmd,
+    since: Instant,
 }
 
 impl Session {
@@ -490,6 +495,7 @@ impl Session {
                     self.handle.idle_since.store(0, Relaxed);
                     if let Some(behind) = self.behind_ms().filter(|_| job.spec.ctx.id == self.ctx && idle) {
                         // On error the connection is in an unknown state, so the session ends.
+                        self.back.limit_time(self.app.db_timeout(&self.seat.0)).await?;
                         let mut x = rerun(&mut self.back, &job.spec, self.app.cfg.cache.max_result.0 as usize).await?;
                         x.behind_ms = behind;
                         let _ = job.reply.send(x);
@@ -537,10 +543,9 @@ impl Session {
                 0xfa => {
                     // MariaDB bulk execute: a write to the statement's tables.
                     let id = p.get(1..5).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-                    let fx = self.stmts.get(&id).map(|s| s.effects.clone()).unwrap_or(vec![Effect::Write(None)]);
-                    let x = self.pass(&f, Expect::Result).await?;
-                    self.apply(fx, &x);
-                    Ok(())
+                    let known = self.stmts.get(&id).map(|s| (s.effects.clone(), Some(s.digest.clone())));
+                    let (fx, d) = known.unwrap_or((vec![Effect::Write(None)], None));
+                    self.write(&f, d, fx, true).await
                 }
                 _ => self.pass(&f, Expect::Result).await.map(drop),
             };
@@ -623,6 +628,14 @@ impl Session {
             match e {
                 Effect::Set { vars, opaque } => {
                     self.opaque |= opaque;
+                    if opaque
+                        || vars
+                            .iter()
+                            .any(|v| v.name.contains("max_execution_time") || v.name.contains("max_statement_time"))
+                    {
+                        // Set ours again before the next query.
+                        self.back.limit_ms = 0;
+                    }
                     for v in vars {
                         self.opaque |= unsafe_charset_name(&v.sql);
                         if v.name == "names" {
@@ -742,7 +755,9 @@ impl Session {
         }
     }
 
+    /// After a reset of the session or another login.
     fn clear_state(&mut self) {
+        self.back.limit_ms = 0;
         self.set_log.clear();
         self.opaque = false;
         self.locked = false;
@@ -851,17 +866,90 @@ impl Session {
                 f = frame(0, s.as_bytes());
             }
         }
-        self.wait_to_write(&d, &fx).await;
-        let x = self.pass(&f, Expect::Result).await?;
-        self.ran(&d, &x);
+        let begins = sql::begins(&q, &sc);
+        self.write(&f, Some(d), fx, begins).await
+    }
+
+    /// Anything but SELECT. SET, COMMIT, KILL and the like never wait.
+    async fn write(&mut self, f: &Bytes, d: Option<Arc<Digest>>, fx: Vec<Effect>, wait: bool) -> Result<()> {
+        if wait || fx.iter().any(|e| matches!(e, Effect::Write(_) | Effect::TempTable(_) | Effect::Opaque)) {
+            if let Some(d) = &d {
+                self.wait_for_units(d).await;
+            }
+            if !self.enter_database(f, d.as_deref(), Instant::now()).await? {
+                return Ok(());
+            }
+        }
+        let x = self.pass(f, Expect::Result).await?;
+        if let Some(d) = d {
+            self.ran(&d, &x);
+        }
         self.apply(fx, &x);
         Ok(())
     }
 
-    /// SET, COMMIT, KILL and the like never wait.
-    async fn wait_to_write(&mut self, d: &Digest, fx: &[Effect]) {
-        if fx.iter().any(|e| matches!(e, Effect::Write(_) | Effect::Opaque)) {
-            self.wait_for_units(d).await;
+    /// Before a query runs on the database: wait until the limits of the user and the group allow it.
+    /// false = they did not in time, and the client has got an error.
+    async fn enter_database(&mut self, f: &Bytes, d: Option<&Digest>, since: Instant) -> Result<bool> {
+        let app = self.app.clone();
+        let tenant = self.seat.0.clone();
+        // Not between a statement and the question what it did.
+        if d.is_none_or(|d| d.shape.block != Some(Block::SessionFunction)) {
+            self.back.limit_time(app.db_timeout(&tenant)).await?;
+        }
+        if !tenant.db.on() && !app.db.on() {
+            return Ok(true);
+        }
+        // Others may be waiting for this session.
+        let free = self.locked || self.status & status::IN_TRANS != 0;
+        let c = d.map(|d| &d.c);
+        let guess = c.and_then(|c| c.backend_us.load(Relaxed).checked_div(c.backend_calls.load(Relaxed))).unwrap_or(0);
+        let mut wait = std::pin::pin!(async {
+            let (mut held, mut all) = (vec![], Waited::default());
+            for (l, who) in [(&tenant.db, "user"), (&app.db, "server group")] {
+                if l.on() {
+                    let (h, w) = l.enter(since, guess, free).await.map_err(|e| (e, who))?;
+                    held.push(h);
+                    all = Waited { time: all.time + w.time, would: all.would || w.would };
+                }
+            }
+            Ok::<_, (Late, &str)>((held, all))
+        });
+        // Do not run it for a client that has gone meanwhile.
+        let mut watch = true;
+        let r = loop {
+            tokio::select! {
+                biased;
+                r = &mut wait => break r,
+                n = self.client.fill(), if watch => {
+                    anyhow::ensure!(n? > 0, "client connection lost");
+                    watch = false;
+                }
+            }
+        };
+        let (t, u) = (app.reg.t(), tenant.u());
+        let us = match &r {
+            Ok((_, w)) => w.time.as_micros() as u64,
+            Err(_) => since.elapsed().as_micros() as u64,
+        };
+        if us > 0 {
+            [&t.db_waited, &u.db_waited].into_iter().for_each(inc);
+            [&t.db_waited_us, &u.db_waited_us].into_iter().for_each(|c| add(c, us));
+        }
+        match r {
+            Ok((held, w)) => {
+                [&t.db_would_wait, &u.db_would_wait].into_iter().for_each(|c| add(c, w.would as u64));
+                self.held = held;
+                Ok(true)
+            }
+            Err((Late(why), who)) => {
+                [&t.db_refused, &u.db_refused].into_iter().for_each(inc);
+                self.source = None;
+                let name = if who == "user" { &tenant.name } else { &app.cfg.cluster };
+                let m = format!("{who} '{name}': {why} (FunCache)");
+                self.client.send(&error(f[3].wrapping_add(1), 1226, "42000", &m)).await?;
+                Ok(false)
+            }
         }
     }
 
@@ -934,11 +1022,7 @@ impl Session {
         }
         let fx = st.effects.clone();
         self.count(&d, Err(No::Block(d.shape.block.unwrap_or(Block::NotSelect))));
-        self.wait_to_write(&d, &fx).await;
-        let x = self.pass(&f, Expect::Result).await?;
-        self.ran(&d, &x);
-        self.apply(fx, &x);
-        Ok(())
+        self.write(&f, Some(d), fx, false).await
     }
 
     fn count(&mut self, d: &Digest, r: Result<(), No>) {
@@ -992,7 +1076,8 @@ impl Session {
         // At least an answer from memory, as large as others of this pattern. The rest is settled at the end.
         let bytes = d.c.bytes.load(Relaxed).checked_div(d.c.backend_calls.load(Relaxed)).unwrap_or(0);
         let guess = Work::Local.cost(bytes);
-        let waited = mine.take(guess).await + group.take(guess).await;
+        let waited =
+            [mine.take(guess, None).await, group.take(guess, None).await].into_iter().flatten().sum::<Duration>();
         self.guess = guess;
         // Less than that is not a limit, only the time to ask FoundationDB.
         if waited >= Duration::from_millis(10) {
@@ -1011,6 +1096,12 @@ impl Session {
 
     /// The server ran a query for the client.
     fn ran(&mut self, d: &Digest, x: &Exec) {
+        self.held.drain(..).for_each(|h| h.done(x.us));
+        if self.back.limit_ms > 0 && matches!(x.error, Some(3024 | 1969)) {
+            [&self.app.reg.t().db_timed_out, &self.seat.0.u().db_timed_out].into_iter().for_each(inc);
+        } else if self.seat.0.db.overran(x.us) || self.app.db.overran(x.us) {
+            [&self.app.reg.t().db_overran, &self.seat.0.u().db_overran].into_iter().for_each(inc);
+        }
         self.charge(if self.why.is_some() { Work::Pass } else { Work::Fill }, x.bytes);
         self.app.reg.backend(d, x.us, x.bytes, x.error.is_some());
         let t = self.app.reg.t();
@@ -1117,14 +1208,18 @@ impl Session {
         let ok = plan.grant.map(drop).and_then(|_| self.allowed(d));
         self.count(d, ok);
         self.wait_for_units(d).await;
+        let since = Instant::now();
         if ok.is_err() || len3(f) == 0xff_ffff {
-            return self.direct(f, key, d).await;
+            return self.direct(f, key, d, since).await;
         }
-        self.cached(Request { frame: f, key, digest: d, directive, plan, cmd }).await
+        self.cached(Request { frame: f, key, digest: d, directive, plan, cmd, since }).await
     }
 
     /// Run on the server without storing the result.
-    async fn direct(&mut self, f: &Bytes, key: Key, d: &Digest) -> Result<()> {
+    async fn direct(&mut self, f: &Bytes, key: Key, d: &Digest, since: Instant) -> Result<()> {
+        if !self.enter_database(f, Some(d), since).await? {
+            return Ok(());
+        }
         let hash = d.shape.block.is_none() && self.app.reg.sampled(d, key);
         let x = self.pass_with(f, Expect::Result, Want { hash, ..Default::default() }).await?;
         self.ran(d, &x);
@@ -1148,11 +1243,12 @@ impl Session {
     async fn cached(&mut self, r: Request<'_>) -> Result<()> {
         let app = self.app.clone();
         let local = app.local();
-        let Ok(grant) = r.plan.grant else { return self.direct(r.frame, r.key, r.digest).await };
+        let Ok(grant) = r.plan.grant else { return self.direct(r.frame, r.key, r.digest, r.since).await };
         self.register();
         let floor =
             if r.directive.is_some_and(|d| d.refresh) { now_ms() } else { self.floor(r.digest, &r.plan.tables) };
         let deadline = Instant::now() + app.cfg.cache.coalesce_timeout.get();
+        let alone = self.policy.group(&self.login.user).is_none();
         // Inside a transaction the result may come from an old snapshot, which must not be given to others.
         let may_fill = self.status & status::IN_TRANS == 0;
         // The rules may allow a shorter age now than when the result was stored.
@@ -1236,6 +1332,10 @@ impl Session {
             add(&app.reg.t().early_miss, early as u64);
             let why = old.lock().take();
             self.count_old(r.digest, tables, why);
+            // Those who want the same result meanwhile wait for this one.
+            if !self.enter_database(r.frame, Some(r.digest), r.since).await? {
+                return Ok(());
+            }
             let started = now_ms();
             let created = started - behind;
             let from = (created, changes.position(created, behind));
@@ -1269,6 +1369,10 @@ impl Session {
                             l.store(e.s.clone(), e.spec.ctx.tenant.clone());
                         }
                     }
+                    // Too long for this user, and nobody else can wait for it: the others would run into the same limit.
+                    (None, Some(3024 | 1969), Some(w)) if self.back.limit_ms > 0 && alone => {
+                        flight.finish(Outcome::Error(w));
+                    }
                     // Interrupted by KILL or a time limit: says nothing about the query itself.
                     (None, Some(1317 | 3024 | 1969 | 1927), _) => flight.finish(Outcome::Abandoned),
                     (None, Some(_), Some(w)) => flight.finish(Outcome::Error(w)),
@@ -1292,7 +1396,7 @@ impl Session {
             Some(g) => tokio::time::timeout(Duration::from_secs(5), g.acquire_owned()).await.ok(),
             None => None,
         };
-        self.direct(r.frame, r.key, r.digest).await
+        self.direct(r.frame, r.key, r.digest, r.since).await
     }
 }
 

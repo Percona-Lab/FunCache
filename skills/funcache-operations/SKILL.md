@@ -53,6 +53,16 @@ FunCache follows the primary. It never promotes a server: something else must do
 
 Details, limits and a list of checks for a real project: `docs/invalidation.md`, or the MCP resource `funcache://docs/invalidation`.
 
+## Keep a tenant from overloading the database
+
+1. See what is normal: `funcache users`, `funcache usage --users --since 7d`.
+2. Try first: `funcache set quota --user reports --database-running 2 --database-timeout 1m --database-trial true`, and look at *would wait* and *ran too long* in `funcache users`
+   after a typical period.
+3. Then `--database-trial false`. Queries wait for up to `database_wait` (10 s) and then fail with error 1226.
+
+Start with `database_running`. `database_time` alone can hit the victims of a slow server. On MySQL, `database_timeout` ends only `SELECT`. All of them are described in
+`docs/server-groups.md`, or the MCP resource `funcache://docs/server-groups`.
+
 ## Protect the admin interface
 
 It listens on 127.0.0.1:3380 only. For any other address a token is required:

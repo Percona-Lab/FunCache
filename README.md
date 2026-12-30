@@ -25,6 +25,8 @@ proxies share. FoundationDB is optional.
   setting nothing but a monitoring account. The lag of a replica counts as part of a result's age.
 - **Serves many databases** with one set of proxies: a port, rules, optional quotas and usage figures for each server group,
   or for each user of a shared server.
+- **Protects the database** from single users or applications: limits for queries at the same time, database time and run time, which
+  [MySQL does not have by itself](docs/server-groups.md#limits-of-the-database). Off by default, with a trial mode.
 - **Works with AI assistants**: a built-in [MCP server](docs/mcp.md) to look at the cache and change it, and skills that teach them to use it
   in your code.
 - **Handles many connections**: tested with [100,000 clients](docs/connections.md) at 12 KB each. The server has to carry them too.

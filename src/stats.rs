@@ -165,6 +165,14 @@ counters!(
         /// Queries that waited for request units.
         waited: AtomicU64,
         waited_us: AtomicU64,
+        /// The limits of the database: queries that waited, that failed after waiting too long, that the server ended
+        /// because of `database_timeout`; that would have waited (`database_trial`), or ran longer than allowed.
+        db_waited: AtomicU64,
+        db_waited_us: AtomicU64,
+        db_refused: AtomicU64,
+        db_timed_out: AtomicU64,
+        db_would_wait: AtomicU64,
+        db_overran: AtomicU64,
         /// In the local cache now, for this group. Results still being sent to a client are included.
         local_entries: AtomicU64,
         local_bytes: AtomicU64,

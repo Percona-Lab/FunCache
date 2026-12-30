@@ -174,6 +174,17 @@ background until it is back. Proxies that start during an outage fail, because t
 Times are compared between proxies, so their clocks must be synchronized. A difference shifts the age of shared
 results by the same amount.
 
+## Limits of the database
+
+`dbload.rs`. A query asks for its turn right before it goes to the server, so hits never do. A leader keeps the flight while it waits: whoever wants the same result waits for one turn, not for many.
+This has a price if several users share results: a user without a limit can wait behind one that has reached its own.
+
+- Time and number per second are budgets like request units, with the average run time of the pattern taken in advance and corrected at the end.
+- The proxies divide `database_running` by demand (running and waiting), each calculating the same from what all have announced. Asking FoundationDB before every query would be exact but slower.
+- `database_timeout` uses the settings of the server and not `KILL`, which would need another connection and privilege. The client's own value is kept in the user variable
+  `@funcache_own_limit`, so that setting ours and saving it is one round trip.
+- Lock waits cannot be told apart from work. Processor time by user, from the Performance Schema, would be fairer than run time and has not been tried.
+
 ## Statistics
 
 Counters are kept in 16 sets, and a thread always uses the same one, so that threads do not wait for each other's memory.

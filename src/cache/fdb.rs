@@ -76,7 +76,12 @@ mod stub {
         pub async fn draw(&self, _: &str, _: i64, _: &Rate) -> Result<(Savings, i64)> {
             match *self {}
         }
-        pub async fn connections(&self, _: &str, _: &HashMap<String, u64>) -> Result<HashMap<String, u64>> {
+        pub async fn connections(
+            &self,
+            _: &str,
+            _: &HashMap<String, u64>,
+            _: u64,
+        ) -> Result<Vec<(String, HashMap<String, u64>)>> {
             match *self {}
         }
         pub async fn add_usage(&self, _: &[(&(u32, String), &Used)]) -> Result<()> {
@@ -395,22 +400,28 @@ mod real {
             })
         }
 
-        /// Tell the others how many connections each user has here, and add up theirs.
-        pub async fn connections(&self, node: &str, mine: &HashMap<String, u64>) -> Result<HashMap<String, u64>> {
+        /// Tell the others how many connections each user has here. Returns theirs, by proxy.
+        pub async fn connections(
+            &self,
+            node: &str,
+            mine: &HashMap<String, u64>,
+            valid_ms: u64,
+        ) -> Result<Vec<(String, HashMap<String, u64>)>> {
             let v = serde_json::to_vec(&(now_ms(), mine))?;
             let k = self.k("s/t/", node.as_bytes());
             let rows = retry!(self, tr, {
                 tr.set(&k, &v);
                 self.range(&tr, self.k("s/t/", b""), self.k("s/t0", b""), 0).await
             })?;
-            let mut sum = HashMap::new();
-            for (_, v) in rows.iter().filter(|(x, _)| *x != k) {
+            let start = k.len() - node.len();
+            let mut all = vec![];
+            for (x, v) in rows.iter().filter(|(x, _)| *x != k) {
                 let Ok((at, theirs)) = serde_json::from_slice::<(u64, HashMap<String, u64>)>(v) else { continue };
-                if at + 15_000 > now_ms() {
-                    theirs.into_iter().for_each(|(u, n)| *sum.entry(u).or_default() += n);
+                if at + valid_ms > now_ms() {
+                    all.push((String::from_utf8_lossy(&x[start..]).into_owned(), theirs));
                 }
             }
-            Ok(sum)
+            Ok(all)
         }
 
         fn hour(&self, kind: &str, hour: u32, name: &str) -> Vec<u8> {

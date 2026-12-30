@@ -94,6 +94,10 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_local_cache_bytes`, `funcache_local_cache_max_bytes{cache}` | groups with the same `cache` use the same space, so add up the limit with `sum(max by (instance, cache) (...))` |
 | `funcache_connections_open`, `funcache_connections_max`, `funcache_connections_refused_total` | the limit is the quota of the group, if it has one |
 | `funcache_limit_wait_seconds_total`, `funcache_limit_waits_total` | queries that waited because of a [limit of request units](server-groups.md#request-units) |
+| `funcache_database_limit_waits_total`, `funcache_database_limit_wait_seconds_total`, `funcache_database_limit_refused_total` | queries that waited because of a [limit of the database](server-groups.md#limits-of-the-database), and those that failed after `database_wait` |
+| `funcache_database_timeouts_total`, `funcache_database_overran_total` | ended by the server because of `database_timeout`; ran longer all the same |
+| `funcache_database_would_wait_total` | with `database_trial`: queries that would have waited |
+| `funcache_database_queries_running`, `funcache_database_queries_waiting`, `funcache_database_limit_*` | now, and the limits of the group |
 | `funcache_request_units_total`, `funcache_request_units_limit`, `funcache_request_units_saved_up` | what the cache does for the group, its limit, and what is left for bursts |
 | `funcache_user_*{user}` | units, load, savings, memory, storage, connections and waiting times of the busiest users |
 | `funcache_query_*{query}` | the query patterns with the most database time; `funcache_query_info` has their text |

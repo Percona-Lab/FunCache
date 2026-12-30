@@ -4,8 +4,9 @@ use crate::cache::fdb::{Fdb, Got};
 use crate::cache::{Key, Local, Spec, Stored};
 use crate::config::Config;
 use crate::config::Quota;
+use crate::dbload::DbLimits;
 use crate::invalidate::Changes;
-use crate::limiter::{Limiter, Work};
+use crate::limiter::{Limiter, Rate, Work};
 use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
 use crate::policy::{Change, Policy, Rules};
@@ -147,6 +148,7 @@ pub struct App {
     pub tenants: Tenants,
     /// Of the whole group.
     pub limit: Arc<Limiter>,
+    pub db: Arc<DbLimits>,
     /// Connections of the group to other proxies.
     pub elsewhere: AtomicU64,
     pub ledger: Ledger,
@@ -191,7 +193,8 @@ impl App {
             local: ArcSwap::new(common.local.clone()),
             quota: Default::default(),
             tenants: Tenants::new(&cfg, state.clone()),
-            limit: Limiter::new("g", state.clone(), &cfg.quota),
+            limit: Limiter::new("g", state.clone(), Rate::units(&cfg.quota)),
+            db: DbLimits::new("g", state.clone(), &cfg.quota),
             elsewhere: AtomicU64::new(0),
             ledger: Default::default(),
             history: cfg.stats.history.then(Default::default),
@@ -229,7 +232,8 @@ impl App {
     /// New limits for the whole group, which apply at once.
     fn set_quota(&self, q: Quota) {
         let old = self.quota.swap(Arc::new(q.clone()));
-        self.limit.set(&q);
+        self.limit.set(Rate::units(&q));
+        self.db.set(&q);
         if old.local_size == q.local_size {
             return;
         }
@@ -260,6 +264,11 @@ impl App {
         self.limit.settle(guess, cost);
         add(&tenant.u().units, cost);
         tenant.limit.settle(guess, cost);
+    }
+
+    /// The longest run time of a query for a user, in ms: the shorter limit of user and group. 0 = none.
+    pub fn db_timeout(&self, tenant: &Tenant) -> u64 {
+        [self.db.timeout(), tenant.db.timeout()].into_iter().flatten().min().unwrap_or(0)
     }
 
     /// Is there room for another result in the shared tier? What this proxy stored since the last look at the real
@@ -410,9 +419,14 @@ impl App {
         let Some(s) = &self.state else { return Ok(()) };
         let mut mine = self.tenants.connections();
         mine.insert(String::new(), self.reg.open.load(Relaxed));
-        let others = s.connections(&self.node, &mine).await?;
-        self.elsewhere.store(others.get("").copied().unwrap_or(0), Relaxed);
-        self.tenants.set_elsewhere(&others);
+        mine.extend(self.tenants.demand());
+        if self.db.slots.on() {
+            mine.insert(crate::dbload::DEMAND.into(), self.db.slots.demand());
+        }
+        let others = s.connections(&self.node, &mine, 6 * self.cfg.fdb.exchange_interval.0).await?;
+        self.elsewhere.store(others.iter().filter_map(|(_, n)| n.get("")).sum(), Relaxed);
+        self.db.slots.set_elsewhere(&self.node, &others, "");
+        self.tenants.set_elsewhere(&self.node, &others);
         Ok(())
     }
 
@@ -659,7 +673,7 @@ pub fn start_tasks(app: &Arc<App>) {
             if i == 0 {
                 a.account().await;
             }
-            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            tokio::time::sleep(a.cfg.fdb.exchange_interval.get()).await;
         }
     });
     if app.history.is_some() {

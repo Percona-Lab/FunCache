@@ -2,6 +2,7 @@
 
 use crate::app::{App, NodeInfo};
 use crate::config::{Mcp, Quota};
+use crate::dbload::DbLimits;
 use crate::limiter::Limiter;
 use crate::mcp::{self, Access};
 use crate::policy::{Change, InTransaction, No, QueryRule, Source, TableRule, UserRule};
@@ -240,6 +241,7 @@ async fn groups(State(all): S, uri: Uri) -> Out {
             "server_group": a.cfg.cluster,
             "suspended": quota.suspended == Some(true),
             "limit": limit_of(&a.limit),
+            "database": database_of(&a.db, [t.db_waited, t.db_waited_us, t.db_refused, t.db_timed_out, t.db_would_wait, t.db_overran]),
             "waited": t.waited,
             "waited_ms": t.waited_us / 1000,
             "request_units": t.units / 1000,
@@ -265,6 +267,33 @@ async fn groups(State(all): S, uri: Uri) -> Out {
         })
     };
     Ok(Json(chosen(&all, &uri)?.iter().map(one).collect()))
+}
+
+/// Limits of the database, and what they did. The limits are null if there are none.
+fn database_of(l: &DbLimits, waited: [u64; 6]) -> Value {
+    let q = l.quota.load();
+    let [waits, us, refused, timed_out, would_wait, overran] = waited;
+    let timeout = q.database_timeout.map(|t| t.0);
+    let limits = l.on() || timeout.is_some();
+    let (running, waiting) = l.slots.now();
+    json!({
+        "limits": limits.then(|| json!({
+            "running": q.database_running,
+            "queries_per_second": q.database_queries,
+            "seconds_per_second": q.database_time,
+            "timeout_ms": timeout,
+            "wait_ms": l.wait_ms(),
+            "trial": q.database_trial == Some(true),
+        })),
+        "running": l.slots.on().then_some(running),
+        "waiting": l.slots.on().then_some(waiting),
+        "waited": waits,
+        "waited_ms": us / 1000,
+        "refused": refused,
+        "timed_out": timed_out,
+        "would_wait": would_wait,
+        "overran": overran,
+    })
 }
 
 /// The limit of request units. null = none.
@@ -339,6 +368,7 @@ async fn users(State(all): S, uri: Uri) -> Out {
             let v = json!({
                 "server_group": a.cfg.cluster,
                 "limit": limit_of(&t.limit),
+                "database": database_of(&t.db, [u.db_waited, u.db_waited_us, u.db_refused, u.db_timed_out, u.db_would_wait, u.db_overran]),
                 "waited": u.waited,
                 "waited_ms": u.waited_us / 1000,
                 "suspended": t.suspended(),
@@ -993,6 +1023,39 @@ fn metrics_of(a: &App, p: &mut Page) {
     }
     p.count("limit_waits_total", "Queries that waited because of a limit of request units.", t.waited);
     p.one("limit_wait_seconds_total", "counter", "How long they waited.", secs(t.waited_us));
+    let q = a.quota.load();
+    for (what, v) in [
+        ("running", q.database_running.map(|n| n as f64)),
+        ("queries_per_second", q.database_queries.map(|n| n as f64)),
+        ("seconds_per_second", q.database_time),
+        ("timeout_seconds", q.database_timeout.map(|t| t.0 as f64 / 1000.0)),
+    ] {
+        if let Some(v) = v {
+            p.one(&format!("database_limit_{what}"), "gauge", "Limit of the server group for the database.", v);
+        }
+    }
+    if a.db.slots.on() {
+        let (running, waiting) = a.db.slots.now();
+        p.one(
+            "database_queries_running",
+            "gauge",
+            "Queries running on the database, with database_running.",
+            running as f64,
+        );
+        p.one(
+            "database_queries_waiting",
+            "gauge",
+            "Queries waiting for their turn, with database_running.",
+            waiting as f64,
+        );
+    }
+    p.count("database_limit_waits_total", "Queries that waited because of a limit of the database.", t.db_waited);
+    p.one("database_limit_wait_seconds_total", "counter", "How long they waited.", secs(t.db_waited_us));
+    p.count("database_limit_refused_total", "Queries that failed after waiting for database_wait.", t.db_refused);
+    p.count("database_timeouts_total", "Queries that the server ended because of database_timeout.", t.db_timed_out);
+    p.count("database_would_wait_total", "With database_trial: queries that would have waited.", t.db_would_wait);
+    let help = "Queries that ran longer than database_timeout, with database_trial or because MySQL ends only SELECT.";
+    p.count("database_overran_total", help, t.db_overran);
     p.count("login_failures_total", "Refused logins.", t.auth_failed);
     p.one("pool_idle_connections", "gauge", "Database connections waiting in the pool.", a.backend.idle_len() as f64);
     let v = a.backend.servers.now();
@@ -1031,7 +1094,7 @@ fn metrics_of(a: &App, p: &mut Page) {
     users.truncate(a.cfg.stats.metrics_users);
     if !users.is_empty() {
         type Get = fn(&UsageCounts, &Tenant) -> f64;
-        let each: [(&str, &str, &str, Get); 14] = [
+        let each: [(&str, &str, &str, Get); 20] = [
             ("queries_total", "counter", "Queries.", |u, _| u.queries as f64),
             ("request_units_total", "counter", "Request units.", |u, _| u.units as f64 / 1000.0),
             ("from_cache_total", "counter", "Queries answered without the database.", |u, _| u.from_cache as f64),
@@ -1057,6 +1120,31 @@ fn metrics_of(a: &App, p: &mut Page) {
                 u.waited as f64
             }),
             ("limit_wait_seconds_total", "counter", "How long they waited.", |u, _| secs(u.waited_us)),
+            (
+                "database_limit_waits_total",
+                "counter",
+                "Queries that waited because of a limit of the database.",
+                |u, _| u.db_waited as f64,
+            ),
+            ("database_limit_wait_seconds_total", "counter", "How long they waited.", |u, _| secs(u.db_waited_us)),
+            (
+                "database_limit_refused_total",
+                "counter",
+                "Queries that failed after waiting for database_wait.",
+                |u, _| u.db_refused as f64,
+            ),
+            (
+                "database_timeouts_total",
+                "counter",
+                "Queries that the server ended because of database_timeout.",
+                |u, _| u.db_timed_out as f64,
+            ),
+            ("database_would_wait_total", "counter", "With database_trial: queries that would have waited.", |u, _| {
+                u.db_would_wait as f64
+            }),
+            ("database_overran_total", "counter", "Queries that ran longer than database_timeout.", |u, _| {
+                u.db_overran as f64
+            }),
         ];
         for (name, kind, help, get) in each {
             let name = format!("user_{name}");

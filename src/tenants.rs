@@ -5,7 +5,8 @@
 use crate::cache::fdb::Fdb;
 use crate::cache::{Entry, Key, Local};
 use crate::config::{Config, Quota};
-use crate::limiter::Limiter;
+use crate::dbload::{DEMAND, DbLimits};
+use crate::limiter::{Limiter, Rate};
 use crate::stats::{inc, stripe};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -33,6 +34,14 @@ crate::stats::counters!(
         /// Queries that waited for request units.
         waited: AtomicU64,
         waited_us: AtomicU64,
+        /// The limits of the database: queries that waited, that failed after waiting too long, that the server ended
+        /// because of `database_timeout`; that would have waited (`database_trial`), or ran longer than allowed.
+        db_waited: AtomicU64,
+        db_waited_us: AtomicU64,
+        db_refused: AtomicU64,
+        db_timed_out: AtomicU64,
+        db_would_wait: AtomicU64,
+        db_overran: AtomicU64,
     }
 );
 
@@ -45,6 +54,7 @@ pub struct Tenant {
     pub name: String,
     pub quota: ArcSwap<Quota>,
     pub limit: Arc<Limiter>,
+    pub db: Arc<DbLimits>,
     usage: [Stripe; 16],
     pub open: AtomicU64,
     /// Connections to other proxies, as of a few seconds ago.
@@ -60,7 +70,8 @@ impl Tenant {
     fn new(name: &str, quota: Quota, state: Option<Arc<Fdb>>) -> Self {
         Tenant {
             name: name.into(),
-            limit: Limiter::new(&format!("u/{name}"), state, &quota),
+            limit: Limiter::new(&format!("u/{name}"), state.clone(), Rate::units(&quota)),
+            db: DbLimits::new(&format!("u/{name}"), state, &quota),
             quota: ArcSwap::from_pointee(quota),
             usage: Default::default(),
             open: AtomicU64::new(0),
@@ -107,7 +118,8 @@ impl Tenant {
 
     /// New limits, which apply at once.
     fn set(&self, q: Quota, local: &Local) {
-        self.limit.set(&q);
+        self.limit.set(Rate::units(&q));
+        self.db.set(&q);
         let old = self.quota.swap(Arc::new(q.clone()));
         let Some(max) = q.local_size else { return };
         let mut held = self.held.lock();
@@ -182,8 +194,17 @@ impl Tenants {
     pub fn connections(&self) -> HashMap<String, u64> {
         self.all.iter().map(|t| (t.name.clone(), t.open.load(Relaxed))).filter(|x| x.1 > 0).collect()
     }
-    pub fn set_elsewhere(&self, n: &HashMap<String, u64>) {
-        self.all.iter().for_each(|t| t.elsewhere.store(n.get(&t.name).copied().unwrap_or(0), Relaxed));
+    /// How many database queries each user with a limit wants to run at the same time.
+    pub fn demand(&self) -> HashMap<String, u64> {
+        let on = self.all.iter().filter(|t| t.db.slots.on());
+        on.map(|t| (format!("{DEMAND}{}", t.name), t.db.slots.demand())).filter(|x| x.1 > 0).collect()
+    }
+    /// What the other proxies have, by proxy.
+    pub fn set_elsewhere(&self, me: &str, others: &[(String, HashMap<String, u64>)]) {
+        for t in &self.all {
+            t.elsewhere.store(others.iter().filter_map(|(_, n)| n.get(&t.name)).sum(), Relaxed);
+            t.db.slots.set_elsewhere(me, others, &t.name);
+        }
     }
 
     /// For a user that the server has let in.
@@ -249,7 +270,10 @@ mod tests {
         t.apply(&Default::default(), &local);
         assert!(t.seat("a").is_ok());
         // Connections to other proxies count.
-        t.set_elsewhere(&[("b".to_string(), 2)].into());
+        t.set_elsewhere(
+            "me",
+            &[("p1".into(), [("b".to_string(), 1)].into()), ("p2".into(), [("b".to_string(), 1)].into())],
+        );
         assert_eq!(t.seat("b").err(), Some(Refused::TooMany));
         // For everybody, except those with a limit of their own.
         t.apply(&toml::from_str("'*' = { max_connections = 1 }").unwrap(), &local);

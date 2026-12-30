@@ -78,7 +78,7 @@ class Proxy:
     def connect(self, user="app", pw="app-pw", db=DB, **kw):
         kw.setdefault("autocommit", True)
         kw.setdefault("ssl_disabled", True)
-        return pymysql.connect(host="127.0.0.1", port=self.port, user=user, password=pw, database=db, read_timeout=15, **kw)
+        return pymysql.connect(host="127.0.0.1", port=self.port, user=user, password=pw, database=db, **{"read_timeout": 15, **kw})
 
     def connector(self, user="app", pw="app-pw", db=DB, **kw):
         kw.setdefault("ssl_disabled", True)
@@ -1775,6 +1775,7 @@ CONFIGS = {
     "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
     **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[user_quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[user_quotas.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},
     **{k: PLAIN + FD for k in ("rates1", "rates2")},
+    **{k: 'cluster = "load"\n' + PLAIN + FD + 'exchange_interval = "200ms"\n' for k in ("load1", "load2")},
     "inv": 'cluster = "inv"\n' + PLAIN + INV, "invfast": PLAIN + INV,
     "invbad": PLAIN + INV.replace("binlog", "nobinlog") + 'fallback_ttl = "1s"\n',
     **{k: 'cluster = "inv12"\n' + PLAIN + FD + INV for k in ("inv1", "inv2")},
@@ -1786,9 +1787,181 @@ CONFIGS = {
 MARIADB = "MariaDB" in one(direct(), "select version()")
 
 
+# ---------------------------------------------------------------- limits of the database
+
+class Load:
+    """A user of its own, with helpers."""
+    def __init__(self, *ps):
+        self.u, self.ps = "db_" + sys._getframe(1).f_code.co_name[:20], ps
+        user(self.u)
+    def at(self, p=None, **k):
+        return (p or self.ps[0]).connect(self.u, self.u + "-pw", **k)
+    def now(self, p=None):
+        return [x for x in json.loads((p or self.ps[0]).ctl("users", "--json")) if x["user"] == self.u][0]["database"]
+    def limit(self, **k):
+        self.at().close()
+        args = [y for a, b in k.items() for y in ("--" + a.replace("_", "-"), str(b))]
+        self.ps[0].ctl("set", "quota", "--user", self.u, *args)
+        for p in self.ps:
+            self.at(p).close()
+            want = {a: {"database_running": "running", "database_queries": "queries_per_second", "database_time": "seconds_per_second"}.get(a) for a in k}
+            until(lambda: self.now(p)["limits"] and all(f is None or self.now(p)["limits"][f] == (k[a] or None) for a, f in want.items())
+                  and ("database_trial" not in k or self.now(p)["limits"]["trial"] == (k["database_trial"] == "true")), "limit known", 5)
+    def running(self, r):
+        return one(r, f"select count(*) from information_schema.processlist where user='{self.u}' and command in ('Query','Execute') and info like '%slow%'")
+
+
+@test("load1", "load2")
+def database_queries_at_once(P, Q):
+    """Over two proxies. Answers from the cache need no turn; those who wait too long get an error and can go on."""
+    L = Load(P, Q); v = table("slowq", rows=1, slow=0.25); r = direct()
+    L.limit(database_running=4)
+    cached = "/* sqlcache: ttl=60s, prefetch=off */ select 'free'"
+    cs = [L.at(p) for p in (P, Q) for _ in range(10)]
+    free = L.at(); one(free, cached)
+    stop, most, lat = time.time() + 5, [], []
+    def go(i):
+        n = 0
+        while time.time() < stop:
+            if i == 20:
+                most.append((time.time(), L.running(r))); t = time.time(); one(free, cached); lat.append(time.time() - t); time.sleep(0.02)
+            else:
+                one(cs[i], f"select u from {v}"); n += 1
+        return n
+    n = sum(parallel(21, go)[:20])
+    late = [x for t, x in most if t > stop - 3.5]
+    assert max(late) <= 4 and sum(late) / len(late) > 3.5, late
+    assert sorted(lat)[len(lat) * 9 // 10] < 0.05, "answers from the cache waited"
+    x = L.now()
+    assert x["waited"] > 10 and x["refused"] == 0 and x["limits"]["wait_ms"] == 10000, x
+    until(lambda: L.now()["running"] == 0 and L.now()["waiting"] == 0, "nothing is left over", 3)
+    # Alone again, a proxy may use the whole limit.
+    time.sleep(1)
+    t = time.time(); parallel(4, lambda i: one(cs[i], f"select u from {v}")); took = time.time() - t
+    assert took < 0.45, took
+    # Too long: an error, after which the connection works. The next in line is not held up by a client that has gone.
+    L.limit(database_running=1, database_wait="100ms")
+    time.sleep(0.5)
+    with cf.ThreadPoolExecutor(3) as ex:
+        a = ex.submit(one, cs[0], f"select u from {v}"); time.sleep(0.05)
+        e = raises(1226, lambda: one(cs[1], f"select u from {v}"))
+        assert f"user '{L.u}'" in str(e) and "limit of 1 database queries at the same time" in str(e), e
+        a.result()
+    one(cs[1], f"select u from {v}")
+    L.limit(database_wait="0")
+    g = L.at(read_timeout=0.1)
+    with cf.ThreadPoolExecutor(3) as ex:
+        a = ex.submit(one, cs[0], f"select u, sleep(0.5) from {v}"); time.sleep(0.05)
+        raises(2013, lambda: q(g, "insert into slowq values (77, 'gone')"))
+        a.result()
+    time.sleep(0.4)
+    eq(one(r, f"select count(*) from {DB}.slowq where id=77"), 0, "ran for a client that has gone")
+    eq(L.now()["running"], 0)
+    # Clients that want the same result need one turn together.
+    s = f"/* sqlcache: ttl=60s, prefetch=off */ select u from {v}"
+    t = time.time(); got = parallel(8, lambda i: one(cs[i], s))
+    assert len(set(got)) == 1 and time.time() - t < 0.8, (got, time.time() - t)
+    assert "Limits of the database" in P.ctl("users") and "0 of 1" in P.ctl("users"), P.ctl("users")
+    m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+    assert re.search(rf'funcache_user_database_limit_waits_total{{db_cluster="load",user="{L.u}"}} [1-9]', m), "metrics"
+
+
+@test("load1", "load2")
+def database_queries_and_time(P, Q):
+    L = Load(P, Q); v = table("slowt", rows=1, slow=0.05)
+    table("dbw")
+    L.limit(database_queries=40, burst_seconds=1)
+    cs = [L.at(p) for p in (P, Q) for _ in range(3)]
+    def rate(seconds, f):
+        end, t = time.time() + seconds, time.time()
+        def go(i):
+            n = 0
+            while time.time() < end:
+                f(cs[i], i, n); n += 1
+            return n
+        return sum(parallel(6, go)), time.time() - t
+    # Reads, writes and prepared statements; both proxies together.
+    n, took = rate(4, lambda c, i, n: one(c, f"select {n}") if i % 2 else q(c, f"update dbw set a='{n}' where id={i + 1}"))
+    want = 40 + 40 * took
+    assert 0.8 * want < n < 1.2 * want + 10, f"{n} queries in {took:.1f} s, expected {want:.0f}"
+    # 0.5 s of database time per second: at 50 ms each, 10 per second.
+    L.limit(database_queries=0, database_time=0.5)
+    n, took = rate(4, lambda c, i, n: one(c, f"select u from {v}"))
+    want = (0.5 + 0.5 * took) / 0.051
+    assert 0.7 * want < n < 1.3 * want + 6, f"{n} queries of 50 ms in {took:.1f} s, expected {want:.0f}"
+    # In a transaction nothing waits, but it counts, and the next one waits before it starts.
+    c = cs[0]
+    q(c, "begin"); t = time.time()
+    for _ in range(12):
+        one(c, f"select u from {v}")
+    assert time.time() - t < 1.0, "waited inside of a transaction"
+    t = time.time(); q(c, "commit"); assert time.time() - t < 0.1, "commit waited"
+    t = time.time(); q(c, "start transaction"); w = time.time() - t; q(c, "rollback")
+    assert w > 0.4, f"the next transaction did not wait: {w}"
+    assert L.now()["refused"] == 0
+
+
+@test("load1")
+def database_timeout(P):
+    """The server ends queries that run too long; a shorter limit of the client stays, and comes back."""
+    L = Load(P); v = table("slowr", rows=2, slow=0.6)
+    var, unit, code = ("max_statement_time", 1, 1969) if MARIADB else ("max_execution_time", 1000, 3024)
+    c = L.at(); have = lambda c: float(one(c, f"select @@{var}")) / unit
+    old = have(c)
+    L.limit(database_timeout="300ms")
+    eq(have(c), 0.3)
+    t = time.time(); raises(code, lambda: one(c, f"select u from {v}")); assert time.time() - t < 0.5
+    raises(code, lambda: one(c, f"/* sqlcache: ttl=60s */ select u from {v}"))
+    k = P.connect(L.u, L.u + "-pw", cursorclass=pymysql.cursors.Cursor)
+    # Many at once share the one error instead of trying one after the other.
+    cs = [L.at() for _ in range(6)]
+    t = time.time(); parallel(6, lambda i: raises(code, lambda: one(cs[i], f"/* sqlcache: ttl=61s */ select u from {v}")))
+    assert time.time() - t < 0.8, time.time() - t
+    pc = P.connector(L.u, L.u + "-pw"); p = pc.cursor(prepared=True)
+    raises(code, lambda: (p.execute(f"select u from {v} where id > ?", (0,)), p.fetchall()))
+    n = L.now(); assert n["timed_out"] >= 4, n
+    # Writes: MariaDB ends them, with MySQL they can only be counted.
+    w = f"insert into slowr select id + 100, a from {v}"
+    if MARIADB:
+        raises(code, lambda: q(c, w))
+    else:
+        q(c, w); eq(L.now()["overran"], n["overran"] + 1)
+    # What the client sets itself.
+    q(c, f"set {var}={0.1 * unit:g}"); eq(have(c), 0.1); one(c, "select 1"); eq(have(c), 0.1)
+    q(c, f"set session {var}={5 * unit}"); one(c, "select 1"); eq(have(c), 0.3)
+    # Nothing in between that changes the answer.
+    d = L.at(); q(d, "update slowr set a='x' where id=1"); eq(one(d, "select row_count()"), 1)
+    # New limits for open sessions, and none again.
+    L.limit(database_timeout="2s")
+    until(lambda: have(c) == 2, "new limit", 5); eq(have(k), 2)
+    P.ctl("set", "quota", "--user", L.u, "--database-timeout", "default")
+    until(lambda: L.now()["limits"] is None, "limit removed", 5)
+    eq((have(c), have(k), have(d)), (5, old, old))
+    L.limit(database_timeout="300ms")
+    x = P.connector(L.u, L.u + "-pw"); y = x.cursor()
+    y.execute("select 1"); y.fetchall(); x.cmd_reset_connection(); y = x.cursor()
+    y.execute(f"select @@{var}"); eq(float(y.fetchall()[0][0]) / unit, 0.3, "after a reset")
+
+
+@test("load1")
+def database_trial(P):
+    """Nothing waits or fails, but it is counted."""
+    L = Load(P); v = table("slowtr", rows=1, slow=0.2)
+    L.limit(database_running=1, database_timeout="100ms", database_wait="1ms", database_trial="true")
+    cs = [L.at() for _ in range(4)]
+    t = time.time(); parallel(4, lambda i: one(cs[i], f"select u from {v}")); assert time.time() - t < 0.45
+    x = L.now()
+    eq((x["would_wait"], x["overran"], x["waited"], x["refused"], x["timed_out"]), (3, 4, 0, 0, 0))
+    assert "would wait" in P.ctl("users") and "trial" in P.ctl("users"), P.ctl("users")
+    r = tool(P, "set_limits", user=L.u, database_time=1, database_trial=False, database_running=None, database_timeout=None)
+    until(lambda: L.now()["limits"]["seconds_per_second"] == 1 and not L.now()["limits"]["trial"], "set by an assistant", 5)
+    code, err = P.ctl("set", "quota", "--user", L.u, "--database-time", "much", ok=False)
+    assert code and "not possible" in err, err
+
+
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "inv1", "inv3")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):

@@ -801,6 +801,16 @@ fn effect(sql: &[u8], toks: &[Tok]) -> Effect {
     }
 }
 
+/// Does this open a transaction? Statements in it do not wait for limits, so this one has to.
+pub fn begins(sql: &[u8], sc: &Scan) -> bool {
+    let w = |i: usize| sc.toks.get(i).map(|t| lower(sql, t)).unwrap_or_default();
+    match w(0).as_str() {
+        "begin" => true,
+        "start" => w(1) == "transaction",
+        _ => false,
+    }
+}
+
 /// The tables that a query reads, with their databases. None = unknown.
 pub fn tables_of(q: &str, db: &str) -> Option<Vec<String>> {
     let sc = scan(q.as_bytes(), false);

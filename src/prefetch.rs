@@ -144,7 +144,8 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
         return Next::LetExpire;
     }
     // Units are short: leave them to queries that someone waits for.
-    if app.limit.exhausted() || spec.ctx.tenant.limit.exhausted() {
+    let tenant = &spec.ctx.tenant;
+    if app.limit.exhausted() || tenant.limit.exhausted() || app.db.exhausted() || tenant.db.exhausted() {
         return Next::LetExpire;
     }
     let local = app.local();
@@ -163,6 +164,11 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
         Acquired::Busy => return Next::Retry,
         Acquired::Run(l) => l,
     };
+    let mut held = vec![];
+    for l in [&tenant.db, &app.db].into_iter().filter(|l| l.on()) {
+        let Some(h) = l.enter_if_free().await else { return Next::Retry };
+        held.push(h);
+    }
     let (created, seq) = (now_ms(), app.changes.position(0, 0));
     let x = match execute(app, spec, e.s.runtime_us).await {
         Ok(Some(x)) => x,
@@ -176,6 +182,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
             return Next::LetExpire;
         }
     };
+    held.into_iter().for_each(|h| h.done(x.us));
     // From a replica: older by its lag.
     let created = created.saturating_sub(x.behind_ms);
     let pos = if x.behind_ms > 0 { app.changes.position(created, x.behind_ms) } else { seq };
@@ -223,6 +230,7 @@ pub fn storable(x: &Exec, (created, pos): (u64, u64), ttl_ms: u64, client_run: u
 /// idle client session of the same user in the same state. None = nothing free.
 async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Option<Exec>> {
     let max = app.cfg.cache.max_result.0 as usize;
+    let limit = app.db_timeout(&spec.ctx.tenant);
     if spec.ctx.replayable {
         if let (Some(u), Some(p)) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password) {
             let Some(server) = app.backend.servers.now().primary.clone() else { return Ok(None) };
@@ -236,12 +244,14 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
                 }
                 replay(&mut b, spec).await?;
             }
+            b.limit_time(limit).await?;
             let x = rerun(&mut b, spec, max).await?;
             app.dedicated.put(spec.ctx.caps, b, spec.ctx.id);
             return Ok(Some(x));
         }
         if let Some(mut b) = app.backend.take_for(&spec.ctx.user, spec.ctx.caps) {
             replay(&mut b, spec).await?;
+            b.limit_time(limit).await?;
             let x = rerun(&mut b, spec, max).await?;
             app.backend.give_back(b).await;
             return Ok(Some(x));

@@ -53,9 +53,21 @@ pub struct Rate {
 }
 
 impl Rate {
-    pub fn of(q: &Quota) -> Option<Self> {
-        let earn = q.request_units? as i64 * 1000;
-        let burst = q.burst_request_units.map_or(4 * earn, |b| b as i64 * 1000).max(earn);
+    /// Request units, in thousandths.
+    pub fn units(q: &Quota) -> Option<Self> {
+        Self::new(q.request_units? as i64 * 1000, q.burst_request_units.map(|b| b as i64 * 1000), q)
+    }
+    /// Database queries, in thousandths.
+    pub fn queries(q: &Quota) -> Option<Self> {
+        Self::new(q.database_queries? as i64 * 1000, q.burst_database_queries.map(|b| b as i64 * 1000), q)
+    }
+    /// Database time, in us.
+    pub fn time(q: &Quota) -> Option<Self> {
+        Self::new((q.database_time? * 1e6) as i64, q.burst_database_time.map(|b| (b * 1e6) as i64), q)
+    }
+    fn new(earn: i64, burst: Option<i64>, q: &Quota) -> Option<Self> {
+        let earn = earn.max(1);
+        let burst = burst.unwrap_or(4 * earn).max(earn);
         Some(Rate { earn, burst, save: earn * q.burst_seconds.unwrap_or(900).max(1) as i64 })
     }
 }
@@ -119,7 +131,7 @@ impl Drop for InLine<'_> {
 }
 
 impl Limiter {
-    pub fn new(name: &str, state: Option<Arc<Fdb>>, q: &Quota) -> Arc<Self> {
+    pub fn new(name: &str, state: Option<Arc<Fdb>>, rate: Option<Rate>) -> Arc<Self> {
         let l = Limiter {
             name: name.into(),
             state,
@@ -132,11 +144,10 @@ impl Limiter {
             drawing: AtomicBool::new(false),
             saved: AtomicI64::new(0),
         };
-        l.set(q);
+        l.set(rate);
         Arc::new(l)
     }
-    pub fn set(&self, q: &Quota) {
-        let new = Rate::of(q);
+    pub fn set(&self, new: Option<Rate>) {
         if self.rate.load().as_deref() != new.as_ref() {
             self.rate.store(new.map(Arc::new));
             // Debts from another limit, or none, do not matter any more.
@@ -156,7 +167,7 @@ impl Limiter {
     }
     /// Nothing left: no refreshes.
     pub fn exhausted(&self) -> bool {
-        self.on() && self.have.load(Relaxed) <= 0 && self.saved.load(Relaxed) <= 0
+        self.on() && self.have.load(Relaxed).saturating_add(self.saved.load(Relaxed)) <= 0
     }
 
     async fn draw(&self, want: i64, r: &Rate) -> i64 {
@@ -183,16 +194,34 @@ impl Limiter {
         got
     }
 
-    /// Wait until a query may start that probably costs `guess`. Returns for how long it waited.
-    pub async fn take(self: &Arc<Self>, guess: u64) -> Duration {
-        let Some(r) = self.rate() else { return Duration::ZERO };
+    /// Take for a query if there is anything left, without waiting.
+    pub async fn would(self: &Arc<Self>, guess: u64) -> bool {
+        let Some(r) = self.rate() else { return true };
+        if self.have.load(Relaxed) <= 0 {
+            let got = self.draw((r.burst / 5).max(1000), &r).await;
+            self.have.fetch_add(got, Relaxed);
+        }
+        let ok = self.have.load(Relaxed) > 0;
+        if ok {
+            self.have.fetch_sub(guess as i64, Relaxed);
+        }
+        ok
+    }
+
+    /// Wait until a query may start that probably costs `guess`. Returns for how long it waited; None = not before
+    /// `until`, and nothing was taken.
+    pub async fn take(self: &Arc<Self>, guess: u64, until: Option<Instant>) -> Option<Duration> {
+        let Some(r) = self.rate() else { return Some(Duration::ZERO) };
         // What is drawn at once: the most that can be used in 200 ms.
         let part = (r.burst / 5).max(1000);
         let mut waited = Duration::ZERO;
         if self.have.load(Relaxed) <= 0 || self.waiting.load(Relaxed) > 0 {
             let start = Instant::now();
             let _one = InLine::new(&self.waiting);
-            let _turn = self.turn.lock().await;
+            let _turn = match until {
+                Some(u) => tokio::time::timeout_at(u.into(), self.turn.lock()).await.ok()?,
+                None => self.turn.lock().await,
+            };
             while self.have.load(Relaxed) <= 0 {
                 let missing = 1 - self.have.load(Relaxed);
                 let got = self.draw(missing + part, &r).await;
@@ -201,7 +230,11 @@ impl Limiter {
                 }
                 let per_s = if self.saved.load(Relaxed) > 0 { r.burst } else { r.earn };
                 let ms = (missing - got).max(0) * 1000 / per_s.max(1);
-                tokio::time::sleep(Duration::from_millis(ms.clamp(*PAUSE_MS.start(), *PAUSE_MS.end()) as u64)).await;
+                let pause = Duration::from_millis(ms.clamp(*PAUSE_MS.start(), *PAUSE_MS.end()) as u64);
+                if until.is_some_and(|u| Instant::now() + pause > u) {
+                    return None;
+                }
+                tokio::time::sleep(pause).await;
             }
             waited = start.elapsed();
         }
@@ -215,7 +248,7 @@ impl Limiter {
                 me.drawing.store(false, Relaxed);
             });
         }
-        waited
+        Some(waited)
     }
 
     /// The query cost `cost`, and `guess` was taken for it.
@@ -246,7 +279,7 @@ mod tests {
 
     #[test]
     fn savings() {
-        let r = Rate::of(&quota(100, 400, 10)).unwrap();
+        let r = Rate::units(&quota(100, 400, 10)).unwrap();
         assert_eq!(r, Rate { earn: 100_000, burst: 400_000, save: 1_000_000 });
         // A second at the highest rate, then as much as that rate gives.
         let (s, got) = Savings::draw(None, 1000, 10_000_000, &r);
@@ -267,21 +300,21 @@ mod tests {
         // Savings have a limit.
         let (s, _) = Savings::draw(Some(s), 10_000_000, 0, &r);
         assert_eq!((s.saved, s.ready), (1_000_000, 400_000));
-        assert!(Rate::of(&Quota::default()).is_none());
-        assert_eq!(Rate::of(&Quota { request_units: Some(10), ..Default::default() }).unwrap().burst, 40_000);
+        assert!(Rate::units(&Quota::default()).is_none());
+        assert_eq!(Rate::units(&Quota { request_units: Some(10), ..Default::default() }).unwrap().burst, 40_000);
     }
 
     #[tokio::test]
     async fn evenly_at_the_limit() {
         // 100 units per second, 1 s of savings = 100; queries of 10 units by 20 clients.
-        let l = Limiter::new("t", None, &quota(100, 1000, 1));
+        let l = Limiter::new("t", None, Rate::units(&quota(100, 1000, 1)));
         let done = Arc::new(AtomicU64::new(0));
         let t: Vec<_> = (0..20)
             .map(|_| {
                 let (l, done) = (l.clone(), done.clone());
                 tokio::spawn(async move {
                     loop {
-                        l.take(10_000).await;
+                        l.take(10_000, None).await;
                         l.settle(10_000, 10_000);
                         done.fetch_add(1, Relaxed);
                     }
@@ -294,7 +327,7 @@ mod tests {
         let n = done.load(Relaxed);
         assert!((25..=35).contains(&n), "{n}");
         assert!(l.exhausted());
-        l.set(&Quota::default());
-        assert_eq!((l.take(1_000_000).await, l.saved_up()), (Duration::ZERO, None));
+        l.set(None);
+        assert_eq!((l.take(1_000_000, None).await, l.saved_up()), (Some(Duration::ZERO), None));
     }
 }

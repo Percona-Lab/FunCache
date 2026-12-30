@@ -48,6 +48,8 @@ pub struct BackConn {
     pub caps: u32,
     pub user: String,
     pub server: Arc<Server>,
+    /// The longest run time that we have set for this session, in ms. 0 = what the client or the server has set.
+    pub limit_ms: u64,
 }
 
 struct Idle {
@@ -200,7 +202,7 @@ impl Backend {
         }
         c.send_packet(seq, &l.handshake_response(b"", NO_PLUGIN, client)).await?;
         let r = c.packet().await.context("server closed the connection during login")?;
-        Ok((BackConn { c, id, caps: l.caps & !cap::SSL, user: l.user, server: s.clone() }, r))
+        Ok((BackConn { c, id, caps: l.caps & !cap::SSL, user: l.user, server: s.clone(), limit_ms: 0 }, r))
     }
 
     /// Get a connection that is waiting for the client's proof of identity: a pooled one, if allowed, or new.
@@ -216,6 +218,7 @@ impl Backend {
                 };
                 if let Ok(r) = r.await {
                     b.user = l.user;
+                    b.limit_ms = 0;
                     return Ok((b, r, true));
                 }
             }
@@ -283,12 +286,56 @@ impl Backend {
     }
 }
 
+impl BackConn {
+    /// Let the server end queries that run longer than `ms`; 0 = as the client has it. If the client wants a shorter
+    /// time itself, that stays. Its own value is kept in a user variable, so this takes one round trip.
+    pub async fn limit_time(&mut self, ms: u64) -> Result<()> {
+        if ms == self.limit_ms {
+            return Ok(());
+        }
+        let maria = self.server.info.load().as_ref().is_some_and(|i| i.version.contains("MariaDB"));
+        // MySQL ends SELECT only, MariaDB all statements.
+        let (var, max) = match maria {
+            true => ("max_statement_time", format!("{}", ms as f64 / 1000.0)),
+            false => ("max_execution_time", ms.to_string()),
+        };
+        let shorter = |own: &str| match (ms, maria) {
+            (0, true) => own.into(),
+            (0, false) => format!("CAST({own} AS UNSIGNED)"),
+            (_, true) => format!("IF({own}>0 AND {own}<{max},{own},{max})"),
+            (_, false) => format!("CAST(IF({own}>0 AND {own}<{max},{own},{max}) AS UNSIGNED)"),
+        };
+        let sql = match self.limit_ms {
+            0 => format!(
+                "SET @funcache_own_limit=@@SESSION.{var}, SESSION {var}={}",
+                shorter(&format!("@@SESSION.{var}"))
+            ),
+            _ => format!("SET SESSION {var}={}", shorter("@funcache_own_limit")),
+        };
+        let p = [&[3], sql.as_bytes()].concat();
+        let x = exchange(&mut self.c, None, &frame(0, &p), Expect::Result, self.caps, Want::default()).await?;
+        // Not tried again with this connection: for old servers without this setting.
+        self.limit_ms = ms;
+        if let Some(e) = x.error {
+            static TOLD: AtomicBool = AtomicBool::new(false);
+            if !TOLD.swap(true, Relaxed) {
+                tracing::warn!(
+                    "{} does not accept a limit for the run time of queries (error {e})",
+                    self.server.address
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub async fn reset(b: &mut BackConn) -> Result<()> {
     let t = std::time::Duration::from_secs(5);
     let e =
         tokio::time::timeout(t, exchange(&mut b.c, None, &frame(0, &[0x1f]), Expect::Result, b.caps, Want::default()))
             .await??;
     anyhow::ensure!(e.error.is_none(), "connection reset refused");
+    b.limit_ms = 0;
     Ok(())
 }
 

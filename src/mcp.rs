@@ -213,8 +213,10 @@ const TOOLS: &[Tool] = &[
         title: "Limit a server group or user",
         about: "Limits for the whole server group (without `user`), one user, or every user (`*`). They can be combined; \
                 each applies. What is not given stays; 0 = no limit; null = as configured. When a limit is reached: \
-                queries wait (request_units), results are not stored (shared_size) or make room (local_size), logins are \
-                refused (max_connections). Look at `usage` first to see what is normal.",
+                queries wait (request_units), or wait and fail after `database_wait` (database_*; only queries that the cache \
+                cannot answer), results are not stored (shared_size) or make room (local_size), logins are \
+                refused (max_connections). Look at `usage` first to see what is normal, and \
+                try database_* limits with `database_trial` before enforcing them.",
         changes: Some(true),
         args: r#""user":{"type":"string","description":"A MySQL user, or * for every user, each on its own"},
 "request_units":{"type":["integer","null"],"minimum":0,"description":"Per second. 1 unit = a small answer from local memory"},
@@ -222,7 +224,15 @@ const TOOLS: &[Tool] = &[
 "burst_seconds":{"type":["integer","null"],"minimum":0,"description":"Unused units are saved, up to what is earned in this time; default 900"},
 "local_size":{"type":["string","null"],"description":"Local memory in each proxy, for example 64MB. For a group it is set aside"},
 "shared_size":{"type":["string","null"],"description":"Size in FoundationDB, for example 2GB"},
-"max_connections":{"type":["integer","null"],"minimum":0}"#,
+"max_connections":{"type":["integer","null"],"minimum":0},
+"database_running":{"type":["integer","null"],"minimum":0,"description":"Queries on the database at the same time"},
+"database_queries":{"type":["integer","null"],"minimum":0,"description":"Queries on the database per second"},
+"database_time":{"type":["number","null"],"minimum":0,"description":"Seconds of database time per second; 0.5 = half a query at any time, on average"},
+"burst_database_queries":{"type":["integer","null"],"minimum":0,"description":"The most per second while there are savings; default 4 times database_queries"},
+"burst_database_time":{"type":["number","null"],"minimum":0,"description":"The same for database_time"},
+"database_timeout":{"type":["string","null"],"description":"Longest run time of one query, for example 30s. The server ends it: MySQL only SELECT, MariaDB every statement"},
+"database_wait":{"type":["string","null"],"description":"How long queries wait for these limits before they fail; default 10s; 0s = as long as it takes"},
+"database_trial":{"type":["boolean","null"],"description":"Do not enforce the database_* limits, only count what they would do"}"#,
         required: &[],
     },
     Tool {
@@ -293,7 +303,8 @@ impl Tool {
                 Value::Array(_) => "array",
                 Value::Object(_) => "object",
             };
-            anyhow::ensure!(types.contains(&is), "{k}: expected {}, not {is}", types.join(" or "));
+            let fits = types.contains(&is) || is == "integer" && types.contains(&"number");
+            anyhow::ensure!(fits, "{k}: expected {}, not {is}", types.join(" or "));
             if let Some(allowed) = p["enum"].as_array() {
                 anyhow::ensure!(allowed.contains(v), "{k}: one of {}", Value::Array(allowed.clone()));
             }

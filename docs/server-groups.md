@@ -196,9 +196,10 @@ request_units = 5000
 | `shared_size` | when the results in FoundationDB reach it, no new ones are stored until some expire. They are still kept in local memory | the same |
 | `max_connections` | further clients get error 1040, "Too many connections" | error 1203, after the server has checked the password: failed logins of strangers cannot use up the limit |
 | `request_units` | queries wait when the units are used up, see below | the same |
+| `database_*` | queries to the database wait, and fail after `database_wait`, see [below](#limits-of-the-database) | the same |
 | `suspended` | refuses everyone | refuses the user, with error 3118 |
 
-`shared_size`, `max_connections` and `request_units` are for all proxies together that use the same FoundationDB; without it, for each proxy.
+`shared_size`, `max_connections`, `request_units` and `database_*` are for all proxies together that use the same FoundationDB; without it, for each proxy.
 
 ### Space
 
@@ -246,9 +247,72 @@ New ones start with full savings. With savings they can use up to 5000 per secon
 
 - A query starts if there is anything left and is never stopped. If it takes more than there is, the next ones wait until that is earned.
 - Statements in a transaction or with locked tables do not wait, since others may be waiting for their locks. What they use counts.
-  `COMMIT`, `SET`, `SHOW` and the like do not wait either.
+  `BEGIN` waits instead. `COMMIT`, `SET`, `SHOW` and the like do not.
 - Refreshes and storing count for the user whose result it is. Refreshes stop while there is nothing left.
 - While FoundationDB does not answer, each proxy applies the limit alone.
+
+### Limits of the database
+
+Servers have little to keep one tenant from taking all of the machine. FunCache can do it for the queries that go through it. These limits are for
+**queries that reach the database**; answers from the cache are free, so a tenant at its limit still gets those at once.
+
+```toml
+[user_quota]                     # every user; or [quota], [user_quotas.NAME], or all of them
+database_running = 5             # queries at the same time
+database_time = 0.5              # seconds of run time per second: half a query at any time, on average
+database_queries = 200           # per second
+database_timeout = "30s"         # the longest run time of one query
+database_wait = "10s"            # wait this long for a turn, then fail; 0s = as long as it takes
+```
+
+| | Good for | Note |
+|---|---|---|
+| `database_running` | protecting the server. The best one to start with | First come, first served |
+| `database_time` | a fair share over a longer time | See below: it can hit the victim |
+| `database_queries` | floods of small queries | |
+| `database_timeout` | runaway queries | The server ends them. The other limits cannot |
+
+- **Which numbers?** `funcache users` and `funcache usage --since 7d` show what is normal. Then try the limits with `database_trial = true`: nothing waits or fails,
+  but *would wait* and *ran too long* are counted. (Each query is looked at by itself, so take them as an estimate.)
+- **Bursts.** Time and queries that are not used are saved, up to what is earned in `burst_seconds` (900), as with request units. With savings, four times the limit can be used;
+  `burst_database_time` and `burst_database_queries` change that. New tenants start with full savings. For a strict limit, set `burst_seconds = 1`.
+- **Waiting too long** gives error 1226 with the name of the limit. The connection stays usable, and in a transaction it never happens.
+  If a client goes away while waiting, its query is not run.
+- **Transactions**: statements in one do not wait, since others may be waiting for their locks. They count, and `BEGIN` waits, or with `autocommit=0`
+  the first statement. So more than `database_running` can run for a while.
+- **Clients that want the same result** share one turn. Refreshes ahead of expiry only use what is free.
+- **Several proxies** divide `database_running` by how many queries want to run on each. They tell each other every 2.5 s (`fdb.exchange_interval`), so it can be exceeded for that long
+  when the load moves. Each proxy with queries may run at least one.
+
+**Database time can hit the victim.** If one tenant slows the server down, the queries of all others take longer, and use up more of their time. Waiting for locks counts too. Combine it with
+`database_running`, or set it for those who cause the load.
+
+**How a query is ended.** FunCache sets `max_execution_time` (MySQL) or `max_statement_time` (MariaDB) for the sessions of the tenant, so the server ends the query itself, even if the
+proxy is gone. It needs no other account, and one more round trip when a session starts to use the database.
+
+- **MySQL ends only `SELECT`**, also those with `FOR UPDATE`. Writes, DDL and procedures run on; if they take too long, *ran too long* counts them. MariaDB ends all statements.
+- The client gets the error of the server, 3024 or 1969. If it sets a shorter limit itself, that applies. A longer one does not, but comes back when the limit is removed.
+- Within one statement a client can still ask for more: with the hint `MAX_EXECUTION_TIME(n)`, or `SET STATEMENT max_statement_time` in MariaDB. This is
+  protection against accidents, not against users who want to get around it.
+
+```
+$ funcache users
+...
+Limits of the database
+  user     server group  running  waiting  queries/s  time/s  longest  waited      for  failed  ended by server
+  reports          demo   0 of 2        0          -       -    5.0 s      60  5.7 min       0                0
+```
+
+**Does it help the others?** In our test, 8 clients of the user `shop` read single rows while 32 clients of `reports` ran reports over 20,000 rows each, nothing cached:
+
+| `reports` | `shop`: queries/s | Median | 99% | `reports`: median |
+|---|---|---|---|---|
+| idle | 8,147 | 0.94 ms | 1.85 ms | |
+| no limit | 4,558 | 1.59 ms | 4.34 ms | 1.3 s |
+| `database_running = 2`, `database_timeout = "5s"` | 7,746 | 0.98 ms | 2.08 ms | 7.4 s, mostly waiting |
+
+One run of 8 seconds each, with MySQL 8.4, FunCache and the clients on the same 8 CPUs. Take it as an example, not as a benchmark.
+The limits cost FunCache about 2 µs of processor time for each query that goes to the database, and nothing we could measure for cached results.
 
 ### Changing limits while running
 
@@ -256,6 +320,7 @@ New ones start with full savings. With savings they can use up to 5000 per secon
 funcache set quota --request-units 50000 --shared-size 2GB           # the group; other limits stay
 funcache set quota --user big_customer --max-connections 200         # one user
 funcache set quota --user '*' --local-size 16MB                      # every user without a value of its own
+funcache set quota --user reports --database-running 2 --database-timeout 1m
 funcache set quota --user big_customer --max-connections default     # as configured; 0 = no limit
 funcache unset quota --user big_customer                             # everything as configured
 funcache suspend big_customer                                        # ends the sessions, refuses logins

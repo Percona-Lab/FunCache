@@ -1008,6 +1008,66 @@ pub fn usage_text(v: &Value, users: bool) -> String {
     }
     let mut o = String::new();
     table(&mut o, &t, true);
+    o += &database_text(&list, users);
+    o
+}
+
+/// Limits of the database, for those who have some or were affected.
+fn database_text(list: &[&Value], users: bool) -> String {
+    let counts = ["waited", "refused", "timed_out", "would_wait", "overran"];
+    let has = |r: &&&Value| {
+        r["database"]["limits"].is_object() || counts.iter().any(|c| r["database"][c].as_u64().unwrap_or(0) > 0)
+    };
+    let list: Vec<_> = list.iter().filter(has).collect();
+    if list.is_empty() {
+        return String::new();
+    }
+    let trial =
+        list.iter().any(|r| ["would_wait", "overran"].iter().any(|c| r["database"][c].as_u64().unwrap_or(0) > 0));
+    let mut head = if users { row(&["user", "server group"]) } else { row(&["server group"]) };
+    head.extend(row(&[
+        "running",
+        "waiting",
+        "queries/s",
+        "time/s",
+        "longest",
+        "waited",
+        "for",
+        "failed",
+        "ended by server",
+    ]));
+    if trial {
+        head.extend(row(&["would wait", "ran too long"]));
+    }
+    head.push("".into());
+    let mut t = vec![head];
+    for r in list {
+        let (x, l) = (&r["database"], &r["database"]["limits"]);
+        let num = |k: &str| x[k].as_u64().unwrap_or(0);
+        let or = |v: Option<String>| v.unwrap_or("-".into());
+        let mut v = vec![r["server_group"].as_str().unwrap_or("").to_string()];
+        if users {
+            v.insert(0, r["user"].as_str().unwrap_or("").into());
+        }
+        v.extend([
+            or(l["running"].as_u64().map(|m| format!("{} of {}", n(num("running")), n(m)))),
+            or(x["waiting"].as_u64().map(n)),
+            or(l["queries_per_second"].as_u64().map(n)),
+            or(l["seconds_per_second"].as_f64().map(|s| format!("{s} s"))),
+            or(l["timeout_ms"].as_u64().map(|ms| d(ms as f64))),
+            n(num("waited")),
+            d(num("waited_ms") as f64),
+            n(num("refused")),
+            n(num("timed_out")),
+        ]);
+        if trial {
+            v.extend([n(num("would_wait")), n(num("overran"))]);
+        }
+        v.push(if l["trial"] == true { "trial" } else { "" }.into());
+        t.push(v);
+    }
+    let mut o = String::from("\nLimits of the database\n");
+    table(&mut o, &t, true);
     o
 }
 

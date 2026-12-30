@@ -212,6 +212,30 @@ pub struct Quota {
     /// The most that can be used per second while there are savings. Default: 4 times request_units.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst_request_units: Option<u64>,
+    /// Database: queries at the same time, over all proxies. The next ones wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_running: Option<u64>,
+    /// Database: queries per second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_queries: Option<u64>,
+    /// Database: seconds of run time per second, so 0.5 = half a query at any time, on average.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_time: Option<f64>,
+    /// The most per second while there are savings. Default: 4 times database_queries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_database_queries: Option<u64>,
+    /// The same for database_time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_database_time: Option<f64>,
+    /// Longest run time of one query. The server ends it: MySQL only SELECT, MariaDB every statement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_timeout: Option<Ms>,
+    /// How long a query waits for one of the database limits before it fails. Default: 10s. 0 = as long as it takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_wait: Option<Ms>,
+    /// Do not enforce the database limits, only count what they would do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_trial: Option<bool>,
     /// No logins.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspended: Option<bool>,
@@ -226,6 +250,14 @@ impl Quota {
             request_units: o.request_units.or(self.request_units),
             burst_seconds: o.burst_seconds.or(self.burst_seconds),
             burst_request_units: o.burst_request_units.or(self.burst_request_units),
+            database_running: o.database_running.or(self.database_running),
+            database_queries: o.database_queries.or(self.database_queries),
+            database_time: o.database_time.or(self.database_time),
+            burst_database_queries: o.burst_database_queries.or(self.burst_database_queries),
+            burst_database_time: o.burst_database_time.or(self.burst_database_time),
+            database_timeout: o.database_timeout.or(self.database_timeout),
+            database_wait: o.database_wait.or(self.database_wait),
+            database_trial: o.database_trial.or(self.database_trial),
             suspended: o.suspended.or(self.suspended),
         }
     }
@@ -237,12 +269,34 @@ impl Quota {
         self.request_units = self.request_units.filter(|n| *n > 0);
         self.burst_seconds = self.burst_seconds.filter(|n| *n > 0);
         self.burst_request_units = self.burst_request_units.filter(|n| *n > 0);
+        // database_wait = 0 has a meaning: no end.
+        self.database_running = self.database_running.filter(|n| *n > 0);
+        self.database_queries = self.database_queries.filter(|n| *n > 0);
+        self.database_time = self.database_time.filter(|n| *n > 0.0);
+        self.burst_database_queries = self.burst_database_queries.filter(|n| *n > 0);
+        self.burst_database_time = self.burst_database_time.filter(|n| *n > 0.0);
+        self.database_timeout = self.database_timeout.filter(|n| n.0 > 0);
         self
     }
     pub fn check(&self) -> Result<()> {
         ensure!(self.burst_seconds.is_none_or(|n| n <= 30 * 86_400), "burst_seconds: at most 30 days");
         let all = [self.request_units, self.burst_request_units];
         ensure!(all.iter().flatten().all(|n| *n <= 1_000_000_000), "request_units: at most 1000000000 per second");
+        let all = [self.database_queries, self.burst_database_queries, self.database_running];
+        ensure!(
+            all.iter().flatten().all(|n| *n <= 1_000_000_000),
+            "database_queries, database_running: at most 1000000000"
+        );
+        let all = [self.database_time, self.burst_database_time];
+        ensure!(
+            all.iter().flatten().all(|n| (0.0..=100_000.0).contains(n)),
+            "database_time: from 0 to 100000 seconds per second"
+        );
+        let all = [self.database_timeout, self.database_wait];
+        ensure!(
+            all.iter().flatten().all(|n| n.0 <= 30 * 86_400_000),
+            "database_timeout, database_wait: at most 30 days"
+        );
         Ok(())
     }
 }
@@ -298,6 +352,8 @@ section!(Fdb {
     /// Use a separate FoundationDB cluster for results.
     cache_cluster_file: Option<String> = None,
     max_size: Size = Size(1 << 30),
+    /// How often the proxies tell each other how many connections and running queries their users have.
+    exchange_interval: Ms = Ms(2_500),
     /// Results with a shorter TTL stay local.
     min_ttl: Ms = Ms(1_000),
     /// Give up on the shared cache and ask the server after this long.
@@ -482,6 +538,7 @@ impl Config {
             !i.enabled || i.user.is_some() || self.monitor.user.is_some(),
             "invalidation needs an account that may read the binary log: set invalidation.user or monitor.user"
         );
+        ensure!(self.fdb.exchange_interval.0 >= 100, "fdb.exchange_interval: at least 100ms");
         ensure!(i.min_ttl.0 <= crate::policy::MAX_TTL_MS, "invalidation.min_ttl: at most 24h");
         Ok(())
     }

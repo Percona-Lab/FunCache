@@ -59,7 +59,8 @@ that old: ask first. If nothing is cached longer than 10 s, look for a `PROBLEM`
 
 - Compare `Answers from` in `report`: median and 95% for local, shared and database. If the database itself is slow, caching other queries is the
   only thing FunCache can do.
-- `usage` shows `waiting` queries: a limit of request units was reached. They wait instead of failing. Raise the limit if it is not intended.
+- `usage` shows `waiting` queries: a limit of request units was reached. They wait instead of failing. The same for
+  limits of the database, in `users` and `groups` under *Limits of the database*. Raise the limit if it is not intended.
 - Slow answers from the shared cache: FoundationDB is far away or busy. `overview` says if it does not answer; the proxy then goes on without it.
 - Slow login: the proxy opens a connection to the server for each client. Use a connection pool in the application, or `[pool]` in FunCache.
 
@@ -70,6 +71,8 @@ that old: ask first. If nothing is cached longer than 10 s, look for a `PROBLEM`
 | 1045 with a mention of FunCache | The user belongs to no server group of this port |
 | 1045 without | The server refused the login. It sees the address of the proxy, so `'app'@'10.0.0.5'` must allow that one |
 | 1203 with "(FunCache)" | `max_connections` of a user or group, see `list_rules` and `usage` |
+| 1226 with "no turn after" | The user or group has reached a limit of the database (`database_running`, `database_time`, `database_queries`), and waited for `database_wait`. See `users`, `groups` |
+| 3024 or 1969 | The server ended a query that ran too long: `database_timeout`, or a limit of the client or server |
 | 1040 | `max_connections` of the server or of the proxy |
 | 3118 with "suspended (FunCache)" | An administrator suspended the user or the group, see `list_rules` |
 | Connection lost | Idle connections are closed when another server becomes the primary. Applications must connect again; pools should test connections |

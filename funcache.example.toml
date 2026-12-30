@@ -56,6 +56,15 @@ share_results = true
 # request_units = 20000
 # burst_seconds = 900            # unused units can be saved, up to what is earned in this time
 # burst_request_units = 80000    # the most per second while there are savings; default: 4 times request_units
+# Limits for the database, over all proxies. Only queries that the cache cannot answer count.
+# database_running = 20          # at the same time
+# database_queries = 500         # per second
+# database_time = 2              # seconds of run time per second: two queries at any time, on average
+# burst_database_queries = 2000  # as above; default: 4 times
+# burst_database_time = 8
+# database_timeout = "30s"       # longest run time. The server ends the query: MySQL only SELECT, MariaDB all statements
+# database_wait = "10s"          # wait this long for a turn, then fail; 0s = as long as it takes
+# database_trial = true          # do not enforce the database_* limits, only count what they would do
 
 [user_quota]
 # The same for every MySQL user in the group, each on its own. local_size is only a limit here: no memory is set aside.
@@ -63,6 +72,7 @@ share_results = true
 # shared_size = "100MB"
 # max_connections = 50
 # request_units = 2000
+# database_running = 5
 
 # For one user; what is not named stays as above.
 # [user_quotas.big_customer]
@@ -135,6 +145,8 @@ cache = true
 # A separate cluster for results, for example one with the memory storage engine.
 # cache_cluster_file = "/etc/foundationdb/cache.cluster"
 max_size = "1GB"
+# How often the proxies tell each other how many connections and running queries their users have, for the limits.
+exchange_interval = "2500ms"
 # Results with a shorter TTL stay local.
 min_ttl = "1s"
 timeout = "500ms"
