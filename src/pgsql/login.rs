@@ -4,6 +4,7 @@
 use super::wire::{self, Startup, build, fatal, message, parse_error};
 use crate::app::App;
 use crate::config::BackendTls;
+use crate::mysql::backend::Backend;
 use crate::mysql::session::Port;
 use crate::mysql::wire::{Conn, Io};
 use crate::net::{Peer, proxy_header};
@@ -94,15 +95,15 @@ async fn encrypt(port: &Port, client: &mut Conn) -> Result<()> {
 async fn cancel(port: &Port, raw: Bytes) -> Result<()> {
     let known = port.groups[0].common.cancel.get(&raw.slice(8..)).map(|x| x.clone());
     let Some((app, server)) = known else { bail!("cancel request with an unknown key") };
-    let mut c = connect(&app, &server).await?;
+    let mut c = connect(&app.backend, &server).await?;
     c.send(&raw).await?;
     // The server closes when it has done it; the client waits for that.
     let _ = c.fill().await?;
     Ok(())
 }
 
-pub async fn connect(app: &App, s: &Arc<Server>) -> Result<Conn> {
-    let (b, tls) = (&app.backend, app.cfg.backend.tls);
+pub async fn connect(b: &Backend, s: &Arc<Server>) -> Result<Conn> {
+    let tls = b.cfg.tls;
     let go = async {
         let mut c = Conn::new(b.dial(&s.address).await?);
         // Encryption that nobody has asked for, and that is not checked, would be of no use on the same machine, and
@@ -116,9 +117,10 @@ pub async fn connect(app: &App, s: &Arc<Server>) -> Result<Conn> {
                 _ => bail!("no PostgreSQL server"),
             }
         }
+        c.server = Some(s.clone());
         Ok(c)
     };
-    let r = tokio::time::timeout(app.cfg.backend.connect_timeout.get(), go).await;
+    let r = tokio::time::timeout(b.cfg.connect_timeout.get(), go).await;
     let c = r.unwrap_or_else(|_| bail!("timeout")).with_context(|| format!("connecting to {}", s.address))?;
     inc(&b.connects);
     inc(&s.connects);

@@ -6,7 +6,8 @@ use crate::dbload::{Held, Late, Waited};
 use crate::invalidate::Old;
 use crate::limiter::Work;
 use crate::mysql::backend::{Exec, Want};
-use crate::policy::{Grant, InTransaction, Mins, No, Policy, qualify};
+use crate::pgsql::names::Names;
+use crate::policy::{Grant, InTransaction, Mins, No, Policy, Reads};
 use crate::prefetch::{insert, storable};
 use crate::sql::{Block, Directive};
 use crate::stats::{Digest, Source, TTLS_MS, add, inc, now_ms};
@@ -83,7 +84,9 @@ pub struct Core {
     /// Start of the keys: the same, but with the group if users share results.
     pub keyer: blake3::Hasher,
     pub generation: u64,
-    policy: Arc<Policy>,
+    pub policy: Arc<Policy>,
+    /// How PostgreSQL finds tables and functions.
+    names: Option<Names>,
     plans: HashMap<u64, Plan>,
 
     /// Taken from the limits for the current query, before its cost is known.
@@ -98,7 +101,7 @@ pub struct Core {
 #[derive(Clone)]
 struct Plan {
     grant: Result<Grant, No>,
-    tables: Arc<[String]>,
+    reads: Reads,
     mins: Mins,
 }
 
@@ -181,6 +184,7 @@ impl Core {
             ctx: 0,
             keyer: blake3::Hasher::new(),
             generation: 0,
+            names: None,
             plans: HashMap::new(),
             guess: 0,
             held: vec![],
@@ -233,6 +237,19 @@ impl Core {
     /// Another user has logged in.
     pub fn forget_writes(&mut self) {
         self.wrote.clear();
+    }
+
+    pub fn planned(&self, d: &Digest) -> bool {
+        self.plans.contains_key(&d.id)
+    }
+    /// Has this session changed anything?
+    pub fn has_written(&self) -> bool {
+        self.wrote_all > 0 || !self.wrote.is_empty()
+    }
+    /// Names mean something else now.
+    pub fn set_names(&mut self, n: Names) {
+        self.names = Some(n);
+        self.plans.clear();
     }
 
     /// Does the user not share results with others?
@@ -298,12 +315,15 @@ impl Core {
                 return p.clone();
             }
         }
-        let (user, tables) = (&self.user, d.shape.tables.iter().map(|t| qualify(t, &self.db)));
-        let tables: Arc<[String]> = tables.collect();
+        let user = &self.user;
+        let reads = match &self.names {
+            Some(n) => n.reads(d, &self.db),
+            None => Reads::new(d, &self.db),
+        };
         let p = Plan {
-            grant: self.policy.decide(user, &self.db, d, dir),
-            mins: self.policy.mins(user, d, &tables, dir, self.app.changes.min_ttl),
-            tables,
+            grant: self.policy.decide(user, &reads, d, dir),
+            mins: self.policy.mins(user, d, &reads, dir, self.app.changes.min_ttl),
+            reads,
         };
         if dir.is_none() {
             if self.plans.len() > 1000 {
@@ -333,12 +353,13 @@ impl Core {
     }
 
     /// Results must be newer than this: flushes and the session's own writes.
-    fn floor(&self, d: &Digest, tables: &[String]) -> u64 {
+    fn floor(&self, d: &Digest, reads: &Reads) -> u64 {
+        let tables = &reads.tables;
         let mut t = self.policy.flushed_at(&d.id_text, tables);
         if self.app.cfg.cache.read_your_writes {
             t = t.max(self.wrote_all);
             if !self.wrote.is_empty() {
-                t = if d.shape.tables_unknown {
+                t = if reads.unknown || reads.derived {
                     t.max(self.wrote.values().copied().max().unwrap_or(0))
                 } else {
                     tables.iter().filter_map(|x| self.wrote.get(x)).copied().fold(t, u64::max)
@@ -490,8 +511,8 @@ pub async fn select<P: Protocol>(
 pub async fn enter_database<P: Protocol>(s: &mut P, f: &Bytes, d: Option<&Digest>, since: Instant) -> Result<bool> {
     let app = s.q().app.clone();
     let tenant = s.q().seat.0.clone();
-    // Not between a statement and the question what it did.
-    if d.is_none_or(|d| d.shape.block != Some(Block::SessionFunction)) {
+    // Not between a statement and the question what it did, which only MySQL knows.
+    if s.q().names.is_some() || d.is_none_or(|d| d.shape.block != Some(Block::SessionFunction)) {
         s.limit_time(app.db_timeout(&tenant)).await?;
     }
     if !tenant.db.on() && !app.db.on() {
@@ -581,7 +602,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
     let local = app.local();
     let Ok(grant) = r.plan.grant else { return direct(s, r.frame, r.key, r.digest, r.since).await };
     s.q().register();
-    let floor = if r.directive.is_some_and(|d| d.refresh) { now_ms() } else { s.q().floor(r.digest, &r.plan.tables) };
+    let floor = if r.directive.is_some_and(|d| d.refresh) { now_ms() } else { s.q().floor(r.digest, &r.plan.reads) };
     let deadline = Instant::now() + app.cfg.cache.coalesce_timeout.get();
     let alone = s.q().alone();
     // Inside a transaction the result may come from an old snapshot, which must not be given to others.
@@ -589,7 +610,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
     // The rules may allow a shorter age now than when the result was stored.
     let young = |x: &Stored| x.expires.min(x.created + grant.ttl_ms) > now_ms() && x.created > floor;
     // Found, but the data has changed since.
-    let (changes, tables, mins) = (&app.changes, &r.plan.tables, &r.plan.mins);
+    let (changes, tables, mins) = (&app.changes, &r.plan.reads.tables, &r.plan.mins);
     let old = Mutex::new(None);
     let current = |x: Result<(), Old>| match x {
         Ok(()) => true,
@@ -643,7 +664,8 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             ctx: s.about(),
             cmd: r.cmd.exact(),
             digest: r.digest.clone(),
-            tables: r.plan.tables.clone(),
+            tables: tables.clone(),
+            reads: r.plan.reads.clone(),
             directive: r.directive,
             mins: r.plan.mins.clone(),
         });

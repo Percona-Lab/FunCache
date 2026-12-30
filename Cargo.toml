@@ -27,6 +27,7 @@ foundationdb = { version = "0.12", default-features = false, features = ["fdb-7_
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
 lz4_flex = "0.11"
+md-5 = "0.10"
 parking_lot = "0.12"
 postcard = { version = "1", features = ["use-std"] }
 quick_cache = "0.6"

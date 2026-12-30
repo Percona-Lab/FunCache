@@ -1,6 +1,7 @@
-# PostgreSQL: design
+# PostgreSQL
 
-> **Experimental.** Steps 1 and 2 of the order below are done: applications can connect, and everything passes through. **Nothing is cached yet.** The rest is a plan. Written with an AI assistant. Points marked *to test* are what we expect and have not tried.
+> **Experimental.** Caching works: comments, rules, both protocols, refreshes, the shared tier, users, groups and limits. FunCache does not [follow changes](#following-changes) of PostgreSQL yet, so results live as long as their TTL,
+> and a group has one server: no replicas or failover yet. Written with an AI assistant; tested with versions 14 and 18.
 
 The aim is the same as for MySQL: a transparent proxy that does not change what an application sees, knows no passwords, and caches only what it has been told to.
 A server group gets `protocol = "postgresql"`:
@@ -12,35 +13,37 @@ listen = "0.0.0.0:6432"
 address = "db1:5432"
 ```
 
-So far this allows one server, TLS, Unix sockets and limits for connections; settings that would have no effect yet are refused at start. Later, everything else in the configuration, the rules, quotas, reports, metrics and the MCP server stays as it is.
+Comments (`/* sqlcache: ttl=30s */ select ...`), rules, quotas, limits, reports, metrics and the MCP server are the same as for MySQL. Settings that would have no effect yet are refused at start.
 
-## What stays and what is new
+**Names of tables** in rules have three parts, all in lower case: `database.schema.table`, `database.schema.*`, `database.*` or `*`.
 
-| Stays | New |
-|---|---|
-| Cache tiers, compression, coalescing, refreshes, rules, tenants, statistics | `src/pgsql/`: messages, login, connections, session |
-| Limits of the database | through `statement_timeout` |
-| Marks of changed tables, the reader's lease, `min_ttl` | reading changes by logical decoding |
-| Server groups and following the primary | asking `pg_is_in_recovery()` and the replay position |
+```sh
+curl -X PUT localhost:6033/v1/rules/tables/shop.public.products -d '{"ttl": "30s"}'
+```
 
-The life of a cached query is in `src/query.rs`, apart from the MySQL protocol; a new protocol implements its trait `Protocol`.
+## What is cached
 
-## Queries
+- **Both protocols.** A simple query with one statement; and Parse, Bind, Describe, Execute and Sync for one statement, with a named statement or without, as drivers send them. On a hit nothing goes to the server: a statement that it does not
+  have yet is prepared later, when it is needed. The two protocols have separate results, and so have text and binary formats.
+- **What passes through:** several statements in one request, `COPY`, cursors, portals that are read in parts, everything with `FOR UPDATE`, and requests of more than 1 MB.
+- **Settings.** All that can change a result is part of the key: `search_path`, time zone, `SET ROLE`, `SET LOCAL`, `set_config()`, settings of your own like `app.tenant` for row-level security. A rollback undoes them as in the server.
+  `DO`, `CALL` and volatile functions written in SQL, PL/pgSQL and the like may change anything unseen: after one, the session caches nothing until `DISCARD ALL`.
+- **Functions.** FunCache asks the server once which ones are volatile, also for yours. A query with a volatile function is cached only if a comment or a rule for this query says so. A stable function in SQL or PL/pgSQL may read any table, so a rule for
+  tables or users is not enough there either. This believes what the function is declared as.
+- **Temporary tables** can hide others of the same name: a session that created one does not cache queries on that name.
+- **Its own changes** a session sees at once, also those by triggers, cascades, rules, partitions and through views. If a statement may have changed more than it names, the session uses none of its older results.
 
-Most drivers use the extended protocol: Parse, Bind, Execute, Sync. So it comes first, together with simple queries.
+Users who share results in a group should see the same data: with row-level security or views that depend on `current_user`, do not put them in one group.
 
-- A result is cached if Bind, Execute without a row limit, and Sync belong together. Portals that are read in parts, pipelines with several statements, `COPY` and `LISTEN` pass through.
-- The key has the text, types and values of the parameters, the formats of parameters and results, the user, the database, and the settings of the session.
-- Parse always goes to the server, so that a named statement exists there when it is needed. That is one round trip per statement and connection, not per query.
-- The stored response ends before ReadyForQuery, since that has the transaction state of the session.
-- Settings: `SET`, `SET ROLE` and `search_path` are part of the key. `set_config()` in a query, or a call of a function that may contain it, makes the state unknown: no caching until `DISCARD ALL` or `RESET ALL`.
-- Functions: PostgreSQL knows which are volatile (`pg_proc.provolatile`), also for functions of the user. That is better than the list that MySQL needs. Queries with volatile functions are not cached unless a comment or rule asks for it.
-- Temporary tables can hide others of the same name: a session that created one stops caching queries on that name.
-- Row-level security depends on the user and on settings, both in the key.
+**Refreshes** run on an idle connection of a client with the same user and settings, or on connections of an account (`prefetch.user`). That account logs in as itself, so do not set it if row-level security or `current_user` decide about rows.
+
+**Time limits** for queries use `statement_timeout`. A shorter one of the client stays in force.
+
+FunCache asks the server a few questions of its own in the sessions of clients, never in a failed transaction: about functions and tables that it does not know yet (then remembered for 5 minutes), and `search_path` before version 18.
 
 ## Logins
 
-This is built. FunCache passes the login on, and the server checks it, as with MySQL. Tested with PostgreSQL 18:
+FunCache passes the login on, and the server checks it, as with MySQL. Tested with PostgreSQL 18:
 
 | Method in `pg_hba.conf` | Through FunCache |
 |---|---|
@@ -62,25 +65,24 @@ Otherwise the client gets an error that says this. An option to log in with stor
 
 ## Following changes
 
-A logical replication slot with the built-in `pgoutput`, which needs `wal_level = logical` and a publication for all tables.
+Not built yet. The plan: a temporary replication slot with `test_decoding`, which needs `wal_level = logical` and an account with `REPLICATION`.
 
-- The slot is temporary, so a proxy that is gone never makes the server keep WAL until its disk is full. After a lost connection all results count as changed. A lasting slot can be an option later.
-- A commit is in the WAL a moment before others see it. As with MySQL, a change is announced only when it is visible (`pg_visible_in_snapshot`).
-- `ALTER`, `DROP` and the like are not in the stream; `TRUNCATE` is. An event trigger can send a message into the stream; without permission for that, the proxy looks at the catalog once per second.
-- Materialized views, foreign tables and unlogged tables do not appear at all. Results that read them follow their TTL only.
-- Views, inheritance, partitions and cascades are resolved from the catalog.
+- Not `pgoutput`: it needs a publication, and one for all tables makes `UPDATE` and `DELETE` *fail* on tables without a primary key. A cache must not do that.
+- The slot is temporary, so a proxy that is gone never makes the server keep WAL until its disk is full. After a lost connection all results count as changed.
+- A commit is in the WAL a moment before others see it. As with MySQL, a change is announced only when it is visible.
+- `ALTER`, `DROP` and the like are not in the stream; `TRUNCATE` is. FunCache compares the catalog.
+- Foreign tables and unlogged tables do not appear at all. Results that read them follow a TTL only.
+- Views, inheritance and partitions are resolved from the catalog.
 
 ## Also needed
 
-Notices, and notifications at any time. These are built: cancelling a query (it arrives on a new connection and must reach the right server; not if a load balancer sends it to another proxy), TLS negotiation including the
-direct one of version 17, `COPY`, pipelines, replication connections (not tested).
+Built: cancelling a query (it arrives on a new connection and must reach the right server; not if a load balancer sends it to another proxy), TLS negotiation including the direct one of version 17, notices and notifications at any time,
+`COPY`, pipelines, replication connections (not tested).
 
-## Order
+Not built: replicas and failover, the PROXY protocol, compression towards the server.
 
-1. Move the common part out of `session.rs`. Done.
-2. Messages, login, and passing everything through. Done: all 235 regression tests and 130 isolation tests of PostgreSQL 18 pass through FunCache, as they do directly ([how](../tests/suites/README.md#postgresql)).
-3. Caching with both protocols, comments, rules and refreshes.
-4. Following changes.
-5. Replicas, failover, limits.
+## How it is tested
 
-Versions 14 to 18.
+- All 235 regression tests and 130 isolation tests of PostgreSQL 18 pass through FunCache as they do directly ([how](../tests/suites/README.md#postgresql)). With every possible query cached for an hour, all pass but one: it counts what
+  a *login* has written, which is a change by another session.
+- `tests/integration/pgcache.py` compares every byte of answers from the cache with those of the server, for some 30 sequences of messages, and tests what is described above, on versions 14 and 18, also with psycopg and asyncpg.

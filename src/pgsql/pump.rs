@@ -3,7 +3,7 @@
 //! PostgreSQL clients may send more while results arrive, and the server can say something at any time. So neither
 //! direction may ever wait for the other.
 
-use super::wire::Tracker;
+use super::wire::{Grabbed, Tracker};
 use crate::mysql::wire::{Conn, Io};
 use bytes::{Buf, BytesMut};
 use std::io;
@@ -83,10 +83,13 @@ pub struct State {
     pub transaction: u8,
     /// Queries started by the client.
     pub queries: u64,
+    /// Messages that no Sync has followed yet.
+    pub loose: bool,
+    pub errors: u64,
 }
 impl State {
     pub fn idle(&self) -> bool {
-        self.waiting == 0 && self.transaction == b'I'
+        self.waiting == 0 && !self.loose
     }
 }
 
@@ -97,16 +100,19 @@ pub struct Pump {
 }
 
 pub enum Event {
-    /// `state` has changed.
+    /// `state` has changed, or everything is done.
     Changed,
     End,
 }
 
 impl Pump {
     /// `client.rbuf` may have the start of what is to be passed on.
-    pub fn new(client: &mut Conn, back: &mut Conn, transaction: u8) -> Self {
-        let mut p =
-            Pump { up: Way::default(), down: Way::default(), state: State { waiting: 0, transaction, queries: 0 } };
+    /// `waiting`: requests that the server is working on already.
+    pub fn new(client: &mut Conn, back: &mut Conn, transaction: u8, waiting: u64) -> Self {
+        let state = State { waiting, transaction, queries: 0, loose: false, errors: 0 };
+        let mut p = Pump { up: Way::default(), down: Way::default(), state };
+        p.up.track.grab = b"PBECQ";
+        p.down.track.grab = b"S";
         p.up.buf = std::mem::take(&mut client.rbuf);
         p.down.buf = std::mem::take(&mut back.rbuf);
         let (up, down) = (p.up.buf.clone(), p.down.buf.clone());
@@ -114,9 +120,13 @@ impl Pump {
         p.down.track.feed(&down, |k, s| p.state.received(k, s));
         p
     }
-    /// Is nothing on its way?
-    pub fn quiet(&self) -> bool {
-        self.up.empty() && self.down.empty()
+    /// What the client has asked for, and the parameters that the server has told.
+    pub fn got(&mut self) -> (Vec<Grabbed>, Vec<Grabbed>) {
+        (std::mem::take(&mut self.up.track.got), std::mem::take(&mut self.down.track.got))
+    }
+    /// Is nothing on its way, and nothing open?
+    pub fn done(&self) -> bool {
+        self.state.idle() && self.up.empty() && self.down.empty()
     }
     /// Cancel-safe.
     pub async fn run(&mut self, client: &mut Conn, back: &mut Conn) -> io::Result<Event> {
@@ -134,7 +144,7 @@ impl Pump {
                 let _ = self.down.poll(cx, &mut back.io, &mut client.io, &mut |k, s| state.received(k, s));
                 return Poll::Ready(Err(e));
             }
-            if before != (self.state.waiting > 0, self.state.transaction, self.state.queries) {
+            if before != (self.state.waiting > 0, self.state.transaction, self.state.queries) || self.done() {
                 return Poll::Ready(Ok(Event::Changed));
             }
             Poll::Pending
@@ -147,7 +157,8 @@ impl State {
     fn sent(&mut self, kind: u8) {
         match kind {
             // Query, Sync, FunctionCall: the server answers with one ReadyForQuery each.
-            b'Q' | b'S' | b'F' => self.waiting += 1,
+            b'Q' | b'S' | b'F' => (self.waiting, self.loose) = (self.waiting + 1, self.loose && kind != b'S'),
+            b'P' | b'B' | b'D' | b'E' | b'C' => self.loose = true,
             _ => {}
         }
         // Execute.
@@ -160,6 +171,7 @@ impl State {
             self.waiting = self.waiting.saturating_sub(1);
             self.transaction = state;
         }
+        self.errors += (kind == b'E') as u64;
     }
 }
 
@@ -178,8 +190,14 @@ mod tests {
         let (mut s, b) = UnixStream::pair().unwrap();
         let (mut a, mut b) = (Conn::new(Sock::Unix(a)), Conn::new(Sock::Unix(b)));
         let proxy = tokio::spawn(async move {
-            let mut p = Pump::new(&mut a, &mut b, b'I');
-            while let Event::Changed = p.run(&mut a, &mut b).await.unwrap() {}
+            let mut p = Pump::new(&mut a, &mut b, b'I', 0);
+            // A session leaves the pump when everything is done.
+            while !(p.done() && p.state.queries == 1) {
+                if let Event::End = p.run(&mut a, &mut b).await.unwrap() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
             (p.state.queries, p.state.waiting, p.state.transaction)
         });
         let (up, down) = (build(b'Q', &[7; 3 << 20]), [build(b'D', &[9; 3 << 20]), build(b'Z', b"T")].concat());
@@ -189,9 +207,10 @@ mod tests {
                 // First everything out. The client reads that only after it has sent everything itself.
                 let (mut r, mut w) = s.split();
                 let mut got = vec![0; up.len()];
+                r.read_exact(&mut got[..5]).await.unwrap();
                 let (x, y) = tokio::join!(w.write_all(&down), async {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    r.read_exact(&mut got).await
+                    r.read_exact(&mut got[5..]).await
                 });
                 x.unwrap();
                 y.unwrap();

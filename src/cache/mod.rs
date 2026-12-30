@@ -2,7 +2,7 @@
 
 pub mod fdb;
 
-use crate::policy::{Mins, Policy};
+use crate::policy::{Mins, Policy, Reads};
 use crate::sql::Directive;
 use crate::stats::{Digest, Stripes, add, inc, now_ms};
 use crate::tenants::Tenant;
@@ -41,8 +41,9 @@ pub struct Spec {
     pub ctx: Arc<Ctx>,
     pub cmd: Cmd,
     pub digest: Arc<Digest>,
-    /// With their databases.
+    /// The full names of its tables.
     pub tables: Arc<[String]>,
+    pub reads: Reads,
     pub directive: Option<Directive>,
     /// When changes of the tables matter.
     pub mins: Mins,
@@ -548,6 +549,7 @@ mod tests {
             cmd: Cmd::Query(sql),
             digest,
             tables: vec![].into(),
+            reads: Default::default(),
             directive: None,
             mins: Mins { each: Arc::new([]), least: 0, unknown: false },
         });

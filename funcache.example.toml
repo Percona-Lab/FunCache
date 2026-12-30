@@ -3,7 +3,7 @@
 # Name of the database behind the proxy. Proxies with the same name and the same fdb.prefix share results.
 # With several server groups, each has a name of its own; see [[group]] at the end.
 cluster = "default"
-# mysql (also MariaDB) or postgresql (experimental, nothing is cached yet: docs/postgresql.md). Can be set per group.
+# mysql (also MariaDB) or postgresql (experimental: docs/postgresql.md). Can be set per group.
 protocol = "mysql"
 # One address or a list. A path is a Unix socket: ["0.0.0.0:3307", "/run/funcache/mysql.sock"]
 listen = "127.0.0.1:3307"

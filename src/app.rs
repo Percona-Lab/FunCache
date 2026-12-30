@@ -170,6 +170,10 @@ pub struct App {
     pub state: Option<Arc<Fdb>>,
     pub backend: Arc<Backend>,
     pub dedicated: Dedicated,
+    /// The same for PostgreSQL: connections of the prefetch account, and the state each was left in.
+    pub pg_dedicated: Mutex<Vec<(crate::pgsql::auth::Own, u128)>>,
+    /// What functions of PostgreSQL do.
+    pub functions: Arc<crate::pgsql::names::Functions>,
     pub sched: Scheduler,
     pub refresh_slots: Arc<Semaphore>,
     /// Sessions that can run refreshes, by session state.
@@ -220,6 +224,8 @@ impl App {
             state,
             backend: Arc::new(Backend::new(&cfg)?),
             dedicated: Default::default(),
+            pg_dedicated: Default::default(),
+            functions: Default::default(),
             sched: Default::default(),
             refresh_slots: Arc::new(Semaphore::new(cfg.prefetch.concurrency)),
             sessions: DashMap::new(),
@@ -231,6 +237,9 @@ impl App {
         Ok(app)
     }
 
+    pub fn postgresql(&self) -> bool {
+        self.cfg.protocol == crate::config::Protocol::Postgresql
+    }
     /// Has this group a part of the local cache for itself?
     pub fn own_local(&self) -> bool {
         self.quota.load().local_size.is_some()
@@ -446,10 +455,11 @@ impl App {
             let Some(f) = self.cfg.policy.file.as_deref().filter(|f| std::path::Path::new(f).exists()) else {
                 return Ok(None);
             };
+            let pg = self.postgresql();
             let r: Rules = toml::from_str(&std::fs::read_to_string(f)?).with_context(|| format!("reading {f}"))?;
             let (mut out, mut none) = (Rules::default(), Default::default());
             for c in r.changes() {
-                c.check().with_context(|| format!("in {f}"))?.apply(&mut out, &mut none, 0);
+                c.check(pg).with_context(|| format!("in {f}"))?.apply(&mut out, &mut none, 0);
             }
             Ok(Some(out))
         };
@@ -473,7 +483,7 @@ impl App {
 
     /// Change rules or flush. Takes effect here at once and on other proxies within moments.
     pub async fn change(&self, changes: Vec<Change>) -> Result<()> {
-        let changes: Vec<Change> = changes.into_iter().map(Change::check).collect::<Result<_>>()?;
+        let changes: Vec<Change> = changes.into_iter().map(|c| c.check(self.postgresql())).collect::<Result<_>>()?;
         for c in &changes {
             if let Change::Quota(None, Some(Quota { local_size: Some(s), .. })) = c {
                 self.common.check_part(&self.cfg.cluster, s.0)?;

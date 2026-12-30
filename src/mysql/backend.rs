@@ -66,7 +66,7 @@ struct Idle {
 }
 
 pub struct Backend {
-    cfg: config::Backend,
+    pub cfg: config::Backend,
     pool_cfg: config::Pool,
     tls: Option<tokio_rustls::TlsConnector>,
     pub servers: Arc<Topology>,
@@ -199,6 +199,10 @@ impl Backend {
             s.info.store(Some(Arc::new(info)));
         }
         Ok((c, id, seq))
+    }
+
+    pub fn cleartext_logins(&self) -> bool {
+        self.cfg.cleartext_logins
     }
 
     pub fn start_monitoring(self: &Arc<Self>) {
@@ -438,7 +442,8 @@ pub struct Exec {
     pub status: Option<u16>,
     pub warnings: u16,
     pub result_sets: u32,
-    pub error: Option<u16>,
+    /// The number of MySQL, or the SQLSTATE of PostgreSQL read as a number to base 36.
+    pub error: Option<u32>,
     pub stmt: Option<(u32, u16)>,
     pub status_at: Vec<u32>,
     pub wire: Option<Bytes>,
@@ -560,7 +565,7 @@ pub async fn exchange(
         status: sc.status,
         warnings: sc.warnings,
         result_sets: sc.result_sets,
-        error: sc.error,
+        error: sc.error.map(u32::from),
         stmt: sc.stmt,
         status_at: sc.status_at,
         wire: keep.then(|| out.freeze()),

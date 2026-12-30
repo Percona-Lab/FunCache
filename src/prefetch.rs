@@ -142,7 +142,7 @@ enum Next {
 async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     let spec = &e.spec;
     let policy = app.policy.load_full();
-    let Ok(grant) = policy.decide(&spec.ctx.user, &spec.ctx.db, &spec.digest, spec.directive) else {
+    let Ok(grant) = policy.decide(&spec.ctx.user, &spec.reads, &spec.digest, spec.directive) else {
         return Next::LetExpire;
     };
     if grant.prefetch == Some(false) || e.flushed(&policy) {
@@ -237,7 +237,11 @@ pub fn storable(x: &Exec, (created, pos): (u64, u64), ttl_ms: u64, client_run: u
 async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Option<Exec>> {
     let max = app.cfg.cache.max_result.0 as usize;
     let limit = app.db_timeout(&spec.ctx.tenant);
-    if spec.ctx.replayable {
+    if app.postgresql() {
+        if let Some(x) = crate::pgsql::auth::refresh(app, spec, max, limit).await? {
+            return Ok(Some(x));
+        }
+    } else if spec.ctx.replayable {
         if let (Some(u), Some(p)) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password) {
             let Some(server) = app.backend.servers.now().primary.clone() else { return Ok(None) };
             let (mut b, state) = match app.dedicated.take(&server, spec.ctx.caps, spec.ctx.id) {

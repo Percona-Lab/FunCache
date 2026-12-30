@@ -10,7 +10,7 @@ use crate::limiter::Work;
 use crate::net::{Peer, Sock, proxy_header};
 use crate::policy::{No, qualify};
 use crate::query::{self, Core, Fault, Member, Placed, Protocol, enter_database, first16};
-use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
+use crate::sql::{self, Block, Directive, Effect, Kind, SetVar};
 use crate::stats::{Client, Digest, Doing, inc, now_ms};
 use crate::tenants::Refused;
 use crate::topology::Server;
@@ -728,7 +728,7 @@ impl Session {
         if d.shape.kind == Kind::Select && d.shape.block != Some(Block::MultiStatement) {
             let mut h = self.q.keyer.clone();
             h.update(b"Q");
-            canon(&mut h, &q, &sc);
+            sc.canon(&mut h, &q);
             let key = first16(h);
             return query::select(self, &f, key, &d, sc.directive, Cmd::Query(p.slice(1..))).await;
         }
@@ -779,7 +779,7 @@ impl Session {
         if let Some((id, params)) = x.stmt.filter(|_| x.error.is_none()) {
             let digest = self.q.app.reg.digest(&sql, &sc);
             let mut h = blake3::Hasher::new();
-            canon(&mut h, &sql, &sc);
+            sc.canon(&mut h, &sql);
             let effects = if digest.shape.kind == Kind::Select { vec![] } else { sql::effects(&sql, &sc) };
             let st = Stmt {
                 sql: exact(&sent.map_or(sql, |s| s.slice(1..))),
@@ -890,20 +890,5 @@ impl Protocol for Session {
     }
     async fn refuse(&mut self, f: &Bytes, why: &str) -> Result<()> {
         Ok(self.client.send(&error(f[3].wrapping_add(1), 1226, "42000", why)).await?)
-    }
-}
-
-/// Hash the statement text without comments and outer white space.
-fn canon(h: &mut blake3::Hasher, q: &[u8], sc: &Scan) {
-    let last = sc.canon.len().wrapping_sub(1);
-    for (i, &(a, b)) in sc.canon.iter().enumerate() {
-        let mut s = &q[a as usize..b as usize];
-        if i == 0 {
-            s = s.trim_ascii_start();
-        }
-        if i == last {
-            s = s.trim_ascii_end();
-        }
-        h.update(s);
     }
 }

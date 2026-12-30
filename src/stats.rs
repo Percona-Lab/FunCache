@@ -467,12 +467,15 @@ pub const TTLS_MS: [u64; 4] = [1_000, 10_000, 60_000, 600_000];
 
 impl Digest {
     pub fn new(sql: &[u8], sc: &Scan) -> Self {
+        Self::with(sql, sc, sql::shape(sql, sc))
+    }
+    pub fn with(sql: &[u8], sc: &Scan, shape: Shape) -> Self {
         let id = sc.digest(sql);
         Digest {
             id,
             id_text: format!("{id:016x}"),
             text: sc.digest_text(sql),
-            shape: sql::shape(sql, sc),
+            shape,
             c: Default::default(),
             last_no: Mutex::new(None),
             last_seen: AtomicU64::new(now_ms()),
@@ -589,6 +592,10 @@ impl Registry {
     }
 
     pub fn digest(&self, sql: &[u8], sc: &Scan) -> Arc<Digest> {
+        self.digest_by(sql, sc, sql::shape)
+    }
+    /// `shape`: what understands the dialect.
+    pub fn digest_by(&self, sql: &[u8], sc: &Scan, shape: fn(&[u8], &Scan) -> Shape) -> Arc<Digest> {
         let id = sc.digest(sql);
         if let Some(d) = self.digests.get(&id) {
             return d.clone();
@@ -600,7 +607,7 @@ impl Registry {
             let cut = *ages.select_nth_unstable(mid).1;
             self.digests.retain(|_, d| d.last_seen.load(Relaxed) > cut);
         }
-        self.digests.entry(id).or_insert_with(|| Arc::new(Digest::new(sql, sc))).clone()
+        self.digests.entry(id).or_insert_with(|| Arc::new(Digest::with(sql, sc, shape(sql, sc)))).clone()
     }
 
     pub fn sampled(&self, d: &Digest, key: u128) -> bool {

@@ -650,11 +650,6 @@ impl Config {
 
     /// What does not work yet must not look as if it did.
     fn check_postgresql(&self) -> Result<()> {
-        let quotas = [&self.quota, &self.user_quota].into_iter().chain(self.user_quotas.values());
-        let limited = |q: &Quota| {
-            let only = Quota { max_connections: q.max_connections, suspended: q.suspended, ..Default::default() };
-            q.clone().effective() != only.effective()
-        };
         let b = &self.backend;
         for (set, what) in [
             (b.address.0.len() > 1, "several servers in backend.address"),
@@ -663,8 +658,6 @@ impl Config {
             (self.monitor.user.is_some(), "monitor.user"),
             (!self.reads.listen.0.is_empty(), "reads.listen"),
             (self.invalidation.enabled, "invalidation"),
-            (self.prefetch.user.is_some(), "prefetch.user"),
-            (quotas.into_iter().any(limited), "limits other than max_connections"),
         ] {
             ensure!(!set, "not possible with protocol = \"postgresql\" so far: {what}");
         }
@@ -749,7 +742,7 @@ mod tests {
         let pg = "protocol = \"postgresql\"\n";
         assert!(ok(pg).is_ok());
         assert!(ok(&format!("{pg}[invalidation]\nenabled = true\nuser = \"x\"")).unwrap_err().contains("so far"));
-        assert!(ok(&format!("{pg}quota.request_units = 5")).unwrap_err().contains("so far"));
+        assert!(ok(&format!("{pg}quota.request_units = 5")).is_ok());
         assert!(ok(&format!("{pg}user_quota.max_connections = 5")).is_ok());
         // One port for several groups: the user decides.
         let port = "[[group]]\nname = \"a\"\nlisten = \":1\"\n[[group]]\nname = \"b\"\nlisten = \":1\"\n";

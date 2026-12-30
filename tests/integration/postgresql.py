@@ -9,7 +9,7 @@ import asyncio, atexit, os, secrets, socket, subprocess, sys, tempfile, threadin
 import asyncpg, psycopg
 
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "postgres:18"
-NAME, PW, TMP = "fcpostgresql", "pw-" + secrets.token_hex(8), tempfile.mkdtemp()
+NAME, PW, TMP = f"fcpostgresql-{os.getpid()}", "pw-" + secrets.token_hex(8), tempfile.mkdtemp()
 HOST = subprocess.run(["docker", "network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"], capture_output=True, text=True).stdout.strip()
 failed = []
 

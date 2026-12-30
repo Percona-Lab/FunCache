@@ -5,7 +5,7 @@ use crate::config::{Compress, Mcp, Quota, Share};
 use crate::dbload::DbLimits;
 use crate::limiter::Limiter;
 use crate::mcp::{self, Access};
-use crate::policy::{Change, InTransaction, No, QueryRule, Source, TableRule, UserRule};
+use crate::policy::{Change, InTransaction, No, QueryRule, Reads, Source, TableRule, UserRule};
 use crate::report::{self, pct};
 use crate::sharing::{self, Lock};
 use crate::stats::{self, BUCKETS_US, Digest, HistCounts, Row, SOURCE_NAMES, now_ms};
@@ -172,16 +172,22 @@ fn shared_cache(a: &App, d: &Digest, ttl_ms: u64) -> Value {
 }
 
 async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
-    let sc = crate::sql::scan(q.sql.as_bytes(), false);
-    let d = Digest::new(q.sql.as_bytes(), &sc);
+    let (sc, d, reads) = if a.postgresql() {
+        crate::pgsql::names::understand(&a, q.sql.as_bytes(), &q.user, &q.database)
+    } else {
+        let sc = crate::sql::scan(q.sql.as_bytes(), false);
+        let d = Digest::new(q.sql.as_bytes(), &sc);
+        let reads = Reads::new(&d, &q.database);
+        (sc, d, reads)
+    };
     let policy = a.policy.load();
-    let r = policy.decide(&q.user, &q.database, &d, sc.directive);
+    let r = policy.decide(&q.user, &reads, &d, sc.directive);
     let known = a.reg.digests.get(&d.id).map(|k| k.clone());
     let mut v = json!({
         "id": d.id_text,
         "pattern": d.text,
         "cached": r.is_ok(),
-        "tables": d.shape.tables.iter().map(|t| crate::policy::qualify(t, &q.database)).collect::<Vec<_>>(),
+        "tables": reads.tables[..],
     });
     match r {
         Ok(g) => {
@@ -193,8 +199,7 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
                 Source::Table => "the rules for its tables",
             });
             if a.changes.on {
-                let t: Vec<_> = d.shape.tables.iter().map(|t| crate::policy::qualify(t, &q.database)).collect();
-                let m = policy.mins(&q.user, &d, &t, sc.directive, a.changes.min_ttl);
+                let m = policy.mins(&q.user, &d, &reads, sc.directive, a.changes.min_ttl);
                 v["min_ttl_ms"] = json!(m.least.min(g.ttl_ms));
                 v["ends_early"] = json!(match m.unknown {
                     true => "when any table changes, because it is not known which ones it reads",
@@ -231,7 +236,7 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
         notes
             .push("min_ttl has no effect: this server group does not follow changes in the database ([invalidation]).");
     }
-    if d.shape.nondeterministic {
+    if reads.nondeterministic {
         notes.push(
             "It uses NOW(), RAND() or similar. Rules for tables or users do not cache it; a comment or a rule for the \
              pattern does, and then the answer has the value from when it was stored.",

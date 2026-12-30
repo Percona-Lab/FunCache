@@ -106,7 +106,7 @@ pub struct QueryRule {
 #[serde(default, deny_unknown_fields)]
 pub struct Rules {
     pub users: BTreeMap<String, UserRule>,
-    /// `db.table`, `db.*` or `*`; the most specific entry applies.
+    /// `db.table`, `db.*` or `*`, for PostgreSQL also `db.schema.table` and `db.schema.*`; the most specific entry applies.
     pub tables: BTreeMap<String, TableRule>,
     /// Keyed by query id, 16 hex digits.
     pub queries: BTreeMap<String, QueryRule>,
@@ -219,13 +219,66 @@ pub fn qualify(table: &str, db: &str) -> String {
     if table.contains('.') { table.to_string() } else { format!("{}.{table}", db.to_lowercase()) }
 }
 
+/// What a query reads, as far as it is known.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reads {
+    /// Full names, in lower case: `db.table`, for PostgreSQL `db.schema.table`.
+    pub tables: Arc<[String]>,
+    /// How many of these names belong to each table of the query, if some have several: it is one of them,
+    /// depending on what exists in the schemas of the search path.
+    pub names: Option<Arc<[u16]>>,
+    /// Which of them it is, for each table; as large as possible if that is not known.
+    pub real: Option<Arc<[u16]>>,
+    /// Some may depend on tables that are not in this list, like views.
+    pub derived: bool,
+    pub unknown: bool,
+    pub nondeterministic: bool,
+    /// Tables that describe the database.
+    pub system: bool,
+}
+impl Reads {
+    /// For MySQL, where the statement itself tells everything.
+    pub fn new(d: &Digest, db: &str) -> Self {
+        let tables: Arc<[String]> = d.shape.tables.iter().map(|t| qualify(t, db)).collect();
+        Reads {
+            system: tables.iter().any(|t| SYSTEM.contains(&t.split('.').next().unwrap_or(""))),
+            tables,
+            names: None,
+            real: None,
+            derived: false,
+            unknown: d.shape.tables_unknown,
+            nondeterministic: d.shape.nondeterministic,
+        }
+    }
+    /// The names of each table.
+    fn each(&self) -> impl Iterator<Item = &[String]> {
+        let n = self.names.as_ref().map_or(self.tables.len(), |n| n.len());
+        let mut at = 0;
+        (0..n).map(move |i| {
+            let from = at;
+            at += self.names.as_ref().map_or(1, |n| n[i] as usize);
+            &self.tables[from..at]
+        })
+    }
+}
+
 impl Policy {
     fn table_rule(&self, full: &str) -> Option<&TableRule> {
         let t = &self.rules.tables;
         if t.is_empty() {
             return None;
         }
-        t.get(full).or_else(|| t.get(&format!("{}.*", full.split('.').next().unwrap_or("")))).or_else(|| t.get("*"))
+        let mut wild = None;
+        let mut head = full;
+        while let (None, Some((h, _))) = (wild, head.rsplit_once('.')) {
+            (wild, head) = (t.get(&format!("{h}.*")), h);
+        }
+        t.get(full).or(wild).or_else(|| t.get("*"))
+    }
+
+    /// Does it matter for the rules which of these tables is meant?
+    pub fn differ(&self, names: &[String]) -> bool {
+        names.iter().any(|t| self.table_rule(t).is_some()) && names.iter().any(|t| self.table_rule(t).is_none())
     }
 
     pub fn group(&self, user: &str) -> Option<&str> {
@@ -234,7 +287,7 @@ impl Policy {
 
     /// Order: comment, query rule, then the user and table rules together. The specific sources name one
     /// query, so they may allow more than the broad ones; `hard` table limits apply to all.
-    pub fn decide(&self, user: &str, db: &str, d: &Digest, dir: Option<Directive>) -> Result<Grant, No> {
+    pub fn decide(&self, user: &str, reads: &Reads, d: &Digest, dir: Option<Directive>) -> Result<Grant, No> {
         if let Some(b) = d.shape.block {
             return Err(No::Block(b));
         }
@@ -254,22 +307,24 @@ impl Policy {
             return Err(No::RuleOff);
         }
         let (mut soft_cap, mut hard_cap, mut all_listed) = (u64::MAX, u64::MAX, true);
-        for t in &d.shape.tables {
-            match self.table_rule(&qualify(t, db)) {
-                Some(r) => {
-                    let ttl = r.ttl.unwrap_or(0);
-                    soft_cap = soft_cap.min(ttl);
-                    if r.hard {
-                        hard_cap = hard_cap.min(ttl);
-                    }
+        for (i, names) in reads.each().enumerate() {
+            let mut listed = false;
+            // A rule for a table that hides behind the same name does not permit anything, but it can limit.
+            let real = reads.real.as_ref().and_then(|r| names.get(r[i] as usize));
+            for (t, r) in names.iter().filter_map(|t| Some((t, self.table_rule(t)?))) {
+                let ttl = r.ttl.unwrap_or(0);
+                soft_cap = soft_cap.min(ttl);
+                if r.hard {
+                    hard_cap = hard_cap.min(ttl);
                 }
-                None => all_listed = false,
+                listed |= real.is_none_or(|r| r == t);
             }
+            all_listed &= listed;
         }
         let (ttl, source) = match explicit {
             Some((t, s)) => {
                 // If the tables cannot be determined, a hard limit might be missed.
-                if d.shape.tables_unknown && self.rules.tables.values().any(|t| t.hard) {
+                if reads.unknown && self.rules.tables.values().any(|t| t.hard) {
                     return Err(No::TablesUnknown);
                 }
                 (t.min(hard_cap), s)
@@ -279,16 +334,16 @@ impl Policy {
                 if user_ttl.is_none() && self.rules.tables.is_empty() {
                     return Err(No::NoRule);
                 }
-                if d.shape.tables_unknown {
+                if reads.unknown {
                     return Err(No::TablesUnknown);
                 }
-                if d.shape.tables.is_empty() {
+                if reads.tables.is_empty() {
                     return Err(No::NoTables);
                 }
-                if d.shape.nondeterministic {
+                if reads.nondeterministic {
                     return Err(No::Nondeterministic);
                 }
-                if d.shape.tables.iter().any(|t| SYSTEM.contains(&qualify(t, db).split('.').next().unwrap_or(""))) {
+                if reads.system {
                     return Err(No::SystemTable);
                 }
                 match user_ttl {
@@ -307,8 +362,8 @@ impl Policy {
     }
 
     /// Order: comment, query rule, table rule, user rule, default of the group. A `hard` table rule also limits the
-    /// first two. `tables` are those of the query, with their databases.
-    pub fn mins(&self, user: &str, d: &Digest, tables: &[String], dir: Option<Directive>, default: u64) -> Mins {
+    /// first two.
+    pub fn mins(&self, user: &str, d: &Digest, reads: &Reads, dir: Option<Directive>, default: u64) -> Mins {
         let ur = self.rules.users.get(user);
         let dir = dir.filter(|_| !ur.is_some_and(|u| u.ignore_comments));
         let explicit =
@@ -319,8 +374,8 @@ impl Policy {
             (None, Some(TableRule { min_ttl: Some(m), .. })) => *m,
             _ => base,
         };
-        let each: Arc<[u64]> = tables.iter().map(one).collect();
-        let unknown = d.shape.tables_unknown;
+        let each: Arc<[u64]> = reads.tables.iter().map(one).collect();
+        let unknown = reads.unknown;
         let least = each.iter().copied().min().unwrap_or(base);
         Mins { least: if unknown { least.min(base) } else { least }, each, unknown }
     }
@@ -357,19 +412,27 @@ pub enum Change {
 
 impl Change {
     /// Bring names into the form used for lookups and reject what could never match.
-    pub fn check(mut self) -> anyhow::Result<Self> {
+    /// `pg`: for PostgreSQL, where tables are in schemas.
+    pub fn check(mut self, pg: bool) -> anyhow::Result<Self> {
+        let parts = |n: &str| n.split('.').filter(|p| !p.is_empty()).count();
+        let wild = |n: &str| n == "*" || n.ends_with(".*") && parts(n) == n.split('.').count();
         match &mut self {
             Change::User(n, _) => anyhow::ensure!(!n.is_empty(), "empty user name"),
             Change::Table(n, _) => {
                 *n = n.to_lowercase();
-                anyhow::ensure!(
-                    n == "*" || n.split('.').filter(|p| !p.is_empty()).count() == 2,
-                    "use db.table, db.* or *"
-                );
+                if pg {
+                    let ok = parts(n) == 3 || wild(n) && parts(n) < 3;
+                    anyhow::ensure!(ok, "use database.schema.table, database.schema.*, database.* or *");
+                } else {
+                    anyhow::ensure!(n == "*" || parts(n) == 2, "use db.table, db.* or *");
+                }
             }
             Change::FlushTable(n) => {
                 *n = n.to_lowercase();
-                anyhow::ensure!(n.split('.').filter(|p| !p.is_empty()).count() == 2, "use db.table");
+                match pg {
+                    true => anyhow::ensure!(parts(n) == 3, "use database.schema.table"),
+                    false => anyhow::ensure!(parts(n) == 2, "use db.table"),
+                }
             }
             Change::Query(n, _) | Change::FlushQuery(n) => {
                 *n = n.to_lowercase();
@@ -435,7 +498,7 @@ mod tests {
     fn ask(p: &Policy, user: &str, q: &str) -> Result<(u64, Source), No> {
         let s = sql::scan(q.as_bytes(), false);
         let d = Digest::new(q.as_bytes(), &s);
-        p.decide(user, "Shop", &d, s.directive).map(|g| (g.ttl_ms, g.source))
+        p.decide(user, &Reads::new(&d, "Shop"), &d, s.directive).map(|g| (g.ttl_ms, g.source))
     }
 
     #[test]
@@ -480,8 +543,7 @@ mod tests {
         let ask = |p: &Policy, user: &str, q: &str| {
             let s = sql::scan(q.as_bytes(), false);
             let d = Digest::new(q.as_bytes(), &s);
-            let t: Vec<_> = d.shape.tables.iter().map(|t| qualify(t, "Shop")).collect();
-            let m = p.mins(user, &d, &t, s.directive, 1_000);
+            let m = p.mins(user, &d, &Reads::new(&d, "Shop"), s.directive, 1_000);
             (m.each.to_vec(), m.least)
         };
         assert_eq!(ask(&p, "app", "select * from hits, items, cash"), (vec![0, 9_000, 3_000], 0));
@@ -500,7 +562,7 @@ mod tests {
     fn bad_input() {
         assert!(toml::from_str::<Rules>("[tables]\n\"a.b\" = { ttl = \"5 parsecs\" }").is_err());
         assert!(toml::from_str::<Rules>("[tables]\n\"a.b\" = { tll = \"5s\" }").is_err());
-        assert!(Change::Table("nodb".into(), None).check().is_err());
-        assert!(Change::FlushQuery("xyz".into()).check().is_err());
+        assert!(Change::Table("nodb".into(), None).check(false).is_err());
+        assert!(Change::FlushQuery("xyz".into()).check(false).is_err());
     }
 }

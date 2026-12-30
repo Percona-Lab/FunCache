@@ -1,6 +1,10 @@
-//! PostgreSQL. So far, everything passes through; nothing comes from the cache.
+//! PostgreSQL: messages, logins, sessions, and what its SQL means.
 
+pub mod auth;
+pub mod exchange;
 mod login;
+pub mod names;
 mod pump;
 pub mod session;
+pub mod sql;
 mod wire;

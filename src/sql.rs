@@ -33,7 +33,7 @@ pub struct Tok {
 }
 
 impl Tok {
-    fn text<'a>(&self, sql: &'a [u8]) -> &'a [u8] {
+    pub fn text<'a>(&self, sql: &'a [u8]) -> &'a [u8] {
         &sql[self.s as usize..self.e as usize]
     }
 }
@@ -83,7 +83,7 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
     Some((v * mult) as u64)
 }
 
-fn parse_directive(body: &str) -> Option<Directive> {
+pub fn parse_directive(body: &str) -> Option<Directive> {
     let body = body.trim();
     if let Some(rest) = body.strip_prefix('+').unwrap_or(body).trim_start().strip_prefix("sqlcache:") {
         let mut d = Directive::default();
@@ -288,7 +288,7 @@ pub fn scan(sql: &[u8], nobs: bool) -> Scan {
     out
 }
 
-fn num(sql: &[u8], i: &mut usize) {
+pub fn num(sql: &[u8], i: &mut usize) {
     while *i < sql.len()
         && (is_word(sql[*i])
             || sql[*i] == b'.'
@@ -301,11 +301,26 @@ fn num(sql: &[u8], i: &mut usize) {
     }
 }
 
-fn find(h: &[u8], needle: &[u8]) -> Option<usize> {
+pub fn find(h: &[u8], needle: &[u8]) -> Option<usize> {
     h.windows(needle.len()).position(|w| w == needle)
 }
 
 impl Scan {
+    /// Hash the statement text without comments and outer white space.
+    pub fn canon(&self, h: &mut blake3::Hasher, q: &[u8]) {
+        let last = self.canon.len().wrapping_sub(1);
+        for (i, &(a, b)) in self.canon.iter().enumerate() {
+            let mut s = &q[a as usize..b as usize];
+            if i == 0 {
+                s = s.trim_ascii_start();
+            }
+            if i == last {
+                s = s.trim_ascii_end();
+            }
+            h.update(s);
+        }
+    }
+
     /// Hash of the statement pattern: literals become `?`, lists collapse, unquoted words ignore case.
     pub fn digest(&self, sql: &[u8]) -> u64 {
         struct H(Xxh3);
@@ -326,7 +341,9 @@ impl Scan {
             fn put(&mut self, b: &[u8], glued: bool) {
                 let tight = (glued && b == b"(")
                     || matches!(b, b"," | b")" | b"." | b";")
-                    || matches!(self.0.last(), Some(b'(' | b'.') | None);
+                    || (glued && b == b":")
+                    || matches!(self.0.last(), Some(b'(' | b'.') | None)
+                    || self.0.ends_with(b"::");
                 if !tight {
                     self.0.push(b' ');
                 }
@@ -442,17 +459,20 @@ pub struct Shape {
     pub tables: Vec<String>,
     pub tables_unknown: bool,
     pub block: Option<Block>,
+    /// Names of called functions, if the server has to be asked about them.
+    pub functions: Vec<String>,
     /// Uses NOW(), RAND() and the like: only cached when asked for explicitly.
     pub nondeterministic: bool,
 }
 
-fn word_eq(sql: &[u8], t: &Tok, w: &str) -> bool {
+pub fn word_eq(sql: &[u8], t: &Tok, w: &str) -> bool {
     t.t == T::Word && t.text(sql).eq_ignore_ascii_case(w.as_bytes())
 }
-fn lower(sql: &[u8], t: &Tok) -> String {
+/// A word or name as it is compared: without quotes, in lower case.
+pub fn lower(sql: &[u8], t: &Tok) -> String {
     let x = String::from_utf8_lossy(t.text(sql));
     match t.t {
-        T::Ident => x[1..x.len().saturating_sub(1).max(1)].replace("``", "`").to_lowercase(),
+        T::Ident => x[1..x.len().saturating_sub(1).max(1)].replace("``", "`").replace("\"\"", "\"").to_lowercase(),
         _ => x.to_lowercase(),
     }
 }
@@ -588,7 +608,7 @@ pub fn shape(sql: &[u8], sc: &Scan) -> Shape {
         block = Some(if block == Some(Block::MultiStatement) { Block::MultiStatement } else { Block::NotSelect });
     }
     let (tables, tables_unknown) = tables(sql, toks);
-    Shape { kind, tables, tables_unknown: tables_unknown || sc.broken, block, nondeterministic }
+    Shape { kind, tables, tables_unknown: tables_unknown || sc.broken, block, functions: vec![], nondeterministic }
 }
 
 /// Collect table names. Returns (names, unsure).
@@ -705,7 +725,7 @@ fn in_index_hint(sql: &[u8], toks: &[Tok], i: usize) -> bool {
 fn in_for_hint(sql: &[u8], toks: &[Tok], i: usize) -> bool {
     i > 1 && word_eq(sql, &toks[i - 1], "for") && in_index_hint(sql, toks, i - 1)
 }
-fn kw_call(toks: &[Tok], i: usize) -> bool {
+pub fn kw_call(toks: &[Tok], i: usize) -> bool {
     toks.get(i + 1).is_some_and(|n| n.t == T::P(b'('))
 }
 fn prev_word(sql: &[u8], toks: &[Tok], i: usize) -> String {
@@ -713,7 +733,7 @@ fn prev_word(sql: &[u8], toks: &[Tok], i: usize) -> String {
 }
 
 /// (name, index of the token that closes its definition, recursive)
-fn ctes(sql: &[u8], toks: &[Tok]) -> Vec<(String, usize, bool)> {
+pub fn ctes(sql: &[u8], toks: &[Tok]) -> Vec<(String, usize, bool)> {
     let mut out = vec![];
     let close = |mut i: usize| {
         let mut d = 0;

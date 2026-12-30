@@ -63,6 +63,9 @@ The tests of PostgreSQL connect with its own `psql` and compare with recorded re
 FUNCACHE=target/release/funcache tests/suites/pg.sh /tmp/pg
 ```
 
-2026-12-30, PostgreSQL 18.7: 235 of 235 regression tests and 130 of 130 isolation tests pass, directly and through FunCache. FunCache does not cache for PostgreSQL yet, so this is about the protocol only.
+2026-12-30, PostgreSQL 18.7: 235 of 235 regression tests and 130 of 130 isolation tests pass, directly and through FunCache.
+
+With `TTL=1h`, every query that can be cached is, for an hour. This tests above all that a session sees its own changes. Then `event_trigger_login` differs, as it must: it counts what a *login* has written, which is another session.
+This way `pg.sh` found that a session did not see what its statements had changed by triggers, cascades, rules, partitions or through views; that is fixed.
 
 **AI disclosure.** The runner was written, and the differences were sorted, by an AI assistant (Claude). A person has only spot-checked them. There may be mistakes.
