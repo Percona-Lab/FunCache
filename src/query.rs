@@ -1,0 +1,736 @@
+//! The life of a query that may come from the cache, whatever the protocol of the client.
+
+use crate::app::{Acquired, App, Handle};
+use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, wait};
+use crate::dbload::{Held, Late, Waited};
+use crate::invalidate::Old;
+use crate::limiter::Work;
+use crate::mysql::backend::{Exec, Want};
+use crate::policy::{Grant, InTransaction, Mins, No, Policy, qualify};
+use crate::prefetch::{insert, storable};
+use crate::sql::{Block, Directive};
+use crate::stats::{Digest, Source, TTLS_MS, add, inc, now_ms};
+use crate::tenants::Seat;
+use crate::topology::Server;
+use anyhow::{Result, bail};
+use bytes::Bytes;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+/// Why the server did not finish a query.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    /// The time limit that FunCache has set.
+    TimeLimit,
+    /// Something else that says nothing about the query itself.
+    Interrupted,
+    Other,
+}
+
+/// A session of a client, for what depends on the protocol.
+pub trait Protocol {
+    fn q(&mut self) -> &mut Core;
+    /// Can the text of queries be understood, with the character set of the session?
+    fn fit(&self) -> bool;
+    /// Is this all of the query? Very large ones come in parts.
+    fn whole(frame: &Bytes) -> bool;
+    /// What it takes to run queries of this session again.
+    fn about(&mut self) -> Arc<Ctx>;
+    fn fault(&self, x: &Exec) -> Option<Fault>;
+    /// Let the server end queries after this time in ms; 0 = no limit.
+    async fn limit_time(&mut self, ms: u64) -> Result<()>;
+    /// Wait until the client sends something, or closes the connection: 0. Cancel-safe.
+    async fn client_input(&mut self) -> std::io::Result<usize>;
+    /// Run a query on the server and pass the response to the client.
+    async fn run(&mut self, frame: &Bytes, want: Want<'_>) -> Result<Exec>;
+    async fn send(&mut self, response: &Bytes) -> Result<()>;
+    async fn send_entry(&mut self, e: &Entry) -> Result<()>;
+    /// An error instead of a result: over a limit.
+    async fn refuse(&mut self, frame: &Bytes, why: &str) -> Result<()>;
+}
+
+/// What sessions of all protocols have.
+pub struct Core {
+    pub app: Arc<App>,
+    pub server: Arc<Server>,
+    pub user: String,
+    pub db: String,
+    pub seat: Seat,
+    pub id: u32,
+    pub handle: Arc<Handle>,
+    /// Available for refreshes.
+    pub registered: bool,
+
+    /// In a transaction.
+    pub open: bool,
+    pub autocommit: bool,
+    /// The session is in a state the proxy cannot describe, so nothing is cached.
+    pub opaque: bool,
+    pub locked: bool,
+    pub temp: HashSet<String>,
+    /// When this session last wrote to a table.
+    wrote: HashMap<String, u64>,
+    wrote_all: u64,
+    /// Written in the open transaction; stamped again when it ends.
+    pending: Vec<Option<String>>,
+    trx_wrote: bool,
+
+    /// Hash of everything in the state of the session that changes results.
+    pub ctx: u128,
+    /// Start of the keys: the same, but with the group if users share results.
+    pub keyer: blake3::Hasher,
+    pub generation: u64,
+    policy: Arc<Policy>,
+    plans: HashMap<u64, Plan>,
+
+    /// Taken from the limits for the current query, before its cost is known.
+    guess: u64,
+    /// What the current query holds of the limits of the database, for the user and the group.
+    held: Vec<Held>,
+    /// For statistics: where the current answer came from, and why it could not come from the cache.
+    pub source: Option<Source>,
+    why: Option<usize>,
+}
+
+#[derive(Clone)]
+struct Plan {
+    grant: Result<Grant, No>,
+    tables: Arc<[String]>,
+    mins: Mins,
+}
+
+/// A statement that may be answered from the cache.
+struct Request<'a> {
+    frame: &'a Bytes,
+    key: Key,
+    digest: &'a Arc<Digest>,
+    directive: Option<Directive>,
+    plan: Plan,
+    cmd: Cmd,
+    since: Instant,
+}
+
+/// Counts a session for its server.
+pub struct Placed(pub Arc<Server>);
+impl Placed {
+    pub fn new(s: Arc<Server>) -> Self {
+        s.sessions.fetch_add(1, Relaxed);
+        Placed(s)
+    }
+}
+impl Drop for Placed {
+    fn drop(&mut self) {
+        self.0.sessions.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Counts a session for its server group.
+pub struct Member(pub Arc<App>);
+impl Member {
+    pub fn new(app: Arc<App>) -> Self {
+        inc(&app.reg.t().connections);
+        inc(&app.reg.open);
+        Member(app)
+    }
+    /// Too many, this one included?
+    pub fn full(&self) -> bool {
+        let r = &self.0;
+        let n = r.reg.open.load(Relaxed) + r.elsewhere.load(Relaxed);
+        r.reg.open.load(Relaxed) > r.cfg.max_connections as u64
+            || r.quota.load().max_connections.is_some_and(|m| n > m as u64)
+    }
+}
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.0.reg.open.fetch_sub(1, Relaxed);
+    }
+}
+
+impl Core {
+    pub fn new(
+        app: Arc<App>,
+        server: Arc<Server>,
+        user: String,
+        db: String,
+        seat: Seat,
+        id: u32,
+        handle: Handle,
+    ) -> Self {
+        Core {
+            policy: app.policy.load_full(),
+            app,
+            server,
+            user,
+            db,
+            seat,
+            id,
+            handle: Arc::new(handle),
+            registered: false,
+            open: false,
+            autocommit: true,
+            opaque: false,
+            locked: false,
+            temp: HashSet::new(),
+            wrote: HashMap::new(),
+            wrote_all: 0,
+            pending: vec![],
+            trx_wrote: false,
+            ctx: 0,
+            keyer: blake3::Hasher::new(),
+            generation: 0,
+            plans: HashMap::new(),
+            guess: 0,
+            held: vec![],
+            source: None,
+            why: None,
+        }
+    }
+
+    /// Recompute everything derived from the state of the session and the rules. `state` is that of the protocol.
+    pub fn rekey(&mut self, account: &str, reads: bool, state: impl FnOnce(&mut dyn FnMut(&[u8]))) {
+        self.unregister();
+        self.policy = self.app.policy.load_full();
+        self.generation = self.policy.generation;
+        self.plans.clear();
+        let mut h = blake3::Hasher::new();
+        let mut put = |b: &[u8]| {
+            h.update(&(b.len() as u32).to_le_bytes());
+            h.update(b);
+        };
+        put(b"funcache-1");
+        put(self.app.cfg.cluster.as_bytes());
+        put(self.db.as_bytes());
+        state(&mut put);
+        if reads && !self.app.cfg.reads.share_results {
+            put(b"replica");
+        }
+        put(b"");
+        let mut ctx = h.clone();
+        ctx.update(account.as_bytes());
+        self.ctx = first16(ctx);
+        let (tag, scope) = match self.policy.group(&self.user) {
+            Some(g) => (b"g", g),
+            None => (b"u", account),
+        };
+        h.update(tag);
+        h.update(&(scope.len() as u32).to_le_bytes());
+        h.update(scope.as_bytes());
+        self.keyer = h;
+    }
+
+    /// After a reset of the session or another login.
+    pub fn clear(&mut self) {
+        self.opaque = false;
+        self.locked = false;
+        self.temp.clear();
+        self.trx_wrote = false;
+        // Ending the transaction rolled it back, so nothing pending became visible.
+        self.pending.clear();
+    }
+    /// Another user has logged in.
+    pub fn forget_writes(&mut self) {
+        self.wrote.clear();
+    }
+
+    /// Does the user not share results with others?
+    fn alone(&self) -> bool {
+        self.policy.group(&self.user).is_none()
+    }
+
+    /// Make this session available for refreshes. Done only once it uses cached queries.
+    fn register(&mut self) {
+        if !self.registered {
+            self.registered = true;
+            self.app.sessions.entry(self.ctx).or_default().insert(self.id as u64, self.handle.clone());
+        }
+    }
+
+    pub fn unregister(&mut self) {
+        if std::mem::take(&mut self.registered) {
+            if let Some(mut m) = self.app.sessions.get_mut(&self.ctx) {
+                m.remove(&(self.id as u64));
+            }
+            self.app.sessions.remove_if(&self.ctx, |_, m| m.is_empty());
+        }
+    }
+
+    /// How old the data of this session's server can be. None = unknown.
+    pub fn behind_ms(&self) -> Option<u64> {
+        self.app.backend.behind_ms(&self.server)
+    }
+
+    fn stamp(&mut self, table: Option<String>) {
+        let now = now_ms();
+        match table {
+            Some(t) if self.wrote.len() < 500 => drop(self.wrote.insert(t, now)),
+            _ => {
+                self.wrote.clear();
+                self.wrote_all = now;
+            }
+        }
+    }
+    /// A statement has written to this table; None = to any.
+    pub fn wrote(&mut self, table: Option<String>) {
+        self.stamp(table.clone());
+        if self.open {
+            self.trx_wrote = true;
+            self.pending.push(table);
+        }
+    }
+    /// The server has told the state of the transaction.
+    pub fn transaction(&mut self, open: bool, autocommit: bool) {
+        (self.open, self.autocommit) = (open, autocommit);
+        if !open {
+            self.trx_wrote = false;
+            if !self.pending.is_empty() {
+                let p = std::mem::take(&mut self.pending);
+                p.into_iter().for_each(|t| self.stamp(t));
+            }
+        }
+    }
+
+    fn plan(&mut self, d: &Digest, dir: Option<Directive>) -> Plan {
+        if dir.is_none() {
+            if let Some(p) = self.plans.get(&d.id) {
+                return p.clone();
+            }
+        }
+        let (user, tables) = (&self.user, d.shape.tables.iter().map(|t| qualify(t, &self.db)));
+        let tables: Arc<[String]> = tables.collect();
+        let p = Plan {
+            grant: self.policy.decide(user, &self.db, d, dir),
+            mins: self.policy.mins(user, d, &tables, dir, self.app.changes.min_ttl),
+            tables,
+        };
+        if dir.is_none() {
+            if self.plans.len() > 1000 {
+                self.plans.clear();
+            }
+            self.plans.insert(d.id, p.clone());
+        }
+        p
+    }
+
+    /// Can this session use cached results for the query right now?
+    fn allowed(&self, d: &Digest) -> Result<(), No> {
+        if self.opaque
+            || self.locked
+            || (!self.temp.is_empty()
+                && d.shape.tables.iter().any(|t| self.temp.contains(t.rsplit('.').next().unwrap_or(t))))
+        {
+            return Err(No::SessionState);
+        }
+        if self.open || !self.autocommit {
+            let u = self.policy.rules.users.get(&self.user).and_then(|u| u.in_transaction);
+            if u.unwrap_or(self.app.cfg.cache.in_transaction) == InTransaction::Never || self.trx_wrote {
+                return Err(No::InTransaction);
+            }
+        }
+        Ok(())
+    }
+
+    /// Results must be newer than this: flushes and the session's own writes.
+    fn floor(&self, d: &Digest, tables: &[String]) -> u64 {
+        let mut t = self.policy.flushed_at(&d.id_text, tables);
+        if self.app.cfg.cache.read_your_writes {
+            t = t.max(self.wrote_all);
+            if !self.wrote.is_empty() {
+                t = if d.shape.tables_unknown {
+                    t.max(self.wrote.values().copied().max().unwrap_or(0))
+                } else {
+                    tables.iter().filter_map(|x| self.wrote.get(x)).copied().fold(t, u64::max)
+                };
+            }
+        }
+        t
+    }
+
+    /// Before a query: wait if the user or the server group has used up its request units.
+    /// Not in a transaction or with locked tables, where others may be waiting for this session.
+    pub async fn wait_for_units(&mut self, d: &Digest) {
+        let (mine, group) = (&self.seat.0.limit, &self.app.limit);
+        if !mine.on() && !group.on() || self.locked || self.open {
+            return;
+        }
+        // At least an answer from memory, as large as others of this pattern. The rest is settled at the end.
+        let bytes = d.c.bytes.load(Relaxed).checked_div(d.c.backend_calls.load(Relaxed)).unwrap_or(0);
+        let guess = Work::Local.cost(bytes);
+        let waited =
+            [mine.take(guess, None).await, group.take(guess, None).await].into_iter().flatten().sum::<Duration>();
+        self.guess = guess;
+        // Less than that is not a limit, only the time to ask FoundationDB.
+        if waited >= Duration::from_millis(10) {
+            let us = waited.as_micros() as u64;
+            let (t, u) = (self.app.reg.t(), self.seat.0.u());
+            inc(&t.waited);
+            add(&t.waited_us, us);
+            inc(&u.waited);
+            add(&u.waited_us, us);
+        }
+    }
+
+    pub fn charge(&mut self, w: Work, bytes: u64) {
+        let guess = std::mem::take(&mut self.guess);
+        self.app.charge(&self.seat.0, guess, w.cost(bytes));
+    }
+
+    pub fn count(&mut self, d: &Digest, r: Result<(), No>) {
+        let t = self.app.reg.t();
+        inc(&t.queries);
+        inc(&self.seat.0.u().queries);
+        inc(&d.c.calls);
+        let now = now_ms();
+        if d.last_seen.load(Relaxed) != now {
+            d.last_seen.store(now, Relaxed);
+        }
+        self.source = Some(Source::Miss);
+        self.why = None;
+        if let Err(no) = r {
+            inc(&t.bypass);
+            inc(&t.not_cached[no.index()]);
+            self.source = Some(Source::Direct);
+            self.why = Some(no.index());
+            let mut last = d.last_no.lock();
+            if *last != Some(no) {
+                *last = Some(no);
+            }
+        }
+    }
+
+    /// A result was there, but outdated.
+    fn count_old(&self, d: &Digest, tables: &[String], why: Option<Old>) {
+        let t = self.app.reg.t();
+        match why {
+            Some(Old::Changed(age, table)) => {
+                inc(&t.changed);
+                inc(&d.c.changed);
+                for i in (0..TTLS_MS.len()).filter(|i| age < TTLS_MS[*i]) {
+                    inc(&t.changed_age[i]);
+                    inc(&d.c.changed_age[i]);
+                }
+                table.into_iter().for_each(|i| self.app.changes.spoiled(&tables[i]));
+            }
+            Some(Old::Unconfirmed) => inc(&t.unconfirmed),
+            None => {}
+        }
+    }
+
+    /// The server ran a query for the client.
+    pub fn ran(&mut self, d: &Digest, x: &Exec, fault: Option<Fault>) {
+        self.held.drain(..).for_each(|h| h.done(x.us));
+        if fault == Some(Fault::TimeLimit) {
+            [&self.app.reg.t().db_timed_out, &self.seat.0.u().db_timed_out].into_iter().for_each(inc);
+        } else if self.seat.0.db.overran(x.us) || self.app.db.overran(x.us) {
+            [&self.app.reg.t().db_overran, &self.seat.0.u().db_overran].into_iter().for_each(inc);
+        }
+        self.charge(if self.why.is_some() { Work::Pass } else { Work::Fill }, x.bytes);
+        self.app.reg.backend(d, x.us, x.bytes, x.error.is_some());
+        let t = self.app.reg.t();
+        let source = if let Some(i) = self.why {
+            add(&t.not_cached_us[i], x.us);
+            Source::Direct
+        } else {
+            Source::Miss
+        };
+        add(&t.bytes[source as usize], x.bytes);
+        add(&self.seat.0.u().backend_us, x.us);
+        add(&self.seat.0.u().sent_bytes, x.bytes);
+    }
+
+    /// Count an answer that did not need the server.
+    fn served(&mut self, d: &Digest, source: Source, bytes: usize, saved_us: u64) {
+        self.source = Some(source);
+        let t = self.app.reg.t();
+        let (all, one) = match source {
+            Source::Local => (&t.hit_local, &d.c.hit_local),
+            Source::Shared => (&t.hit_shared, &d.c.hit_shared),
+            Source::Waited => (&t.coalesced, &d.c.coalesced),
+            Source::Miss | Source::Direct => return,
+        };
+        let work = if let Source::Shared = source { Work::Shared } else { Work::Local };
+        inc(all);
+        inc(one);
+        add(&t.bytes[source as usize], bytes as u64);
+        add(&t.saved_us, saved_us);
+        let u = self.seat.0.u();
+        inc(&u.from_cache);
+        add(&u.saved_us, saved_us);
+        add(&u.sent_bytes, bytes as u64);
+        add(&d.c.saved_us, saved_us);
+        self.charge(work, bytes as u64);
+    }
+}
+
+pub async fn select<P: Protocol>(
+    s: &mut P,
+    f: &Bytes,
+    key: Key,
+    d: &Arc<Digest>,
+    directive: Option<Directive>,
+    cmd: Cmd,
+) -> Result<()> {
+    let fit = s.fit();
+    let q = s.q();
+    let plan = q.plan(d, directive);
+    let ok = plan.grant.map(drop).and_then(|_| if fit { q.allowed(d) } else { Err(No::SessionState) });
+    q.count(d, ok);
+    q.wait_for_units(d).await;
+    let since = Instant::now();
+    if ok.is_err() || !P::whole(f) {
+        return direct(s, f, key, d, since).await;
+    }
+    cached(s, Request { frame: f, key, digest: d, directive, plan, cmd, since }).await
+}
+
+/// Before a query runs on the database: wait until the limits of the user and the group allow it.
+/// false = they did not in time, and the client has got an error.
+pub async fn enter_database<P: Protocol>(s: &mut P, f: &Bytes, d: Option<&Digest>, since: Instant) -> Result<bool> {
+    let app = s.q().app.clone();
+    let tenant = s.q().seat.0.clone();
+    // Not between a statement and the question what it did.
+    if d.is_none_or(|d| d.shape.block != Some(Block::SessionFunction)) {
+        s.limit_time(app.db_timeout(&tenant)).await?;
+    }
+    if !tenant.db.on() && !app.db.on() {
+        return Ok(true);
+    }
+    // Others may be waiting for this session.
+    let free = s.q().locked || s.q().open;
+    let c = d.map(|d| &d.c);
+    let guess = c.and_then(|c| c.backend_us.load(Relaxed).checked_div(c.backend_calls.load(Relaxed))).unwrap_or(0);
+    let mut wait = std::pin::pin!(async {
+        let (mut held, mut all) = (vec![], Waited::default());
+        for (l, who) in [(&tenant.db, "user"), (&app.db, "server group")] {
+            if l.on() {
+                let (h, w) = l.enter(since, guess, free).await.map_err(|e| (e, who))?;
+                held.push(h);
+                all = Waited { time: all.time + w.time, would: all.would || w.would };
+            }
+        }
+        Ok::<_, (Late, &str)>((held, all))
+    });
+    // Do not run it for a client that has gone meanwhile.
+    let mut watch = true;
+    let r = loop {
+        tokio::select! {
+            biased;
+            r = &mut wait => break r,
+            n = s.client_input(), if watch => {
+                anyhow::ensure!(n? > 0, "client connection lost");
+                watch = false;
+            }
+        }
+    };
+    let (t, u) = (app.reg.t(), tenant.u());
+    let us = match &r {
+        Ok((_, w)) => w.time.as_micros() as u64,
+        Err(_) => since.elapsed().as_micros() as u64,
+    };
+    if us > 0 {
+        [&t.db_waited, &u.db_waited].into_iter().for_each(inc);
+        [&t.db_waited_us, &u.db_waited_us].into_iter().for_each(|c| add(c, us));
+    }
+    match r {
+        Ok((held, w)) => {
+            [&t.db_would_wait, &u.db_would_wait].into_iter().for_each(|c| add(c, w.would as u64));
+            s.q().held = held;
+            Ok(true)
+        }
+        Err((Late(why), who)) => {
+            [&t.db_refused, &u.db_refused].into_iter().for_each(inc);
+            s.q().source = None;
+            let name = if who == "user" { &tenant.name } else { &app.cfg.cluster };
+            let m = format!("{who} '{name}': {why} (FunCache)");
+            s.refuse(f, &m).await?;
+            Ok(false)
+        }
+    }
+}
+
+/// Run on the server without storing the result.
+async fn direct<P: Protocol>(s: &mut P, f: &Bytes, key: Key, d: &Digest, since: Instant) -> Result<()> {
+    if !enter_database(s, f, Some(d), since).await? {
+        return Ok(());
+    }
+    let hash = d.shape.block.is_none() && s.q().app.reg.sampled(d, key);
+    let x = s.run(f, Want { hash, ..Default::default() }).await?;
+    let fault = s.fault(&x);
+    s.q().ran(d, &x, fault);
+    if hash && x.error.is_none() {
+        s.q().app.reg.sample(d, key, Some(x.hash));
+    }
+    Ok(())
+}
+
+async fn reply<P: Protocol>(s: &mut P, e: &Entry, source: Source) -> Result<()> {
+    e.hits.fetch_add(1, Relaxed);
+    let d = &e.spec.digest;
+    let q = s.q();
+    q.served(d, source, e.len(), e.s.runtime_us);
+    if q.app.reg.sampled(d, e.key) {
+        q.app.reg.sample(d, e.key, None);
+    }
+    s.send_entry(e).await
+}
+
+async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
+    let app = s.q().app.clone();
+    let local = app.local();
+    let Ok(grant) = r.plan.grant else { return direct(s, r.frame, r.key, r.digest, r.since).await };
+    s.q().register();
+    let floor = if r.directive.is_some_and(|d| d.refresh) { now_ms() } else { s.q().floor(r.digest, &r.plan.tables) };
+    let deadline = Instant::now() + app.cfg.cache.coalesce_timeout.get();
+    let alone = s.q().alone();
+    // Inside a transaction the result may come from an old snapshot, which must not be given to others.
+    let may_fill = !s.q().open;
+    // The rules may allow a shorter age now than when the result was stored.
+    let young = |x: &Stored| x.expires.min(x.created + grant.ttl_ms) > now_ms() && x.created > floor;
+    // Found, but the data has changed since.
+    let (changes, tables, mins) = (&app.changes, &r.plan.tables, &r.plan.mins);
+    let old = Mutex::new(None);
+    let current = |x: Result<(), Old>| match x {
+        Ok(()) => true,
+        Err(why) => {
+            *old.lock() = Some(why);
+            false
+        }
+    };
+    let fresh = |e: &Entry| young(&e.s) && current(changes.check_entry(e, tables, mins));
+    if r.digest.ttl_ms.load(Relaxed) != grant.ttl_ms {
+        r.digest.ttl_ms.store(grant.ttl_ms, Relaxed);
+    }
+    let mut gate = None;
+    for _ in 0..8 {
+        if let Some(e) = local.get(&r.key).filter(|e| fresh(e)) {
+            return reply(s, &crate::pack::used(&app, e), Source::Local).await;
+        }
+        // What a replica returns now may be too old to be kept.
+        let Some(behind) = s.q().behind_ms().filter(|b| *b < grant.ttl_ms) else { break };
+        if !may_fill || local.skipped(r.key, now_ms()) {
+            break;
+        }
+        let flight = match local.flights.join(r.key, app.cfg.cache.max_same_query) {
+            Join::Leader(f) => f,
+            Join::Follower(w) => {
+                gate = Some(w.gate);
+                if r.digest.rarely_cacheable() {
+                    break; // waiting would most likely be for nothing
+                }
+                match tokio::time::timeout_at(deadline.into(), wait(w.rx)).await {
+                    Ok(Outcome::Done(e)) if e.s.created > floor && changes.check_entry(&e, tables, mins).is_ok() => {
+                        return reply(s, &e, Source::Waited).await;
+                    }
+                    Ok(Outcome::Error(b)) => {
+                        s.q().served(r.digest, Source::Waited, b.len(), 0);
+                        s.send(&b).await?;
+                        return Ok(());
+                    }
+                    // Started before this session's own write, or not finished: try again.
+                    Ok(Outcome::Done(_) | Outcome::Abandoned | Outcome::Pending) => continue,
+                    Ok(Outcome::NotShareable) | Err(_) => break,
+                }
+            }
+        };
+        // Someone may have finished between the lookup and joining.
+        if let Some(e) = local.get(&r.key).filter(|e| fresh(e)) {
+            flight.finish(Outcome::Done(e.clone()));
+            return reply(s, &e, Source::Local).await;
+        }
+        let spec = Arc::new(Spec {
+            ctx: s.about(),
+            cmd: r.cmd.exact(),
+            digest: r.digest.clone(),
+            tables: r.plan.tables.clone(),
+            directive: r.directive,
+            mins: r.plan.mins.clone(),
+        });
+        let early = local.evictions.early(r.key);
+        let good = |x: &Stored| young(x) && current(changes.check(x, tables, mins));
+        let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
+            Acquired::Hit(x) => {
+                let e = Entry::new(r.key, x, spec);
+                insert(&app, e.clone(), grant.prefetch);
+                flight.finish(Outcome::Done(e.clone()));
+                add(&app.reg.t().early_shared, early as u64);
+                return reply(s, &e, Source::Shared).await;
+            }
+            Acquired::Run(l) => l,
+            Acquired::Busy => None,
+        };
+        inc(&r.digest.c.miss);
+        inc(&app.reg.t().miss);
+        add(&app.reg.t().early_miss, early as u64);
+        let why = old.lock().take();
+        s.q().count_old(r.digest, tables, why);
+        // Those who want the same result meanwhile wait for this one.
+        if !enter_database(s, r.frame, Some(r.digest), r.since).await? {
+            return Ok(());
+        }
+        let started = now_ms();
+        let created = started - behind;
+        let from = (created, changes.position(created, behind));
+        // Shared between the callback for oversized results and the normal end.
+        let mut hold = Some((flight, lease));
+        let mut too_large = || {
+            local.skip.insert(r.key, now_ms() + grant.ttl_ms.max(10_000));
+            inc(&app.reg.t().too_large);
+            r.digest.not_cacheable.fetch_add(1, Relaxed);
+            if let Some((f, _)) = hold.take() {
+                f.finish(Outcome::NotShareable);
+            }
+        };
+        let hash = app.reg.sampled(r.digest, r.key);
+        let want = Want { keep: app.cfg.cache.max_result.0 as usize, hash, too_large: Some(&mut too_large) };
+        let x = s.run(r.frame, want).await?;
+        let fault = s.fault(&x);
+        s.q().ran(r.digest, &x, fault);
+        if hash && x.error.is_none() {
+            app.reg.sample(r.digest, r.key, Some(x.hash));
+        }
+        if let Some((flight, lease)) = hold {
+            match (storable(&x, from, grant.ttl_ms, started), fault, x.wire) {
+                (Some(x), ..) => {
+                    r.digest.not_cacheable.store(0, Relaxed);
+                    let e = Entry::new(r.key, x, spec);
+                    insert(&app, e.clone(), grant.prefetch);
+                    flight.finish(Outcome::Done(e.clone()));
+                    if let Some(l) = lease {
+                        l.store(e.s.clone(), e.spec.clone());
+                    }
+                }
+                // Too long for this user, and nobody else can wait for it: the others would run into the same limit.
+                (None, Some(Fault::TimeLimit), Some(w)) if alone => {
+                    flight.finish(Outcome::Error(w));
+                }
+                // Interrupted by KILL or a time limit: says nothing about the query itself.
+                (None, Some(Fault::TimeLimit | Fault::Interrupted), _) => flight.finish(Outcome::Abandoned),
+                (None, Some(_), Some(w)) => flight.finish(Outcome::Error(w)),
+                _ => {
+                    local.skip.insert(r.key, now_ms() + grant.ttl_ms);
+                    r.digest.not_cacheable.fetch_add(1, Relaxed);
+                    flight.finish(Outcome::NotShareable);
+                }
+            }
+        }
+        if x.client_lost {
+            bail!("client connection lost");
+        }
+        return Ok(());
+    }
+    inc(&r.digest.c.miss);
+    inc(&app.reg.t().miss);
+    // Clients that waited together must not all start at the same moment. The time limit is for the case that
+    // those before us are held up by slow readers.
+    let _turn = match gate {
+        Some(g) => tokio::time::timeout(Duration::from_secs(5), g.acquire_owned()).await.ok(),
+        None => None,
+    };
+    direct(s, r.frame, r.key, r.digest, r.since).await
+}
+
+pub fn first16(h: blake3::Hasher) -> u128 {
+    u128::from_be_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
+}

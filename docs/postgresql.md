@@ -1,6 +1,6 @@
 # PostgreSQL: design
 
-> A plan, nothing of it is built yet. Written with an AI assistant. Points marked *to test* are what we expect and have not tried.
+> A plan; only step 1 of the order below is done. Written with an AI assistant. Points marked *to test* are what we expect and have not tried.
 
 The aim is the same as for MySQL: a transparent proxy that does not change what an application sees, knows no passwords, and caches only what it has been told to.
 A server group gets `protocol = "postgresql"`; everything else in the configuration, the rules, quotas, reports, metrics and the MCP server stays as it is.
@@ -14,7 +14,7 @@ A server group gets `protocol = "postgresql"`; everything else in the configurat
 | Marks of changed tables, the reader's lease, `min_ttl` | reading changes by logical decoding |
 | Server groups and following the primary | asking `pg_is_in_recovery()` and the replay position |
 
-`session.rs` mixes the MySQL protocol with the life of a cached query. The second part moves out first, with the MySQL tests as the safety net, so that both protocols share it.
+The life of a cached query is in `src/query.rs`, apart from the MySQL protocol; a new protocol implements its trait `Protocol`.
 
 ## Queries
 
@@ -57,7 +57,7 @@ Cancelling a query (it arrives on a new connection and must reach the right serv
 
 ## Order
 
-1. Move the common part out of `session.rs`.
+1. Move the common part out of `session.rs`. Done.
 2. Messages, login, and passing everything through. Checked by running PostgreSQL's own regression tests side by side, as for [MySQL and MariaDB](../tests/suites/README.md).
 3. Caching with both protocols, comments, rules and refreshes.
 4. Following changes.

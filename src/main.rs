@@ -17,6 +17,7 @@ mod net;
 mod pack;
 mod policy;
 mod prefetch;
+mod query;
 mod report;
 mod sharing;
 mod sql;
