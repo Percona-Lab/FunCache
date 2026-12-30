@@ -827,7 +827,8 @@ def outdated_answers_are_found(P):
 
 @test("prefetchuser")
 def refreshes_used_or_not(P):
-    v = table("ru", rows=2)
+    # Slow enough to matter in the report next to the other tests of this proxy.
+    v = table("ru", rows=2, slow=0.02)
     c = P.connect()
     a, b = (f"/* sqlcache: ttl=600ms */ select {x} from {v} where id=1" for x in ("u", "u, id"))
     end = time.time() + 3
