@@ -223,6 +223,16 @@ pub fn error(seq: u8, code: u16, state: &str, msg: &str) -> Bytes {
     frame(seq, &p)
 }
 
+/// The server has answered with an error instead of a greeting, for example because it has too many connections.
+#[derive(Debug)]
+pub struct Refused(pub u16, pub String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (error {})", self.1, self.0)
+    }
+}
+impl std::error::Error for Refused {}
+
 /// (code, message) of an ERR payload.
 pub fn parse_error(p: &[u8]) -> (u16, String) {
     let code = if p.len() >= 3 { u16::from_le_bytes([p[1], p[2]]) } else { 0 };
@@ -275,6 +285,9 @@ pub fn get_nul<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
 pub enum Expect {
     /// OK, ERR or result sets.
     Result,
+    /// The same for a client that asked for a cursor. The server also sets the flag for one in results of a procedure
+    /// with a cursor of its own, whose rows follow at once.
+    Cursor,
     Prepare,
     /// Rows up to the final packet: COM_STMT_FETCH, COM_FIELD_LIST.
     Rows,
@@ -305,6 +318,7 @@ enum After {
 /// Follows a response packet by packet without copying rows.
 pub struct Scanner {
     st: St,
+    cursor: bool,
     deprecate_eof: bool,
     /// Payload bytes of the current packet that have not arrived yet.
     skip: usize,
@@ -322,16 +336,23 @@ pub struct Scanner {
     pub infile: bool,
 }
 
+/// What answers this frame, if it is a query or an execution.
+pub fn answer(f: &[u8]) -> Expect {
+    // COM_STMT_EXECUTE, the number of the statement, flags.
+    if f.get(4) == Some(&0x17) && f.get(9).is_some_and(|c| *c != 0) { Expect::Cursor } else { Expect::Result }
+}
+
 impl Scanner {
     pub fn new(e: Expect, deprecate_eof: bool) -> Self {
         let st = match e {
-            Expect::Result => St::First,
+            Expect::Result | Expect::Cursor => St::First,
             Expect::Prepare => St::PrepareOk,
             Expect::Rows => St::Rows,
             Expect::One => St::One,
         };
         Scanner {
             st,
+            cursor: e == Expect::Cursor,
             deprecate_eof,
             skip: 0,
             cont: false,
@@ -478,7 +499,11 @@ impl Scanner {
             St::DefsEof(a) => {
                 let s = self.eof(p, at)?;
                 // With a cursor the rows are fetched later.
-                self.after(if a == After::Rows && s & status::CURSOR_EXISTS != 0 { After::Done } else { a });
+                self.after(if a == After::Rows && self.cursor && s & status::CURSOR_EXISTS != 0 {
+                    After::Done
+                } else {
+                    a
+                });
             }
             St::Rows => {
                 if head == 0xfe && n < 0xff_ffff {
@@ -543,6 +568,25 @@ mod tests {
             assert_eq!((s.status, s.warnings), (Some(0x22), 3));
             assert_eq!(d[s.status_at[0] as usize], 0x22);
         }
+    }
+
+    #[test]
+    fn cursors() {
+        let mut v = vec![];
+        pk(&mut v, &[1]);
+        pk(&mut v, b"col1");
+        pk(&mut v, &[0xfe, 0, 0, 0x42, 0]);
+        let n = v.len();
+        pk(&mut v, &[1, b'a']);
+        pk(&mut v, &[0xfe, 0, 0, 0x0a, 0]);
+        pk(&mut v, &[0, 0, 0, 2, 0, 0, 0]);
+        for step in 1..40 {
+            assert_eq!(run(Expect::Result, false, &v, step).status, Some(2));
+            assert_eq!(run(Expect::Cursor, false, &v[..n], step).status, Some(0x42));
+        }
+        assert_eq!(answer(&frame(0, &[0x17, 1, 0, 0, 0, 1, 1, 0, 0, 0])), Expect::Cursor);
+        assert_eq!(answer(&frame(0, &[0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0])), Expect::Result);
+        assert_eq!(answer(&frame(0, b"\x03select")), Expect::Result);
     }
 
     #[test]

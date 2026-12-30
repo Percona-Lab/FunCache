@@ -2,7 +2,7 @@
 
 use super::auth::{Login, Verdict, relay};
 use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, exchange, rerun};
-use super::wire::{Conn, Expect, Io, cap, error, frame, len3, parse_error, payload, put_nul, status};
+use super::wire::{self, Conn, Expect, Io, answer, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{Acquired, App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, exact, wait};
 use crate::dbload::{Held, Late, Waited};
@@ -160,7 +160,7 @@ impl Port {
         self.groups.iter().find(named).or_else(|| self.groups.iter().find(|a| a.cfg.users.is_empty()))
     }
     /// What to say to a client before it is known who it is: only what the servers of all groups can do.
-    async fn greeting(&self) -> Option<ServerInfo> {
+    async fn greeting(&self) -> Result<ServerInfo> {
         let known = |a: &Arc<App>| -> Vec<Arc<ServerInfo>> {
             a.backend.servers.servers.load().iter().filter_map(|s| s.info.load_full()).collect()
         };
@@ -175,11 +175,19 @@ impl Port {
                 Box::pin(async move { place(&a, reads, &mut vec![]).await })
             };
             let ask: Vec<_> = groups.iter().map(|a| ask(a)).collect();
-            all.push(futures_util::future::select_ok(ask).await.ok()?.0.1);
+            all.push(futures_util::future::select_ok(ask).await?.0.1);
         }
         let mut i = ServerInfo::clone(&all[0]);
         i.caps = all.iter().fold(i.caps, |c, o| c & o.caps);
-        Some(i)
+        Ok(i)
+    }
+}
+
+/// Why there is no server for a client. If the server gave a reason, clients and pools may know its code.
+fn away(seq: u8, e: &anyhow::Error) -> Bytes {
+    match e.downcast_ref::<wire::Refused>() {
+        Some(wire::Refused(code, text)) => error(seq, *code, if *code == 1040 { "08004" } else { "HY000" }, text),
+        None => error(seq, 1105, "HY000", "FunCache cannot reach the MySQL server"),
     }
 }
 
@@ -248,7 +256,6 @@ pub async fn serve(port: Arc<Port>, tcp: TcpStream) {
 
 async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Result<Option<Session>> {
     const FULL: &str = "Too many connections (FunCache)";
-    const AWAY: &str = "FunCache cannot reach the MySQL server";
     let reads = port.reads;
     let common = port.groups[0].common.clone();
     let mut member = port.only().map(|a| Member::new(a.clone()));
@@ -263,19 +270,20 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
         match place(&m.0, reads, &mut tried).await {
             Ok((at, i)) => {
                 placed = Some(at);
-                Some(i)
+                Ok(i)
             }
-            Err(e) => {
-                tracing::warn!("{}: {e:#}", m.0.cfg.cluster);
-                None
-            }
+            Err(e) => Err(e),
         }
     } else {
         port.greeting().await.map(Arc::new)
     };
-    let Some(info) = info else {
-        client.send(&error(0, 1105, "HY000", AWAY)).await?;
-        return Ok(None);
+    let info = match info {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("{}: {e:#}", port.groups[0].cfg.cluster);
+            client.send(&away(0, &e)).await?;
+            return Ok(None);
+        }
     };
     let offered = effective(cap::OFFERED, info.caps) | if common.tls.is_some() { cap::SSL } else { 0 };
     let mut salt = [0u8; 20];
@@ -338,14 +346,17 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
                 placed = Some(at);
                 None
             }
-            Ok(_) => Some("FunCache has just learned what this MySQL server can do; please connect again"),
+            Ok(_) => {
+                const AGAIN: &str = "FunCache has just learned what this MySQL server can do; please connect again";
+                Some(error(seq.wrapping_add(1), 1105, "HY000", AGAIN))
+            }
             Err(e) => {
                 tracing::warn!("{}: {e:#}", a.cfg.cluster);
-                Some(AWAY)
+                Some(away(seq.wrapping_add(1), &e))
             }
         };
         if let Some(e) = e {
-            client.send(&error(seq.wrapping_add(1), 1105, "HY000", e)).await?;
+            client.send(&e).await?;
             return Ok(None);
         }
     }
@@ -363,7 +374,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
         match if reads && tried.len() < 4 { next.await.ok() } else { None } {
             Some(s) if !tried.iter().any(|t| Arc::ptr_eq(t, &s)) => at = Placed::new(s),
             _ => {
-                client.send(&error(seq.wrapping_add(1), 1105, "HY000", AWAY)).await?;
+                client.send(&away(seq.wrapping_add(1), &e)).await?;
                 return Ok(None);
             }
         }
@@ -885,7 +896,7 @@ impl Session {
                 return Ok(());
             }
         }
-        let x = self.pass(f, Expect::Result).await?;
+        let x = self.pass(f, answer(f)).await?;
         if let Some(d) = d {
             self.ran(&d, &x);
         }
@@ -993,7 +1004,7 @@ impl Session {
         if id == u32::MAX {
             id = self.last_stmt; // MariaDB: the statement just prepared
         }
-        let Some(st) = self.stmts.get_mut(&id) else { return self.pass(&f, Expect::Result).await.map(drop) };
+        let Some(st) = self.stmts.get_mut(&id) else { return self.pass(&f, answer(&f)).await.map(drop) };
         // Bring the parameters into one form: with types, which clients send only the first time.
         let n = st.params as usize;
         let mut exec = (!st.long_data && p.len() >= 10).then(|| p.slice(5..));

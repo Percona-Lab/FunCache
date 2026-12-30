@@ -1,7 +1,7 @@
 //! Connections to the MySQL server: connecting, idle pool, running queries.
 
 use super::auth::{self, Login, NO_PLUGIN};
-use super::wire::{Conn, Expect, Io, Scanner, cap, frame, get_lenenc, get_nul, parse_error};
+use super::wire::{Conn, Expect, Io, Refused, Scanner, cap, frame, get_lenenc, get_nul, parse_error};
 use crate::cache::{Cmd, Spec};
 use crate::config::{self, BackendTls};
 use crate::topology::{Busy, Opened, Server, Topology};
@@ -162,7 +162,8 @@ impl Backend {
         self.connects.fetch_add(1, Relaxed);
         s.connects.fetch_add(1, Relaxed);
         if p.first() == Some(&0xff) {
-            bail!("{}", parse_error(&p).1);
+            let (code, text) = parse_error(&p);
+            return Err(Refused(code, text).into());
         }
         let (info, id) = parse_greeting(&p).context("unsupported server greeting")?;
         if s.info.load().as_deref() != Some(&info) {

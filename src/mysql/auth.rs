@@ -207,19 +207,25 @@ pub async fn relay(
     let mut sha2 = false;
     let mut salt = Bytes::new();
     loop {
+        // If the client now sends its password as it is, in TLS, or encrypted with a key that it asks for with this byte.
+        let mut key = None;
         let (bseq, p) = &reply;
         match p.first() {
             Some(0x00) => return Ok(Verdict::Ok(p.clone())),
             Some(0xff) => return Ok(Verdict::Denied(p.clone())),
             Some(0xfe) => {
                 let mut r = &p[1..];
-                sha2 = get_nul(&mut r) == Some(CACHING_SHA2);
+                let plugin = get_nul(&mut r);
+                sha2 = plugin == Some(CACHING_SHA2);
+                key = (plugin == Some(b"sha256_password")).then_some(1);
                 salt = Bytes::copy_from_slice(r.strip_suffix(&[0]).unwrap_or(r));
             }
             Some(0x01) => {}
             _ => bail!("unexpected packet from the server during login"),
         }
-        let full_auth = sha2 && p[..] == [1, 4];
+        if sha2 && p[..] == [1, 4] {
+            key = Some(2);
+        }
         let mut bseq = bseq.wrapping_add(1);
         *cseq = cseq.wrapping_add(1);
         client.send_packet(*cseq, p).await?;
@@ -230,10 +236,12 @@ pub async fn relay(
         }
         let (s, mut answer) = client.packet().await.context("client left during login")?;
         *cseq = s;
-        if full_auth && client.is_tls() && !back.is_tls() {
+        // An empty password is the same in both cases.
+        let key = key.filter(|_| !answer.is_empty() && answer[..] != [0]);
+        if let (Some(ask), true, false) = (key, client.is_tls(), back.is_tls()) {
             // The client sent the password through TLS. Encrypt it for the plain server connection.
             anyhow::ensure!(!salt.is_empty(), "no challenge to encrypt with");
-            back.send_packet(bseq, &[2]).await?;
+            back.send_packet(bseq, &[ask]).await?;
             let (s, k) = back.packet().await?;
             if k.first() == Some(&1) {
                 bseq = s.wrapping_add(1);
@@ -242,10 +250,10 @@ pub async fn relay(
                 reply = (s, k);
                 continue;
             }
-        } else if full_auth && !client.is_tls() && back.is_tls() && answer[..] != [0] {
+        } else if let (Some(ask), false, true) = (key, client.is_tls(), back.is_tls()) {
             // The client wants a public key; the server expects a plain password inside TLS.
             anyhow::ensure!(!salt.is_empty(), "no challenge to decrypt with");
-            if answer[..] == [2] {
+            if answer[..] == [ask] {
                 let mut k = BytesMut::from(&[1u8][..]);
                 k.extend_from_slice(&rsa.pem);
                 *cseq = cseq.wrapping_add(1);

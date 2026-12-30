@@ -32,13 +32,13 @@ def free_port():
 
 
 class Proxy:
-    def __init__(self, name, extra="", rules=""):
+    def __init__(self, name, extra="", rules="", server=None):
         self.name, self.port, self.admin = name, free_port(), free_port()
         self.log = f"{TMP}/{name}.log"
         with open(f"{TMP}/{name}.rules.toml", "w") as f:
             f.write(rules)
         self.conf = f"{TMP}/{name}.toml"
-        secs = {"": f'listen = "127.0.0.1:{self.port}"\nthreads = 2\n', "backend": f'address = "{HOST}:{PORT}"\n',
+        secs = {"": f'listen = "127.0.0.1:{self.port}"\nthreads = 2\n', "backend": f'address = "{server or f"{HOST}:{PORT}"}"\n',
                 "admin": f'listen = "127.0.0.1:{self.admin}"\n', "policy": f'file = "{TMP}/{name}.rules.toml"\n'}
         cur = ""
         for line in extra.strip().splitlines():
@@ -586,6 +586,52 @@ def transactions(P, W):
     q(direct(db=DB), "update trx set a='later' where id=3")
     s = "/* sqlcache: ttl=30s */ select a from trx where id=3"
     eq(one(c, s), "row 3"); eq(one(W.connect(), s), "later")
+
+
+@test("local", "tlsback")
+def sha256_password(P, T):
+    """The password goes to the server in a different form if only one of the two connections is encrypted."""
+    if MARIADB: return "not in MariaDB"
+    r = direct()
+    for u, pw in (("s256", "geheim"), ("s256e", "")):
+        q(r, f"drop user if exists {u}"); q(r, f"create user {u} identified with sha256_password by '{pw}'"); q(r, f"grant select on *.* to {u}")
+        for X in (P, T):
+            for tls in ({"ssl_disabled": True}, {"ssl_disabled": False, "ssl": {"check_hostname": False}}):
+                eq(one(X.connect(u, pw, **tls), "select user()").split("@")[0], u)
+                raises(1045, lambda: X.connect(u, "wrong", **tls))
+        q(r, f"drop user {u}")
+
+
+@test()
+def server_refuses():
+    """The client gets the server's own error, with its code: pools know what to do with it."""
+    full = socket.create_server(("127.0.0.1", 0))
+    e = b"\xff\x10\x04Too many connections"
+    def answer():
+        while True:
+            try: c, _ = full.accept()
+            except OSError: return
+            c.sendall(bytes([len(e), 0, 0, 0]) + e); c.close()
+    threading.Thread(target=answer, daemon=True).start()
+    raises(1040, Proxy("full", server="127.0.0.1:%d" % full.getsockname()[1]).connect)
+    full.close()
+
+
+@test("local", "tlsback")
+def procedures_with_cursors(P, T):
+    """The server then reports a cursor, which means something else when the client has asked for one."""
+    d = direct(db=DB)
+    q(d, "drop procedure if exists curs")
+    q(d, "create procedure curs() begin declare x int; declare c cursor for select 7 union select 8; open c; fetch c into x; select x as r; close c; select 2 as r; end")
+    for X in (P, T):
+        c = X.connect()
+        k = c.cursor()
+        for _ in range(2):
+            k.execute("call curs()"); r = [k.fetchall()]
+            while k.nextset(): r.append(k.fetchall())
+            eq(r, [((7,),), ((2,),), []]); eq(one(c, "select 3"), 3)
+        c = X.connector(); k = c.cursor(prepared=True); k.execute("call curs()"); eq(k.fetchall(), [(7,)])
+    q(d, "drop procedure curs")
 
 
 @test("local")
