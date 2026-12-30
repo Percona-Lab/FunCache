@@ -105,6 +105,18 @@ mode = "on"
 local_size = "256MB"
 # Larger results are passed through and never cached. At most 8MB.
 max_result = "4MB"
+# Keep results in local memory compressed with LZ4. off, auto: when memory is short, except results that are used often,
+# or always. See "Compressed results" in docs/design.md.
+compress = "off"
+# Results of at least this size, if this part of it is saved. What earlier results of a query gave says whether to try;
+# if it was too little, one of so many results is tried again.
+compress_min_size = "1KB"
+compress_min_saving = 0.1
+compress_retry = 50
+# auto: memory is short when this part of local_size is in use, or of the limit of the group or user.
+compress_when_full = 0.9
+# auto: results used more often than this, per second, stay as they are.
+compress_max_hits = 10.0
 # How long a client waits for an identical query of another client before it runs its own.
 coalesce_timeout = "60s"
 # Sometimes the clients that waited must run the query themselves after all, because its result is too large or has

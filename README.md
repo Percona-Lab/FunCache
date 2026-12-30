@@ -29,6 +29,7 @@ proxies share. FoundationDB is optional.
   [MySQL does not have by itself](docs/server-groups.md#limits-of-the-database). Off by default, with a trial mode.
 - **Works with AI assistants**: a built-in [MCP server](docs/mcp.md) to look at the cache and change it, and skills that teach them to use it
   in your code.
+- **Fits more into memory** if you want: results compressed with LZ4 [when memory gets short](docs/design.md#compressed-results), except the most used ones.
 - **Handles many connections**: tested with [100,000 clients](docs/connections.md) at 12 KB each. The server has to carry them too.
 - **Keeps rules in one place.** With FoundationDB a rule or flush made on one proxy applies to all of them.
 

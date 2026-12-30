@@ -203,6 +203,32 @@ See [invalidation](invalidation.md) for what users need to know. `binlog.rs` rea
   transactions, DDL, MyISAM, Aria, XA and rotation.
 - A statement in the log that is not understood, such as DDL of an unknown kind, counts as a change of everything.
 
+## Compressed results
+
+`pack.rs`. With `cache.compress = "auto"`, results are kept in local memory compressed with LZ4 as soon as memory is short, so that more of them fit.
+Each use of a compressed result has to decompress it, so there are exceptions:
+
+- Results that are used often, more than `compress_max_hits` times per second, stay as they are. A compressed result that gets popular is put back uncompressed.
+- Every query pattern remembers how well its results compressed. If they saved less than `compress_min_saving`, only one of `compress_retry` results is tried again, since data changes.
+  The same memory saves useless attempts for the shared cache, where results are always compressed if that makes them smaller.
+- Results below `compress_min_size` have little to gain, as each takes about 1 KB of memory besides its data.
+
+`always` compresses whatever gets smaller, at any time. The default is `off`.
+
+Measured with 20,000 different queries for a list of order lines, 1 to 1,000 rows and 5 kB on average, some popular and most not, 4 clients without pauses, on an 8-CPU virtual machine
+(a single run each):
+
+| | Memory | Answers from the cache | CPU of the proxy per query | Median response time |
+|---|---|---|---|---|
+| `off` | 32 MB, too little | 80.0% | 67 µs | 0.13 ms |
+| `auto` | 32 MB | 82.3% | 70 µs | 0.12 ms |
+| `always` | 32 MB | 83.5% | 71 µs | 0.13 ms |
+| `off` | 512 MB, enough | 98.7% | 52 µs | 0.11 ms |
+| `always` | 512 MB | 98.4% | 56 µs | 0.11 ms |
+
+LZ4 made these results a quarter smaller, and took about 5 µs to decompress one. Texts and repeated values compress better, random identifiers and hashes hardly.
+The report, `funcache status` and the metrics show how much is saved.
+
 ## FoundationDB
 
 Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies, their statistics, connections, saved request units and usage records live under `s/`; a version key is watched, so changes

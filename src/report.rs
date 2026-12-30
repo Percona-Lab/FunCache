@@ -221,6 +221,9 @@ struct Local {
     bytes: u64,
     max_bytes: u64,
     evicted: u64,
+    /// Results kept compressed, and the memory that this saves.
+    compressed_entries: u64,
+    saved_bytes: u64,
     expired: u64,
     /// Asked again after the eviction, while the result would still have been valid.
     evicted_too_early: u64,
@@ -377,6 +380,7 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
     let t = a.reg.stripes.totals();
     let local = (t.local_entries as usize, t.local_bytes, a.local().capacity());
     let mut r = make(&s, rows, local, shared, a.cfg.prefetch.enabled);
+    (r.local.compressed_entries, r.local.saved_bytes) = (t.local_packed, t.local_saved);
     r.node = a.node.clone();
     r.server_group = a.cfg.cluster.clone();
     if let (Some(r), Some(s)) = (&mut r.shared, &a.shared) {
@@ -573,6 +577,8 @@ fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<
             bytes: local.1,
             max_bytes: local.2,
             evicted: t.evicted,
+            compressed_entries: 0,
+            saved_bytes: 0,
             expired: t.expired,
             evicted_too_early: early,
             of_these_found_in_shared: t.early_shared,
@@ -758,6 +764,9 @@ impl Report {
         let l = &self.local;
         writeln!(o, "\nLocal cache")?;
         writeln!(o, "  {} results, {} of {} used", n(l.entries as u64), size(l.bytes), size(l.max_bytes))?;
+        if l.compressed_entries > 0 {
+            writeln!(o, "  {} of them are compressed, which saves {}", n(l.compressed_entries), size(l.saved_bytes))?;
+        }
         writeln!(o, "  {} results expired, {} were removed earlier to make room", n(l.expired), n(l.evicted))?;
         if l.evicted > 0 {
             write!(o, "  {} queries asked for a result that had been removed", n(l.evicted_too_early))?;

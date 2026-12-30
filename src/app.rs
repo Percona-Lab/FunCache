@@ -633,7 +633,7 @@ pub enum Acquired {
 pub struct Lease {
     app: Arc<App>,
     shared: Arc<Shared>,
-    end: Option<oneshot::Sender<(Stored, Arc<Tenant>)>>,
+    end: Option<oneshot::Sender<(Stored, Arc<Spec>)>>,
 }
 
 impl Lease {
@@ -643,15 +643,16 @@ impl Lease {
         Lease { app, shared, end: Some(tx) }
     }
     /// Publish the result in the background.
-    pub fn store(mut self, s: Stored, tenant: Arc<Tenant>) {
+    pub fn store(mut self, s: Stored, spec: Arc<Spec>) {
+        let tenant = &spec.ctx.tenant;
         // The final size is known after compression.
-        if !self.app.room(&self.shared, &tenant, s.wire.len() as u64 / 4) {
+        if !self.app.room(&self.shared, tenant, s.wire.len() as u64 / 4) {
             inc(&tenant.u().not_stored);
             inc(&self.app.reg.t().shared_full);
             return;
         }
         if let Some(e) = self.end.take() {
-            let _ = e.send((s, tenant));
+            let _ = e.send((s, spec));
         }
     }
 }
@@ -661,7 +662,7 @@ async fn hold(
     shared: Arc<Shared>,
     key: Key,
     lock: Lock,
-    mut end: oneshot::Receiver<(Stored, Arc<Tenant>)>,
+    mut end: oneshot::Receiver<(Stored, Arc<Spec>)>,
 ) {
     let mut ours = lock == Lock::First;
     if lock == Lock::Behind {
@@ -681,14 +682,15 @@ async fn hold(
             _ = tokio::time::sleep(Duration::from_secs(1)), if ours => { let _ = shared.fdb.renew(key).await; }
         }
     };
-    if let Ok((s, tenant)) = result {
-        match shared.fdb.put(key, &s, &tenant.name).await {
+    if let Ok((s, spec)) = result {
+        let tenant = &spec.ctx.tenant;
+        match shared.fdb.put(key, &s, &tenant.name, &spec.digest.shrink).await {
             Ok(None) => return,
             Ok(Some(size)) => {
                 for sum in [&shared.bytes, &app.common.shared_bytes, &tenant.shared_bytes] {
                     add(sum, size);
                 }
-                app.charge(&tenant, 0, Work::Store.cost(s.wire.len() as u64));
+                app.charge(tenant, 0, Work::Store.cost(s.wire.len() as u64));
                 let t = app.reg.t();
                 inc(&t.shared_stored);
                 add(&t.shared_stored_bytes, s.wire.len() as u64);

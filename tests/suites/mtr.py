@@ -543,8 +543,15 @@ class Admin:
 
     def clean(self):
         me = self.c.rows("select connection_id()")[0][0]
-        for i, u in self.c.rows("select id, user from information_schema.processlist"):
-            if i != me and u not in ("system user", "event_scheduler", "funcache_log"): self.c.ask(b"kill " + i.encode())
+        # Events that are running outlive their database, and would write into the tables of a later test.
+        for d, e in self.c.rows("select event_schema, event_name from information_schema.events"): self.c.ask(f"drop event `{d}`.`{e}`".encode())
+        end = time.time() + 10
+        while True:
+            busy = [i for i, u in self.c.rows("select id, user from information_schema.processlist") if i != me and u not in ("system user", "event_scheduler", "funcache_log")]
+            if not busy: break
+            if time.time() > end: print("still running after the test:", self.c.rows("show processlist"), file=sys.stderr, flush=True); break
+            for i in busy: self.c.ask(b"kill " + i.encode())
+            time.sleep(0.02)
         for r in self.c.rows("xa recover"): pass
         self.c.ask(b"unlock tables"); self.c.ask(b"set foreign_key_checks=0")
         for (d,) in self.c.rows("show databases"):

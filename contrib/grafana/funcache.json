@@ -2489,7 +2489,7 @@
    },
    "type": "timeseries",
    "title": "Memory",
-   "description": "Used memory and cache.local_size, all selected proxies together.",
+   "description": "Used memory and cache.local_size, all selected proxies together. With cache.compress: how much more the results would take uncompressed.",
    "targets": [
     {
      "refId": "A",
@@ -2508,6 +2508,15 @@
      },
      "expr": "sum (max by (instance, cache) (funcache_local_cache_max_bytes{db_cluster=~\"$db_cluster\",instance=~\"$instance\"}))",
      "legendFormat": "limit"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (funcache_local_cache_saved_bytes{db_cluster=~\"$db_cluster\",instance=~\"$instance\"})",
+     "legendFormat": "saved by compression"
     }
    ],
    "fieldConfig": {
@@ -2554,6 +2563,21 @@
         "value": {
          "mode": "fixed",
          "fixedColor": "#8c8c8c"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "saved by compression"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#00a888"
         }
        }
       ]

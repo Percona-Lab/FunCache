@@ -14,6 +14,7 @@
 use super::{Key, Stored};
 use crate::invalidate::News;
 use crate::limiter::{Rate, Savings};
+use crate::pack::Shrink;
 use crate::policy::{Change, Flushes, Rules};
 use crate::usage::{Hours, Used};
 use anyhow::Result;
@@ -67,7 +68,7 @@ mod stub {
         pub async fn release(&self, _: Key) -> Result<()> {
             match *self {}
         }
-        pub async fn put(&self, _: Key, _: &Stored, _: &str) -> Result<Option<u64>> {
+        pub async fn put(&self, _: Key, _: &Stored, _: &str, _: &Shrink) -> Result<Option<u64>> {
             match *self {}
         }
         pub async fn size(&self) -> Result<u64> {
@@ -396,10 +397,17 @@ mod real {
         /// Store a result and release the lease in one step. Returns its size there, None if a newer result is there already, which happens
         /// if this process stood still for so long that another proxy took over.
         /// `tenant`: whose space it takes.
-        pub async fn put(&self, key: Key, s: &Stored, tenant: &str) -> Result<Option<u64>> {
+        pub async fn put(&self, key: Key, s: &Stored, tenant: &str, shrink: &Shrink) -> Result<Option<u64>> {
             let head = postcard::to_stdvec(s)?;
-            let body = lz4_flex::compress_prepend_size(&s.wire);
-            let lz = body.len() < s.wire.len();
+            // Space there and the way to it cost more than in the local cache: any saving is worth it, but not the attempt
+            // if the results of this query never get smaller.
+            let small = s.wire.len() < 1000;
+            let body =
+                if small || shrink.promising(0.05, 50) { lz4_flex::compress_prepend_size(&s.wire) } else { vec![] };
+            if !small && !body.is_empty() {
+                shrink.learn(s.wire.len(), body.len());
+            }
+            let lz = !body.is_empty() && body.len() < s.wire.len();
             let mut v = Vec::with_capacity(head.len() + body.len() + 5);
             v.push(3 + lz as u8);
             v.extend_from_slice(&(head.len() as u16).to_be_bytes());

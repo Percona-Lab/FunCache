@@ -1,7 +1,7 @@
 //! HTTP interface for operators: status, query statistics, rules, flushes, Prometheus metrics.
 
 use crate::app::{App, NodeInfo};
-use crate::config::{Mcp, Quota, Share};
+use crate::config::{Compress, Mcp, Quota, Share};
 use crate::dbload::DbLimits;
 use crate::limiter::Limiter;
 use crate::mcp::{self, Access};
@@ -535,6 +535,7 @@ async fn status_of(a: &App) -> Value {
         "servers": servers_of(a),
         // The bytes and entries of this group; the space may be shared with others.
         "local_cache": { "entries": t.local_entries, "bytes": t.local_bytes, "max_bytes": a.local().capacity(),
+            "compressed_entries": t.local_packed, "saved_bytes": t.local_saved,
             "own": a.own_local() },
         "shared_cache": a.shared.as_ref().map(|s| json!({
             "available": !s.down.load(Relaxed), "bytes": s.bytes.load(Relaxed),
@@ -995,6 +996,22 @@ fn metrics_of(a: &App, p: &mut Page) {
     p.count("too_large_total", "Results larger than cache.max_result.", t.too_large);
 
     p.one("local_cache_bytes", "gauge", "Memory used by the results of this server group.", t.local_bytes as f64);
+    if a.cfg.cache.compress != Compress::Off {
+        p.one(
+            "local_cache_compressed_entries",
+            "gauge",
+            "Of these results, how many are compressed.",
+            t.local_packed as f64,
+        );
+        p.one("local_cache_saved_bytes", "gauge", "Memory saved by compressing results.", t.local_saved as f64);
+        p.split(
+            "compression_cpu_seconds_total",
+            "work",
+            "CPU time to compress results in the local cache, and to decompress them for clients.",
+            &[("compress", t.pack_us as f64 / 1e6), ("decompress", t.unpack_ns as f64 / 1e9)],
+        );
+        p.count("decompressions_total", "Answers that had to be decompressed.", t.unpacked);
+    }
     p.one("local_cache_entries", "gauge", "Results of this server group in the local cache.", t.local_entries as f64);
     p.head(
         "local_cache_max_bytes",

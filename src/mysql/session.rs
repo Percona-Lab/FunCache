@@ -1286,7 +1286,7 @@ impl Session {
     async fn reply(&mut self, e: &Entry, source: Source) -> Result<()> {
         e.hits.fetch_add(1, Relaxed);
         let d = &e.spec.digest;
-        self.served(d, source, e.s.wire.len(), e.s.runtime_us);
+        self.served(d, source, e.len(), e.s.runtime_us);
         if self.app.reg.sampled(d, e.key) {
             self.app.reg.sample(d, e.key, None);
         }
@@ -1324,7 +1324,7 @@ impl Session {
         let mut gate = None;
         for _ in 0..8 {
             if let Some(e) = local.get(&r.key).filter(|e| fresh(e)) {
-                return self.reply(&e, Source::Local).await;
+                return self.reply(&crate::pack::used(&app, e), Source::Local).await;
             }
             // What a replica returns now may be too old to be kept.
             let Some(behind) = self.behind_ms().filter(|b| *b < grant.ttl_ms) else { break };
@@ -1420,7 +1420,7 @@ impl Session {
                         insert(&app, e.clone(), grant.prefetch);
                         flight.finish(Outcome::Done(e.clone()));
                         if let Some(l) = lease {
-                            l.store(e.s.clone(), e.spec.ctx.tenant.clone());
+                            l.store(e.s.clone(), e.spec.clone());
                         }
                     }
                     // Too long for this user, and nobody else can wait for it: the others would run into the same limit.

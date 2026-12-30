@@ -2,6 +2,7 @@
 
 use crate::app::{Acquired, App, Job, Msg};
 use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
+use crate::config::Compress;
 use crate::limiter::Work;
 use crate::mysql::backend::{Exec, replay, rerun, reset};
 use crate::mysql::wire::status;
@@ -63,7 +64,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     let at = if want { min_end(app, &e).map_or(at, |m| m.min(at).max(now)) } else { at };
     e.wanted.store(want, Relaxed);
     app.sched.at(at, &e);
-    app.local().insert(&e);
+    app.local().insert(&crate::pack::for_local(app, &e));
 }
 
 /// Shortly before the end of the minimum TTL.
@@ -82,6 +83,9 @@ pub async fn run(app: Arc<App>) {
     loop {
         tick.tick().await;
         let now = now_ms();
+        if app.cfg.cache.compress == Compress::Auto {
+            app.local().measure(app.cfg.cache.compress_when_full);
+        }
         if app.sched.len() > 2 * app.reg.stripes.totals().local_entries as usize + 1000 {
             app.sched.clean(|(_, created, key)| app.local().peek(key).is_some_and(|e| e.s.created == *created));
         }
@@ -193,7 +197,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
         return Next::LetExpire;
     };
     let new = Entry::refreshed(e.key, stored, spec.clone());
-    let (t, c, same) = (app.reg.t(), &spec.digest.c, (new.s.wire == e.s.wire) as u64);
+    let (t, c, same) = (app.reg.t(), &spec.digest.c, (new.s.wire == e.plain()) as u64);
     app.reg.backend(&spec.digest, x.us, x.bytes, false);
     inc(&t.refresh);
     inc(&c.refresh);
@@ -205,7 +209,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     add(&t.refresh_same, same);
     add(&c.refresh_same, same);
     if let Some(l) = lease {
-        l.store(new.s.clone(), spec.ctx.tenant.clone());
+        l.store(new.s.clone(), spec.clone());
     }
     insert(app, new.clone(), grant.prefetch);
     flight.finish(Outcome::Done(new));

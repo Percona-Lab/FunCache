@@ -34,7 +34,7 @@ arrival of the query to the end of its answer:
 - *database, not cacheable*: no rule, or a reason listed at the end of the report
 
 **Local cache.** "Asked for a result that had been removed" counts queries whose result had to make room for others although
-it was still valid. If there are many, a larger `cache.local_size` helps. The proxy remembers only some of the removed
+it was still valid. If there are many, a larger `cache.local_size` helps, or [compressing results](design.md#compressed-results). The proxy remembers only some of the removed
 results, so the number is a lower limit.
 
 **Shared cache.** A lookup that finds nothing can take longer, because the proxy then also takes the lock for running the query.
@@ -94,6 +94,8 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_server_primary{server}`, `funcache_server_readable{server}` | the role of each database server |
 | `funcache_server_up{server}`, `funcache_server_lag_seconds{server}`, `funcache_server_sessions{server}` | with a monitoring user |
 | `funcache_local_cache_bytes`, `funcache_local_cache_max_bytes{cache}` | groups with the same `cache` use the same space, so add up the limit with `sum(max by (instance, cache) (...))` |
+| `funcache_local_cache_compressed_entries`, `funcache_local_cache_saved_bytes` | with `cache.compress`: compressed results, and the memory this saves |
+| `funcache_compression_cpu_seconds_total{work}`, `funcache_decompressions_total` | what that costs: `compress`, `decompress` |
 | `funcache_connections{state}` | client connections now: `active` (waiting for an answer or receiving it), `in_transaction` (idle, but with a transaction or table locks open), `idle` |
 | `funcache_database_connections{state}`, `funcache_database_connections_open` | the same for connections to the database, with those for refreshes, monitoring and the binary log; `pool`: free for new clients |
 | `funcache_server_connections_open{server}`, `funcache_server_connections_active{server}` | by server |

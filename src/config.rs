@@ -351,10 +351,30 @@ section!(Tls {
     key: Option<String> = None,
 });
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Compress {
+    Off,
+    /// When memory is short, and not what is used often.
+    Auto,
+    Always,
+}
+
 section!(Cache {
     local_size: Size = Size(256 << 20),
     /// Larger results are passed through and never cached.
     max_result: Size = Size(4 << 20),
+    /// Keep results compressed in memory.
+    compress: Compress = Compress::Off,
+    /// Only results of at least this size, and only if this part of it is saved.
+    compress_min_size: Size = Size(1 << 10),
+    compress_min_saving: f64 = 0.1,
+    /// `auto`: from this part of `local_size`, or of the limit of a group or user.
+    compress_when_full: f64 = 0.9,
+    /// `auto`: results that are used more often, per second, are not compressed.
+    compress_max_hits: f64 = 10.0,
+    /// If the results of a query do not get smaller, try one of so many again.
+    compress_retry: u32 = 50,
     /// How long a client waits for an identical query of another client before it runs its own.
     coalesce_timeout: Ms = Ms(60_000),
     /// Waiting clients that have to run the query themselves after all: how many at the same time. 0 = no limit.
@@ -536,6 +556,9 @@ impl Config {
             "the groups' quota.local_size together must fit into cache.local_size, and leave something for groups without"
         );
         ensure!(self.cache.local_size.0 >= 1 << 20, "cache.local_size: at least 1MB");
+        let part = |x: f64| (0.0..=1.0).contains(&x);
+        ensure!(part(self.cache.compress_min_saving), "cache.compress_min_saving: between 0 and 1");
+        ensure!(part(self.cache.compress_when_full), "cache.compress_when_full: between 0 and 1");
         ensure!(self.stats.sample < 1 << 32, "stats.sample is too large");
         ensure!(self.tls.cert.is_some() == self.tls.key.is_some(), "tls: set both cert and key");
         ensure!(self.cache.max_result.0 <= 8 << 20, "cache.max_result: at most 8MB (one FoundationDB transaction)");

@@ -14,6 +14,7 @@ mod limiter;
 mod mcp;
 mod mysql;
 mod net;
+mod pack;
 mod policy;
 mod prefetch;
 mod report;

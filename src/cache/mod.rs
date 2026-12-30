@@ -85,6 +85,7 @@ pub struct Stored {
     pub client_run: u64,
     /// Offsets of the two-byte server status in `wire`.
     pub status_at: Vec<u32>,
+    /// Compressed if `Entry::packed`.
     #[serde(skip)]
     pub wire: Bytes,
 }
@@ -92,7 +93,12 @@ pub struct Stored {
 pub struct Entry {
     pub key: Key,
     pub s: Stored,
-    pub hits: AtomicU32,
+    /// Length of the response before compression; 0 = not compressed.
+    raw: u32,
+    /// When this proxy got it.
+    since: u64,
+    /// Shared by the compressed and the uncompressed form.
+    pub hits: Arc<AtomicU32>,
     /// `hits` when the quota of the tenant was enforced last.
     seen: AtomicU32,
     pub spec: Arc<Spec>,
@@ -101,7 +107,7 @@ pub struct Entry {
     /// To be refreshed before it expires, if popular.
     pub wanted: AtomicBool,
     /// This proxy ran the query ahead of time: count how often the result was used.
-    refreshed: bool,
+    refreshed: AtomicBool,
     /// Counted as part of the group's memory.
     kept: AtomicBool,
     /// Left the cache for a newer result, not to make room.
@@ -118,11 +124,15 @@ impl Drop for Entry {
             let u = self.spec.ctx.tenant.u();
             u.local_entries.fetch_sub(1, Relaxed);
             u.local_bytes.fetch_sub(self.weight(), Relaxed);
+            if self.packed() {
+                t.local_packed.fetch_sub(1, Relaxed);
+                t.local_saved.fetch_sub((self.len() - self.s.wire.len()) as u64, Relaxed);
+            }
         }
-        if !self.refreshed {
+        if !*self.refreshed.get_mut() {
             return;
         }
-        let (c, hits, us) = (&self.spec.digest.c, *self.hits.get_mut() as u64, self.s.runtime_us);
+        let (c, hits, us) = (&self.spec.digest.c, self.hits.load(Relaxed) as u64, self.s.runtime_us);
         if hits > 0 {
             inc(&t.refresh_used);
             inc(&c.refresh_used);
@@ -158,14 +168,59 @@ impl Entry {
             key,
             checked: AtomicU64::new(s.pos),
             s,
-            hits: AtomicU32::new(0),
+            raw: 0,
+            since: now_ms(),
+            hits: Default::default(),
             seen: AtomicU32::new(0),
             spec,
             wanted: AtomicBool::new(false),
-            refreshed,
+            refreshed: AtomicBool::new(refreshed),
             kept: AtomicBool::new(false),
             replaced: AtomicBool::new(false),
         })
+    }
+    /// The same result in another form, which takes its place.
+    pub fn with(&self, wire: Bytes, raw: u32) -> Arc<Self> {
+        Arc::new(Entry {
+            key: self.key,
+            s: Stored { wire, ..self.s.clone() },
+            raw,
+            since: self.since,
+            hits: self.hits.clone(),
+            seen: AtomicU32::new(self.seen.load(Relaxed)),
+            spec: self.spec.clone(),
+            checked: AtomicU64::new(self.checked.load(Relaxed)),
+            wanted: AtomicBool::new(self.wanted.load(Relaxed)),
+            // Only one of them counts.
+            refreshed: AtomicBool::new(self.refreshed.swap(false, Relaxed)),
+            kept: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
+        })
+    }
+    pub fn packed(&self) -> bool {
+        self.raw > 0
+    }
+    /// Length of the response.
+    pub fn len(&self) -> usize {
+        if self.packed() { self.raw as usize } else { self.s.wire.len() }
+    }
+    /// The response as it came from the server.
+    pub fn plain(&self) -> Bytes {
+        if !self.packed() {
+            return self.s.wire.clone();
+        }
+        let start = std::time::Instant::now();
+        let b = crate::pack::unpack(&self.s.wire);
+        let t = self.spec.ctx.stats.mine();
+        inc(&t.unpacked);
+        add(&t.unpack_ns, start.elapsed().as_nanos() as u64);
+        b.into()
+    }
+    /// At least this many times per second, on average.
+    pub fn used_often(&self, per_second: f64) -> bool {
+        let n = self.hits.load(Relaxed) as f64;
+        // Not at once: with a single use after a millisecond, the average would say little.
+        n >= per_second.max(2.0) && n * 1000.0 >= per_second * now_ms().saturating_sub(self.since) as f64
     }
     /// About to go into the local tier.
     fn keep(&self) {
@@ -176,6 +231,10 @@ impl Entry {
             let u = self.spec.ctx.tenant.u();
             inc(&u.local_entries);
             add(&u.local_bytes, self.weight());
+            if self.packed() {
+                inc(&t.local_packed);
+                add(&t.local_saved, (self.len() - self.s.wire.len()) as u64);
+            }
         }
     }
     pub fn used_since_last_look(&self) -> bool {
@@ -199,13 +258,16 @@ impl Entry {
     /// The response with the transaction flags of the receiving session.
     pub fn wire_for(&self, status: u16) -> Bytes {
         let want = status & STATUS_SESSION;
-        let get = |at: u32| u16::from_le_bytes([self.s.wire[at as usize], self.s.wire[at as usize + 1]]);
+        let wire = self.plain();
+        let get = |at: u32| u16::from_le_bytes([wire[at as usize], wire[at as usize + 1]]);
         if self.s.status_at.iter().all(|&at| get(at) & STATUS_SESSION == want) {
-            return self.s.wire.clone();
+            return wire;
         }
-        let mut b = BytesMut::from(&self.s.wire[..]);
+        // Without a copy if nobody else has it, as after decompression.
+        let mut b = BytesMut::from(wire);
         for &at in &self.s.status_at {
-            let v = (get(at) & !STATUS_SESSION) | want;
+            let v = u16::from_le_bytes([b[at as usize], b[at as usize + 1]]);
+            let v = (v & !STATUS_SESSION) | want;
             b[at as usize..at as usize + 2].copy_from_slice(&v.to_le_bytes());
         }
         b.freeze()
@@ -277,6 +339,8 @@ pub struct Local {
     map: ArcSwap<Map>,
     /// The largest result that will be stored.
     max_result: u64,
+    /// Nearly full.
+    pub tight: AtomicBool,
     pub evictions: Evictions,
     /// Statements that turned out not to be cacheable (too large, with warnings): until when to skip.
     pub skip: Cache<Key, u64>,
@@ -289,6 +353,7 @@ impl Local {
         Local {
             map: ArcSwap::from_pointee(Self::make(size, max_result, &evictions)),
             max_result,
+            tight: AtomicBool::new(false),
             evictions,
             skip: Cache::new(20_000),
             flights: Flights::default(),
@@ -337,6 +402,11 @@ impl Local {
     }
     pub fn remove(&self, key: &Key, created: u64) -> Option<Arc<Entry>> {
         self.map.load().remove_if(key, |x| x.s.created == created).map(|x| x.1)
+    }
+    /// See whether more than this part is in use.
+    pub fn measure(&self, part: f64) {
+        let m = self.map.load();
+        self.tight.store(m.weight() as f64 > m.capacity() as f64 * part, Relaxed);
     }
     pub fn capacity(&self) -> u64 {
         self.map.load().capacity()

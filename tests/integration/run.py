@@ -877,6 +877,49 @@ def session_tracking(P):
     q(direct(db=DB), "drop table strk")
 
 
+@test()
+def compression_in_memory():
+    """Results are compressed when memory is short, except those used often and those that do not get smaller."""
+    r = direct(db=DB)
+    q(r, "create table cm (id int primary key, a text, b text)")
+    noise = [os.urandom(10_000).hex() for _ in range(3)]
+    q(r, "insert into cm values " + ",".join(["(%s,%s,%s)"] * 200), [x for i in range(200) for x in (i, f"customer {i} state paid; " * 1500, "")])
+    P = Proxy("cm", PLAIN + '[cache]\nlocal_size = "2MB"\nmax_result = "200KB"\ncompress = "auto"\n[prefetch]\nenabled = false\n')
+    A = Proxy("cma", PLAIN + '[cache]\ncompress = "always"\n')
+    def cache(p): return json.loads(p.ctl("status"))["local_cache"]
+    def get(c, i, n=1): return [q(c, f"/* sqlcache: ttl=60s */ select id, a, uuid() from cm where id={i} and 0<{n}") for _ in range(1)][0]
+    c = P.connect()
+    # Enough room.
+    for i in range(20): get(c, i)
+    eq(cache(P)["compressed_entries"], 0)
+    # Not any more: the later ones are compressed, so many more fit.
+    first = {i: get(c, i) for i in range(20, 200)}; time.sleep(0.1)
+    first.update({i: get(c, i) for i in range(20, 200)})
+    s = cache(P); assert s["compressed_entries"] > 100 and s["saved_bytes"] > 3e6 and s["bytes"] <= 2 << 20, s
+    assert re.search(r"[\d,]+ of them are compressed, which saves [\d.]+ MB", P.ctl("report", "--since", "start"))
+    # The same answers, with the flags of the session, and in the binary protocol from its own entry.
+    n = P.totals()["hit_local"]; same = sum(get(c, i) == first[i] for i in range(100, 200)); assert same > 80, same
+    for i in range(100, 200): eq(get(c, i)[0][1], f"customer {i} state paid; " * 1500)
+    assert P.totals()["hit_local"] > n + 150
+    q(c, "set autocommit=0"); eq(get(c, 199)[0][:2], first[199][0][:2]); q(c, "set autocommit=1")
+    # One that is used all the time is unpacked for good.
+    before = P.totals(); x = get(c, 199)
+    for _ in range(300): eq(get(c, 199), x)
+    after = P.totals(); assert after["unpacked_for_good"] > before["unpacked_for_good"], after
+    assert after["unpacked"] - before["unpacked"] < 60, "it stays unpacked"
+    m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+    assert re.search(r"funcache_local_cache_saved_bytes\{?.* [1-9]", m) and "decompress" in m
+    # Always, but not if it does not help.
+    c = A.connect(); kc = A.connector(); k = kc.cursor(prepared=True)
+    for i in range(3):
+        a = get(c, i); eq(get(c, i), a)
+        for _ in range(2): k.execute("/* sqlcache: ttl=60s */ select a from cm where id=%s", (i,)); eq(k.fetchall(), [(f"customer {i} state paid; " * 1500,)])
+        q(r, "update cm set b=%s where id=%s", (noise[i], i)); s = f"/* sqlcache: ttl=60s */ select b from cm where id={i}"
+        for _ in range(2): eq(one(c, s), noise[i])
+    s = cache(A); assert s["compressed_entries"] >= 6 and s["saved_bytes"] > 0, s
+    q(r, "drop table cm")
+
+
 @test("local", "tlsback")
 def procedures_with_cursors(P, T):
     """The server then reports a cursor, which means something else when the client has asked for one."""

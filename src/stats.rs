@@ -178,6 +178,15 @@ counters!(
         /// In the local cache now, for this group. Results still being sent to a client are included.
         local_entries: AtomicU64,
         local_bytes: AtomicU64,
+        /// Those of them that are compressed, and the bytes that this saves.
+        local_packed: AtomicU64,
+        local_saved: AtomicU64,
+        /// Time to compress for the local cache; decompressions and their time; results put back uncompressed because
+        /// they were used often.
+        pack_us: AtomicU64,
+        unpacked: AtomicU64,
+        unpack_ns: AtomicU64,
+        unpacked_for_good: AtomicU64,
         /// Results that left the local cache to make room, and at the end of their TTL.
         evicted: AtomicU64,
         expired: AtomicU64,
@@ -408,6 +417,7 @@ pub struct Digest {
     pub run_us: Avg,
     /// Which part of the lookups in the shared cache found a result lately.
     pub found: Avg,
+    pub shrink: crate::pack::Shrink,
     /// Database time, with and without the cache.
     pub recent: Recent,
 }
@@ -468,6 +478,7 @@ impl Digest {
             ttl_ms: AtomicU64::new(0),
             run_us: Avg::default(),
             found: Avg::starting_at(1.0),
+            shrink: Default::default(),
             recent: Default::default(),
         }
     }

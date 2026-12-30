@@ -98,6 +98,11 @@ impl Tenant {
         held.push_back((new.key, new.s.created));
         self.shrink(local, max.0, &mut held);
     }
+    /// Is more than this part of its own limit in use?
+    pub fn tight(&self, part: f64) -> bool {
+        let max = self.quota.load().local_size;
+        max.is_some_and(|m| self.usage().local_bytes as f64 > m.0 as f64 * part)
+    }
     fn shrink(&self, local: &Local, max: u64, held: &mut VecDeque<(Key, u64)>) {
         let mut now = self.usage();
         if held.len() as u64 > 2 * now.local_entries + 100 {

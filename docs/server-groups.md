@@ -212,6 +212,7 @@ request_units = 5000
 - Groups without a part of their own share what is left of `cache.local_size`. The results used most stay, whoever they belong to.
   The parts of all groups must fit, and leave 1 MB.
 - Limits of users may add up to more than there is.
+- With `cache.compress`, the compressed size counts, so [more results fit](design.md#compressed-results).
 - Sizes in FoundationDB are those of the compressed results. FoundationDB keeps several copies of them and an index, so it needs more disk space or memory than that,
   depending on its redundancy mode.
 - The proxies look at the sizes about once per second and add what they store in between. A limit can be exceeded by what the other proxies

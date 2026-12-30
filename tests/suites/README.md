@@ -26,7 +26,7 @@ It needs Docker, starts `PARTS` pairs of servers (default 4, with up to 1.2 GB o
 | `plain` | FunCache without caching | mistakes in the protocol |
 | `prepare` | the same, with prepared statements | mistakes in the binary protocol |
 | `cached` | FunCache caches all it can for an hour and follows the binary log; every query runs twice | outdated or mixed-up results |
-| `comment` | the same, and a comment asks for caching even where FunCache would not do it on its own | the same, with many more answers from the cache |
+| `comment` | the same, and a comment asks for caching even where FunCache would not do it on its own | the same, with many more answers from the cache; results are kept compressed |
 
 If a cached answer is wrong, the query is sent again after 0.2 seconds. If it is right then, the difference is counted as "only after a wait": following changes takes a moment.
 A session always sees its own changes, except those that the server makes on the side (triggers, cascades of foreign keys); see [invalidation](../../docs/invalidation.md).
