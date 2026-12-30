@@ -212,6 +212,8 @@ tests/integration/topology.py classic
 tests/frameworks/run.sh python node ruby php go java dotnet
 ```
 
+The [test suites of MySQL and MariaDB](tests/suites/README.md) also run through FunCache, next to a plain server, and every reply is compared.
+
 The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
 
 More: [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
