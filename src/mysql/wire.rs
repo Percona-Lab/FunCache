@@ -1,8 +1,10 @@
 //! MySQL packets: framing, and a scanner that finds the end of a server response while it streams by.
 
+use crate::topology::Server;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -98,6 +100,8 @@ pub struct Conn {
     pub rbuf: BytesMut,
     /// How much to read at once: follows the amount that arrives.
     chunk: usize,
+    /// The database server at the other end; none for clients.
+    pub server: Option<Arc<Server>>,
 }
 
 const CHUNK_MIN: usize = 4 << 10;
@@ -108,7 +112,7 @@ const MAX_COMMAND: usize = 1 << 30;
 impl Conn {
     pub fn new(s: TcpStream) -> Self {
         let _ = s.set_nodelay(true);
-        Conn { io: Io::Tcp(s), rbuf: BytesMut::new(), chunk: CHUNK_MIN }
+        Conn { io: Io::Tcp(s), rbuf: BytesMut::new(), chunk: CHUNK_MIN, server: None }
     }
     pub fn is_tls(&self) -> bool {
         !matches!(self.io, Io::Tcp(_))

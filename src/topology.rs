@@ -28,6 +28,9 @@ pub struct Server {
     pub seen: ArcSwap<Seen>,
     pub sessions: AtomicU64,
     pub connects: AtomicU64,
+    /// Connections of any kind, and those with a command running now.
+    pub open: AtomicU64,
+    pub active: AtomicU64,
     /// Was writable on its own while another server was the primary: a former primary, or a server that does not
     /// belong here. It has not been promoted.
     stray: AtomicBool,
@@ -106,8 +109,37 @@ fn server(address: &str, configured: bool) -> Arc<Server> {
         seen: Default::default(),
         sessions: AtomicU64::new(0),
         connects: AtomicU64::new(0),
+        open: AtomicU64::new(0),
+        active: AtomicU64::new(0),
         stray: AtomicBool::new(false),
     })
+}
+
+/// Counts a connection to a server while it is open.
+pub struct Opened(Arc<Server>);
+impl Opened {
+    pub fn new(s: &Arc<Server>) -> Self {
+        s.open.fetch_add(1, Relaxed);
+        Opened(s.clone())
+    }
+}
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Relaxed);
+    }
+}
+/// Counts it while it runs a command.
+pub struct Busy(Arc<Server>);
+impl Busy {
+    pub fn new(s: Arc<Server>) -> Self {
+        s.active.fetch_add(1, Relaxed);
+        Busy(s)
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Relaxed);
+    }
 }
 
 impl Server {

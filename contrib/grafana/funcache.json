@@ -896,7 +896,7 @@
   {
    "id": 9,
    "type": "row",
-   "title": "Server groups",
+   "title": "Connections",
    "collapsed": false,
    "gridPos": {
     "x": 0,
@@ -915,6 +915,383 @@
    "gridPos": {
     "x": 0,
     "y": 22,
+    "w": 6,
+    "h": 8
+   },
+   "type": "timeseries",
+   "title": "Client connections",
+   "description": "Open connections from applications to FunCache, whatever they do.",
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (funcache_connections_open{db_cluster=~\"$db_cluster\",instance=~\"$instance\"})",
+     "legendFormat": "open"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "axisSoftMin": 0
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "open"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "showLegend": false,
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   }
+  },
+  {
+   "id": 11,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "x": 6,
+    "y": 22,
+    "w": 6,
+    "h": 8
+   },
+   "type": "timeseries",
+   "title": "Client connections in use",
+   "description": "Active: waiting for an answer or receiving it, from the cache or the database. Idle in a transaction: the client does nothing, but keeps a transaction or table locks open. As it was at the moment of each measurement, so short peaks in between are not seen.",
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (funcache_connections{db_cluster=~\"$db_cluster\",instance=~\"$instance\",state=\"active\"})",
+     "legendFormat": "active"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (funcache_connections{db_cluster=~\"$db_cluster\",instance=~\"$instance\",state=\"in_transaction\"})",
+     "legendFormat": "idle in a transaction"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "axisSoftMin": 0
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "active"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "idle in a transaction"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e76624"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   }
+  },
+  {
+   "id": 12,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 22,
+    "w": 6,
+    "h": 8
+   },
+   "type": "timeseries",
+   "title": "Database connections",
+   "description": "Open connections from FunCache to the database: one for each client, and those for refreshes, monitoring and the binary log. In the pool: free for new clients.",
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (funcache_database_connections_open{db_cluster=~\"$db_cluster\",instance=~\"$instance\"})",
+     "legendFormat": "open"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (funcache_database_connections{db_cluster=~\"$db_cluster\",instance=~\"$instance\",state=\"pool\"})",
+     "legendFormat": "of these, in the pool"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "axisSoftMin": 0
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "open"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "of these, in the pool"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#8c8c8c"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   }
+  },
+  {
+   "id": 13,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "x": 18,
+    "y": 22,
+    "w": 6,
+    "h": 8
+   },
+   "type": "timeseries",
+   "title": "Database connections in use",
+   "description": "Active: the database is running a command, or its answer is being passed on. Compare with the active clients: the cache answers the others. Idle in a transaction: kept by a client that does nothing. As it was at the moment of each measurement, so short peaks in between are not seen.",
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (funcache_database_connections{db_cluster=~\"$db_cluster\",instance=~\"$instance\",state=\"active\"})",
+     "legendFormat": "active"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (funcache_database_connections{db_cluster=~\"$db_cluster\",instance=~\"$instance\",state=\"in_transaction\"})",
+     "legendFormat": "idle in a transaction"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "axisSoftMin": 0
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "active"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "idle in a transaction"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e76624"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   }
+  },
+  {
+   "id": 14,
+   "type": "row",
+   "title": "Server groups",
+   "collapsed": false,
+   "gridPos": {
+    "x": 0,
+    "y": 30,
+    "w": 24,
+    "h": 1
+   },
+   "panels": []
+  },
+  {
+   "id": 15,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 31,
     "w": 8,
     "h": 8
    },
@@ -967,14 +1344,14 @@
    }
   },
   {
-   "id": 11,
+   "id": 16,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 8,
-    "y": 22,
+    "y": 31,
     "w": 8,
     "h": 8
    },
@@ -1027,14 +1404,14 @@
    }
   },
   {
-   "id": 12,
+   "id": 17,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 16,
-    "y": 22,
+    "y": 31,
     "w": 8,
     "h": 8
    },
@@ -1087,14 +1464,14 @@
    }
   },
   {
-   "id": 13,
+   "id": 18,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 30,
+    "y": 39,
     "w": 8,
     "h": 8
    },
@@ -1147,14 +1524,14 @@
    }
   },
   {
-   "id": 14,
+   "id": 19,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 8,
-    "y": 30,
+    "y": 39,
     "w": 8,
     "h": 8
    },
@@ -1207,14 +1584,14 @@
    }
   },
   {
-   "id": 15,
+   "id": 20,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 16,
-    "y": 30,
+    "y": 39,
     "w": 8,
     "h": 8
    },
@@ -1267,27 +1644,27 @@
    }
   },
   {
-   "id": 16,
+   "id": 21,
    "type": "row",
    "title": "Users",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 38,
+    "y": 47,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 17,
+   "id": 22,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 39,
+    "y": 48,
     "w": 8,
     "h": 8
    },
@@ -1340,14 +1717,14 @@
    }
   },
   {
-   "id": 18,
+   "id": 23,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 8,
-    "y": 39,
+    "y": 48,
     "w": 8,
     "h": 8
    },
@@ -1400,14 +1777,14 @@
    }
   },
   {
-   "id": 19,
+   "id": 24,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 16,
-    "y": 39,
+    "y": 48,
     "w": 8,
     "h": 8
    },
@@ -1460,14 +1837,14 @@
    }
   },
   {
-   "id": 20,
+   "id": 25,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 47,
+    "y": 56,
     "w": 8,
     "h": 8
    },
@@ -1520,14 +1897,14 @@
    }
   },
   {
-   "id": 21,
+   "id": 26,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 8,
-    "y": 47,
+    "y": 56,
     "w": 8,
     "h": 8
    },
@@ -1580,14 +1957,14 @@
    }
   },
   {
-   "id": 22,
+   "id": 27,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 16,
-    "y": 47,
+    "y": 56,
     "w": 8,
     "h": 8
    },
@@ -1640,27 +2017,27 @@
    }
   },
   {
-   "id": 23,
+   "id": 28,
    "type": "row",
    "title": "Limits of the database",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 55,
+    "y": 64,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 24,
+   "id": 29,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 56,
+    "y": 65,
     "w": 6,
     "h": 8
    },
@@ -1713,14 +2090,14 @@
    }
   },
   {
-   "id": 25,
+   "id": 30,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 6,
-    "y": 56,
+    "y": 65,
     "w": 6,
     "h": 8
    },
@@ -1773,14 +2150,14 @@
    }
   },
   {
-   "id": 26,
+   "id": 31,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 12,
-    "y": 56,
+    "y": 65,
     "w": 6,
     "h": 8
    },
@@ -1833,14 +2210,14 @@
    }
   },
   {
-   "id": 27,
+   "id": 32,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 18,
-    "y": 56,
+    "y": 65,
     "w": 6,
     "h": 8
    },
@@ -1893,27 +2270,27 @@
    }
   },
   {
-   "id": 28,
+   "id": 33,
    "type": "row",
    "title": "Database servers",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 64,
+    "y": 73,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 29,
+   "id": 34,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 65,
+    "y": 74,
     "w": 8,
     "h": 8
    },
@@ -1966,14 +2343,14 @@
    }
   },
   {
-   "id": 30,
+   "id": 35,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 8,
-    "y": 65,
+    "y": 74,
     "w": 8,
     "h": 8
    },
@@ -2026,14 +2403,14 @@
    }
   },
   {
-   "id": 31,
+   "id": 36,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 16,
-    "y": 65,
+    "y": 74,
     "w": 8,
     "h": 8
    },
@@ -2086,27 +2463,27 @@
    }
   },
   {
-   "id": 32,
+   "id": 37,
    "type": "row",
    "title": "Local cache",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 73,
+    "y": 82,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 33,
+   "id": 38,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 74,
+    "y": 83,
     "w": 8,
     "h": 8
    },
@@ -2196,14 +2573,14 @@
    }
   },
   {
-   "id": 34,
+   "id": 39,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 8,
-    "y": 74,
+    "y": 83,
     "w": 8,
     "h": 8
    },
@@ -2293,14 +2670,14 @@
    }
   },
   {
-   "id": 35,
+   "id": 40,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 16,
-    "y": 74,
+    "y": 83,
     "w": 8,
     "h": 8
    },
@@ -2390,27 +2767,27 @@
    }
   },
   {
-   "id": 36,
+   "id": 41,
    "type": "row",
    "title": "Shared cache (FoundationDB)",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 82,
+    "y": 91,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 37,
+   "id": 42,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 83,
+    "y": 92,
     "w": 6,
     "h": 8
    },
@@ -2548,14 +2925,14 @@
    }
   },
   {
-   "id": 38,
+   "id": 43,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 6,
-    "y": 83,
+    "y": 92,
     "w": 6,
     "h": 8
    },
@@ -2645,14 +3022,14 @@
    }
   },
   {
-   "id": 39,
+   "id": 44,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 12,
-    "y": 83,
+    "y": 92,
     "w": 6,
     "h": 8
    },
@@ -2742,14 +3119,14 @@
    }
   },
   {
-   "id": 40,
+   "id": 45,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 18,
-    "y": 83,
+    "y": 92,
     "w": 6,
     "h": 8
    },
@@ -2887,27 +3264,27 @@
    }
   },
   {
-   "id": 41,
+   "id": 46,
    "type": "row",
    "title": "Refreshes ahead of expiry",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 91,
+    "y": 100,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 42,
+   "id": 47,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 92,
+    "y": 101,
     "w": 6,
     "h": 8
    },
@@ -2997,14 +3374,14 @@
    }
   },
   {
-   "id": 43,
+   "id": 48,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 6,
-    "y": 92,
+    "y": 101,
     "w": 6,
     "h": 8
    },
@@ -3094,14 +3471,14 @@
    }
   },
   {
-   "id": 44,
+   "id": 49,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 12,
-    "y": 92,
+    "y": 101,
     "w": 6,
     "h": 8
    },
@@ -3168,14 +3545,14 @@
    }
   },
   {
-   "id": 45,
+   "id": 50,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 18,
-    "y": 92,
+    "y": 101,
     "w": 6,
     "h": 8
    },
@@ -3241,27 +3618,27 @@
    }
   },
   {
-   "id": 46,
+   "id": 51,
    "type": "row",
    "title": "Changes in the database",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 100,
+    "y": 109,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 47,
+   "id": 52,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 101,
+    "y": 110,
     "w": 8,
     "h": 8
    },
@@ -3351,14 +3728,14 @@
    }
   },
   {
-   "id": 48,
+   "id": 53,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 8,
-    "y": 101,
+    "y": 110,
     "w": 8,
     "h": 8
    },
@@ -3425,14 +3802,14 @@
    }
   },
   {
-   "id": 49,
+   "id": 54,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 16,
-    "y": 101,
+    "y": 110,
     "w": 8,
     "h": 8
    },
@@ -3498,27 +3875,27 @@
    }
   },
   {
-   "id": 50,
+   "id": 55,
    "type": "row",
    "title": "Queries",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 109,
+    "y": 118,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 51,
+   "id": 56,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 110,
+    "y": 119,
     "w": 24,
     "h": 10
    },
@@ -3789,14 +4166,14 @@
    }
   },
   {
-   "id": 52,
+   "id": 57,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 120,
+    "y": 129,
     "w": 12,
     "h": 7
    },
@@ -3851,14 +4228,14 @@
    }
   },
   {
-   "id": 53,
+   "id": 58,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 12,
-    "y": 120,
+    "y": 129,
     "w": 12,
     "h": 7
    },
@@ -3913,100 +4290,27 @@
    }
   },
   {
-   "id": 54,
+   "id": 59,
    "type": "row",
    "title": "Proxy",
    "collapsed": false,
    "gridPos": {
     "x": 0,
-    "y": 127,
+    "y": 136,
     "w": 24,
     "h": 1
    },
    "panels": []
   },
   {
-   "id": 55,
+   "id": 60,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
     "x": 0,
-    "y": 128,
-    "w": 8,
-    "h": 8
-   },
-   "type": "timeseries",
-   "title": "Client connections",
-   "description": "Open connections.",
-   "targets": [
-    {
-     "refId": "A",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${datasource}"
-     },
-     "expr": "sum (funcache_connections_open{db_cluster=~\"$db_cluster\",instance=~\"$instance\"})",
-     "legendFormat": "open"
-    }
-   ],
-   "fieldConfig": {
-    "defaults": {
-     "unit": "short",
-     "min": 0,
-     "custom": {
-      "drawStyle": "line",
-      "lineWidth": 2,
-      "fillOpacity": 0,
-      "showPoints": "never",
-      "spanNulls": false,
-      "stacking": {
-       "mode": "none",
-       "group": "A"
-      },
-      "axisSoftMin": 0
-     }
-    },
-    "overrides": [
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "open"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#338ced"
-        }
-       }
-      ]
-     }
-    ]
-   },
-   "options": {
-    "legend": {
-     "showLegend": false,
-     "displayMode": "list",
-     "placement": "bottom"
-    },
-    "tooltip": {
-     "mode": "multi",
-     "sort": "none"
-    }
-   }
-  },
-  {
-   "id": 56,
-   "datasource": {
-    "type": "prometheus",
-    "uid": "${datasource}"
-   },
-   "gridPos": {
-    "x": 8,
-    "y": 128,
+    "y": 137,
     "w": 8,
     "h": 8
    },
@@ -4168,14 +4472,14 @@
    }
   },
   {
-   "id": 57,
+   "id": 61,
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    },
    "gridPos": {
-    "x": 16,
-    "y": 128,
+    "x": 8,
+    "y": 137,
     "w": 8,
     "h": 8
    },

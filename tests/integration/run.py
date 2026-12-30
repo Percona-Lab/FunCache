@@ -780,6 +780,32 @@ def pattern(P, text):
     return [r for r in json.loads(P.ctl("queries", "--limit", "10000", "--json")) if text in r["text"]][0]
 
 
+@test("conns")
+def what_connections_do(P):
+    v = table("conns", rows=1, slow=1.5)
+    def s(want):
+        good = lambda: all(metrics(P)[f'funcache_{a}{{state="{b}"}}'] == n for (a, b), n in want.items())
+        try: until(good, "", 5)
+        except AssertionError: raise AssertionError(f"wanted {want}, got { {a[9:]: b for a, b in metrics(P).items() if 'connections' in a} }")
+    F, B = "connections", "database_connections"
+    s(want={(F, "active"): 0, (F, "idle"): 0, (B, "active"): 0, (B, "pool"): 0})
+    a, b, c, d = (P.connect(autocommit=x) for x in (True, True, True, False))
+    s(want={(F, "active"): 0, (F, "idle"): 4, (B, "active"): 0, (B, "idle"): 4})
+    q(d, "start transaction"); q(d, "select 1")
+    # Two clients want the same: one query.
+    x = [threading.Thread(target=one, args=(k, f"/* sqlcache: ttl=20s, prefetch=off */ select u from {v}")) for k in (a, b)]
+    [t.start() for t in x]
+    s(want={(F, "active"): 2, (F, "in_transaction"): 1, (F, "idle"): 1, (B, "active"): 1, (B, "in_transaction"): 1, (B, "idle"): 2})
+    [t.join() for t in x]
+    q(d, "commit")
+    s(want={(F, "active"): 0, (F, "in_transaction"): 0, (F, "idle"): 4, (B, "idle"): 4})
+    # A client that disappears in the middle of a query: the connection is usable afterwards.
+    c._execute_command(3, f"select u, 2 from {v}"); time.sleep(0.2); c._force_close()
+    for k in (a, b, d): k.close()
+    s(want={(F, "active"): 0, (F, "idle"): 0, (B, "active"): 0, (B, "idle"): 0, (B, "pool"): 4})
+    m = metrics(P); eq((m["funcache_connections_open"], m["funcache_database_connections_open"]), (0, 4))
+
+
 @test("statsonly")
 def report_and_metrics(P):
     v, w = table("rep", rows=3), table("cand", rows=3, slow=0.01)
@@ -1776,6 +1802,7 @@ CONFIGS = {
     "prefetchuser": PLAIN + '[prefetch]\nuser = "prefetcher"\npassword = "prefetcher-pw"\n',
     "statsonly": PLAIN,
     "tokens": 'max_connections = 100000\n' + PLAIN + '[backend]\nsource = ["127.0.0.2", "127.0.0.3"]\n[admin]\ntoken = "admin"\nread_token = "reader"\n',
+    "conns": PLAIN + "[pool]\nenabled = true\n",
     "quiet": PLAIN + "[stats]\ntiming = false\nsample = 0\nhistory = false\nmetrics_queries = 0\n",
     "tiny": PLAIN + FD + '[cache]\nlocal_size = "2MB"\nmax_result = "500KB"\n',
     **{k: PLAIN + FD + '[prefetch]\nenabled = false\n[user_quota]\nmax_connections = 2\nlocal_size = "1MB"\nshared_size = "1MB"\n[user_quotas.ten_big]\nmax_connections = 3\n' for k in ("users1", "users2")},

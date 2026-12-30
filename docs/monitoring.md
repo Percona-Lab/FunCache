@@ -94,6 +94,9 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_server_primary{server}`, `funcache_server_readable{server}` | the role of each database server |
 | `funcache_server_up{server}`, `funcache_server_lag_seconds{server}`, `funcache_server_sessions{server}` | with a monitoring user |
 | `funcache_local_cache_bytes`, `funcache_local_cache_max_bytes{cache}` | groups with the same `cache` use the same space, so add up the limit with `sum(max by (instance, cache) (...))` |
+| `funcache_connections{state}` | client connections now: `active` (waiting for an answer or receiving it), `in_transaction` (idle, but with a transaction or table locks open), `idle` |
+| `funcache_database_connections{state}`, `funcache_database_connections_open` | the same for connections to the database, with those for refreshes, monitoring and the binary log; `pool`: free for new clients |
+| `funcache_server_connections_open{server}`, `funcache_server_connections_active{server}` | by server |
 | `funcache_connections_open`, `funcache_connections_max`, `funcache_connections_refused_total` | the limit is the quota of the group, if it has one |
 | `funcache_limit_wait_seconds_total`, `funcache_limit_waits_total` | queries that waited because of a [limit of request units](server-groups.md#request-units) |
 | `funcache_database_limit_waits_total`, `funcache_database_limit_wait_seconds_total`, `funcache_database_limit_refused_total` | queries that waited because of a [limit of the database](server-groups.md#limits-of-the-database), and those that failed after `database_wait` |

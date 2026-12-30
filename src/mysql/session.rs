@@ -11,7 +11,7 @@ use crate::limiter::Work;
 use crate::policy::{Grant, InTransaction, Mins, No, Policy, qualify};
 use crate::prefetch::{insert, storable};
 use crate::sql::{self, Block, Directive, Effect, Kind, Scan, SetVar};
-use crate::stats::{Digest, Source, TTLS_MS, add, inc, now_ms};
+use crate::stats::{Client, Digest, Doing, Source, TTLS_MS, add, inc, now_ms};
 use crate::tenants::{Refused, Seat};
 use crate::topology::Server;
 use anyhow::{Context, Result, bail};
@@ -48,6 +48,7 @@ struct Session {
     port: Arc<Port>,
     client: Conn,
     back: BackConn,
+    doing: Client,
     login: Login,
     peer: String,
     db: String,
@@ -394,6 +395,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, peer: &str, id: u32) -> Resu
         port: port.clone(),
         client,
         back,
+        doing: Client::new(app.clone()),
         peer: peer.into(),
         db: login.db.clone(),
         charset: login.charset,
@@ -472,6 +474,8 @@ struct Request<'a> {
 impl Session {
     async fn run(&mut self) -> Result<()> {
         loop {
+            let open = self.status & status::IN_TRANS != 0 || self.locked;
+            self.doing.now(if open { Doing::InTransaction } else { Doing::Idle });
             if self.leaving && self.status & status::IN_TRANS == 0 && !self.locked && self.client.rbuf.is_empty() {
                 return Err(anyhow::anyhow!("the servers have changed"));
             }
@@ -505,6 +509,7 @@ impl Session {
             };
             self.handle.idle_since.store(0, Relaxed);
             let Some(f) = f else { return Ok(()) };
+            self.doing.now(Doing::Active);
             let start = self.app.cfg.stats.timing.then(Instant::now);
             let p = payload(&f);
             let Some(&c) = p.first() else { bail!("empty command") };

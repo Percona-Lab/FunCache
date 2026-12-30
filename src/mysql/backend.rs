@@ -4,7 +4,7 @@ use super::auth::{self, Login, NO_PLUGIN};
 use super::wire::{Conn, Expect, Io, Scanner, cap, frame, get_lenenc, get_nul, parse_error};
 use crate::cache::{Cmd, Spec};
 use crate::config::{self, BackendTls};
-use crate::topology::{Server, Topology};
+use crate::topology::{Busy, Opened, Server, Topology};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
@@ -50,6 +50,7 @@ pub struct BackConn {
     pub server: Arc<Server>,
     /// The longest run time that we have set for this session, in ms. 0 = what the client or the server has set.
     pub limit_ms: u64,
+    _open: Opened,
 }
 
 struct Idle {
@@ -202,7 +203,9 @@ impl Backend {
         }
         c.send_packet(seq, &l.handshake_response(b"", NO_PLUGIN, client)).await?;
         let r = c.packet().await.context("server closed the connection during login")?;
-        Ok((BackConn { c, id, caps: l.caps & !cap::SSL, user: l.user, server: s.clone(), limit_ms: 0 }, r))
+        c.server = Some(s.clone());
+        let caps = l.caps & !cap::SSL;
+        Ok((BackConn { c, id, caps, user: l.user, server: s.clone(), limit_ms: 0, _open: Opened::new(s) }, r))
     }
 
     /// Get a connection that is waiting for the client's proof of identity: a pooled one, if allowed, or new.
@@ -407,6 +410,7 @@ pub async fn exchange(
     caps: u32,
     mut want: Want<'_>,
 ) -> Result<Exec> {
+    let _busy = back.server.clone().map(Busy::new);
     let t0 = Instant::now();
     let mut us = 0;
     back.send(cmd).await.context("server connection lost")?;

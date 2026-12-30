@@ -292,6 +292,7 @@ async fn groups(State(all): S, uri: Uri) -> Out {
             "shared_quota_bytes": quota.shared_size.map(|s| s.0),
             "shared_max_bytes": a.shared.as_ref().map(|_| a.cfg.fdb.max_size.0),
             "connections": a.reg.open.load(Relaxed),
+            "connections_active": a.reg.stripes.doing()[0],
             "connections_elsewhere": a.elsewhere.load(Relaxed),
             "connections_quota": quota.max_connections,
             "connections_max": a.cfg.max_connections,
@@ -565,6 +566,10 @@ fn totals(a: &App) -> Value {
     v["not_cached"] = named(reasons(), &t.not_cached);
     v["not_cached_us"] = named(reasons(), &t.not_cached_us);
     v["connections_open"] = json!(a.reg.open.load(Relaxed));
+    let c = connections(a);
+    v["connections_active"] = json!(c.active);
+    v["connections_in_transaction"] = json!(c.in_transaction);
+    v["backend_connections"] = json!({ "open": c.back, "active": c.back_active, "pool": c.pool });
     v["backend_connects"] = json!(a.backend.connects.load(Relaxed));
     v
 }
@@ -580,6 +585,37 @@ fn period(a: &App, since: Option<&str>) -> Result<Option<u64>, Fail> {
             }
             ms => Ok(ms),
         },
+    }
+}
+
+/// What the connections do now.
+struct Connections {
+    clients: u64,
+    active: u64,
+    in_transaction: u64,
+    back: u64,
+    back_active: u64,
+    pool: u64,
+}
+fn connections(a: &App) -> Connections {
+    let [active, in_transaction] = a.reg.stripes.doing();
+    let servers = a.backend.servers.servers.load();
+    let sum = |f: fn(&Server) -> u64| servers.iter().map(|s| f(s)).sum();
+    Connections {
+        clients: a.reg.open.load(Relaxed),
+        active,
+        in_transaction,
+        back: sum(|s| s.open.load(Relaxed)),
+        back_active: sum(|s| s.active.load(Relaxed)),
+        pool: a.backend.idle_len() as u64,
+    }
+}
+impl Connections {
+    fn idle(&self) -> u64 {
+        self.clients.saturating_sub(self.active + self.in_transaction)
+    }
+    fn back_idle(&self) -> u64 {
+        self.back.saturating_sub(self.back_active + self.in_transaction + self.pool)
     }
 }
 
@@ -1057,7 +1093,28 @@ fn metrics_of(a: &App, p: &mut Page) {
         secs(t.refresh_missed_us),
     );
 
-    p.one("connections_open", "gauge", "Client connections.", a.reg.open.load(Relaxed) as f64);
+    let c = connections(a);
+    p.one("connections_open", "gauge", "Client connections.", c.clients as f64);
+    p.split(
+        "connections",
+        "state",
+        "Client connections now. active: waiting for an answer or receiving it. in_transaction: idle, with a \
+         transaction or table locks open.",
+        &[("active", c.active as f64), ("in_transaction", c.in_transaction as f64), ("idle", c.idle() as f64)],
+    );
+    p.one("database_connections_open", "gauge", "Connections to all servers, for whatever purpose.", c.back as f64);
+    p.split(
+        "database_connections",
+        "state",
+        "Connections to all servers now. active: a command is running, or its answer is being passed on. \
+         in_transaction: held by a client that is idle in a transaction. pool: free for new clients.",
+        &[
+            ("active", c.back_active as f64),
+            ("in_transaction", c.in_transaction as f64),
+            ("pool", c.pool as f64),
+            ("idle", c.back_idle() as f64),
+        ],
+    );
     p.count("connections_total", "Client connections since the start.", t.connections);
     let max = a.quota.load().max_connections.unwrap_or(a.cfg.max_connections);
     p.one(
@@ -1126,6 +1183,12 @@ fn metrics_of(a: &App, p: &mut Page) {
         Some(v.reads.iter().any(|r| is(r, s)) as u8 as f64)
     });
     each("server_sessions", "gauge", "Client sessions on the server.", &|s| Some(s.sessions.load(Relaxed) as f64));
+    each("server_connections_open", "gauge", "Connections to the server, for whatever purpose.", &|s| {
+        Some(s.open.load(Relaxed) as f64)
+    });
+    each("server_connections_active", "gauge", "Those with a command running now.", &|s| {
+        Some(s.active.load(Relaxed) as f64)
+    });
     each("server_connects_total", "counter", "Connections opened to the server.", &|s| {
         Some(s.connects.load(Relaxed) as f64)
     });

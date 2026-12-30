@@ -2,6 +2,7 @@
 //!
 //! Counting is always on and costs a few additions per query. What costs more can be switched off, see `[stats]`.
 
+use crate::app::App;
 use crate::policy::No;
 use crate::sharing::Avg;
 use crate::sql::{self, Scan, Shape};
@@ -318,11 +319,47 @@ impl TimesCounts {
 pub struct Stripe {
     totals: Totals,
     pub times: Times,
+    /// Clients now, by `Doing`. A client may be added in one stripe and taken away in another: only the sum counts.
+    doing: [AtomicU64; 2],
 }
 impl Deref for Stripe {
     type Target = Totals;
     fn deref(&self) -> &Totals {
         &self.totals
+    }
+}
+
+/// What a client connection does.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Doing {
+    /// Waits for an answer, or receives it.
+    Active,
+    /// Nothing, but it has a transaction or table locks open.
+    InTransaction,
+    Idle,
+}
+/// Keeps count of what one client does.
+pub struct Client(Arc<App>, Doing);
+impl Client {
+    pub fn new(app: Arc<App>) -> Self {
+        Client(app, Doing::Idle)
+    }
+    pub fn now(&mut self, d: Doing) {
+        if d != self.1 {
+            let s = &self.0.reg.t().doing;
+            if let Some(c) = s.as_slice().get(self.1 as usize) {
+                c.fetch_sub(1, Relaxed);
+            }
+            if let Some(c) = s.as_slice().get(d as usize) {
+                c.fetch_add(1, Relaxed);
+            }
+            self.1 = d;
+        }
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.now(Doing::Idle);
     }
 }
 
@@ -343,6 +380,12 @@ impl Stripes {
     }
     pub fn totals(&self) -> TotalCounts {
         self.0.iter().fold(Default::default(), |a: TotalCounts, s| a.plus(&s.totals.get()))
+    }
+    /// How many clients are active, and idle in a transaction.
+    pub fn doing(&self) -> [u64; 2] {
+        let sum = |i: usize| self.0.iter().fold(0u64, |a, s| a.wrapping_add(s.doing[i].load(Relaxed)));
+        // While a client moves from one stripe to another, a sum can be below 0 for a moment.
+        [sum(0), sum(1)].map(|n| (n as i64).max(0) as u64)
     }
     pub fn times(&self) -> TimesCounts {
         self.0.iter().fold(Default::default(), |a: TimesCounts, s| a.plus(&s.times.get()))
