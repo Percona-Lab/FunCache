@@ -149,6 +149,17 @@ max_size = "1GB"
 exchange_interval = "2500ms"
 # Results with a shorter TTL stay local.
 min_ttl = "1s"
+# auto: ask the shared cache only for queries where that saves time, by what was measured. always: for all.
+share = "auto"
+# auto: the time saved per lookup, on average, must be this many times the time of a lookup.
+share_gain = 2.0
+# auto: share one in this many results of the other queries, to see how often they would be found. 0 = none.
+share_sample = 64
+# auto: assume that at least this part of the lookups finds something, so that very slow queries stay shared.
+share_min_found = 0.01
+# Queries that take this many times as long as the lock on their result wait for it, so that only one proxy runs them.
+# Faster ones start at once. 0 = all wait.
+lock_first = 10.0
 timeout = "500ms"
 
 [policy]

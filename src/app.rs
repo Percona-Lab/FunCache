@@ -1,6 +1,6 @@
 //! State shared by all connections of one proxy process.
 
-use crate::cache::fdb::{Fdb, Got};
+use crate::cache::fdb::{Fdb, Got, Look};
 use crate::cache::{Key, Local, Spec, Stored};
 use crate::config::Config;
 use crate::config::Quota;
@@ -12,7 +12,8 @@ use crate::mysql::backend::{Backend, Dedicated, Exec};
 use crate::policy::{Change, Policy, Rules};
 use crate::prefetch::Scheduler;
 use crate::report::History;
-use crate::stats::{Registry, add, inc, now_ms};
+use crate::sharing::{self, Costs, Lock};
+use crate::stats::{Digest, Registry, add, inc, now_ms};
 use crate::tenants::{Refused, Seat, Tenant, Tenants};
 use crate::topology::Server;
 use crate::usage::{Ledger, Used, hour};
@@ -205,6 +206,7 @@ impl App {
                     down: AtomicBool::new(false),
                     full: AtomicBool::new(false),
                     bytes: AtomicU64::new(0),
+                    costs: Costs::default(),
                 })
             }),
             state,
@@ -489,10 +491,12 @@ impl App {
         Ok(())
     }
 
-    /// Ask the shared tier for a result that is `good`. `wait_until` = how long to wait for another proxy that runs the query now.
+    /// Ask the shared tier for a result that is `good`, if that is worth the time. `wait_until` = how long to wait for
+    /// another proxy that runs the query now. None: nobody waits for this result, it is a refresh.
     pub async fn acquire(
         self: &Arc<Self>,
         key: Key,
+        d: &Digest,
         good: impl Fn(&Stored) -> bool,
         ttl_ms: u64,
         wait_until: Option<Instant>,
@@ -502,28 +506,64 @@ impl App {
             inc(&self.reg.t().shared_short_ttl);
             return Acquired::Run(None);
         }
-        loop {
-            if s.down.load(Relaxed) {
-                return Acquired::Run(None);
+        let Some(lock) = sharing::plan(&self.cfg.fdb, &s.costs, d, key) else {
+            inc(&self.reg.t().shared_not_worth);
+            return Acquired::Run(None);
+        };
+        if s.down.load(Relaxed) {
+            return Acquired::Run(None);
+        }
+        // Whether waiting was for nothing says as much about the next time as whether a result was there.
+        let found = |yes: bool| {
+            if wait_until.is_some() {
+                d.found.add(yes as u8 as f64, 32.0);
             }
-            let start = self.cfg.stats.timing.then(Instant::now);
-            let got = s.fdb.acquire(key, &good).await;
+        };
+        let start = Instant::now();
+        let us = |t: Instant| t.elapsed().as_micros() as u64;
+        let missing = || {
             let t = self.reg.t();
-            if let Some(start) = start {
-                if matches!(got, Ok(Got::Hit(_))) { &t.times.found } else { &t.times.missing }
-                    .record(start.elapsed().as_micros() as u64);
+            inc(&t.shared_missing);
+            if self.cfg.stats.timing {
+                t.times.missing.record(us(start));
             }
-            match got {
-                Ok(Got::Hit(e)) => {
-                    inc(&t.shared_found);
-                    return Acquired::Hit(e);
+            found(false);
+        };
+        let hit = |e: Stored, start: Instant| {
+            let t = self.reg.t();
+            inc(&t.shared_found);
+            if self.cfg.stats.timing {
+                t.times.found.record(us(start));
+            }
+            found(true);
+            Acquired::Hit(e)
+        };
+        match s.fdb.look(key, d.found.get().is_none_or(|f| f > 0.5), &good).await {
+            Ok(Look::Hit(e)) => {
+                s.costs.look.time(us(start));
+                return hit(e, start);
+            }
+            Ok(Look::Missing { held }) => {
+                s.costs.look.time(us(start));
+                if !held && lock != Lock::First {
+                    missing();
+                    return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key, lock)));
                 }
+            }
+            // The full version below repeats what can be repeated.
+            Err(_) => {}
+        }
+        loop {
+            let began = Instant::now();
+            match s.fdb.acquire(key, &good).await {
+                Ok(Got::Hit(e)) => return hit(e, began),
                 Ok(Got::Lease) => {
-                    inc(&t.shared_missing);
-                    return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key)));
+                    s.costs.lock.time(us(began));
+                    missing();
+                    return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key, Lock::First)));
                 }
                 Ok(Got::Wait(w)) => {
-                    inc(&t.shared_busy);
+                    inc(&self.reg.t().shared_busy);
                     let left = wait_until.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or_default();
                     if left.is_zero() {
                         return Acquired::Busy;
@@ -534,6 +574,9 @@ impl App {
                     self.shared_failed(s, &e);
                     return Acquired::Run(None);
                 }
+            }
+            if s.down.load(Relaxed) {
+                return Acquired::Run(None);
             }
         }
     }
@@ -565,6 +608,7 @@ pub struct Shared {
     pub down: AtomicBool,
     pub full: AtomicBool,
     pub bytes: AtomicU64,
+    pub costs: Costs,
 }
 
 impl Shared {
@@ -584,25 +628,19 @@ pub enum Acquired {
     Busy,
 }
 
-/// The right to produce one result for all proxies. Kept alive while the query runs.
+/// The right to produce one result for all proxies, and to store it. Kept alive while the query runs. The lock and the
+/// result are written by one task, so that the lock cannot come after the result and stay.
 pub struct Lease {
     app: Arc<App>,
     shared: Arc<Shared>,
-    key: Key,
-    renew: tokio::task::JoinHandle<()>,
-    stored: bool,
+    end: Option<oneshot::Sender<(Stored, Arc<Tenant>)>>,
 }
 
 impl Lease {
-    fn new(app: Arc<App>, shared: Arc<Shared>, key: Key) -> Self {
-        let s = shared.clone();
-        let renew = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let _ = s.fdb.renew(key).await;
-            }
-        });
-        Lease { app, shared, key, renew, stored: false }
+    fn new(app: Arc<App>, shared: Arc<Shared>, key: Key, lock: Lock) -> Self {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(hold(app.clone(), shared.clone(), key, lock, rx));
+        Lease { app, shared, end: Some(tx) }
     }
     /// Publish the result in the background.
     pub fn store(mut self, s: Stored, tenant: Arc<Tenant>) {
@@ -612,38 +650,70 @@ impl Lease {
             inc(&self.app.reg.t().shared_full);
             return;
         }
-        self.stored = true;
-        let (app, shared, key) = (self.app.clone(), self.shared.clone(), self.key);
-        tokio::spawn(async move {
-            match shared.fdb.put(key, &s, &tenant.name).await {
-                Ok(None) => {}
-                Ok(Some(size)) => {
-                    for sum in [&shared.bytes, &app.common.shared_bytes, &tenant.shared_bytes] {
-                        add(sum, size);
-                    }
-                    app.charge(&tenant, 0, Work::Store.cost(s.wire.len() as u64));
-                    let t = app.reg.t();
-                    inc(&t.shared_stored);
-                    add(&t.shared_stored_bytes, s.wire.len() as u64);
-                }
-                Err(e) => {
-                    app.shared_failed(&shared, &e);
-                    let _ = shared.fdb.release(key).await;
-                }
-            }
-        });
-    }
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.renew.abort();
-        if !self.stored {
-            let (s, key) = (self.shared.clone(), self.key);
-            tokio::spawn(async move {
-                let _ = s.fdb.release(key).await;
-            });
+        if let Some(e) = self.end.take() {
+            let _ = e.send((s, tenant));
         }
     }
+}
+
+async fn hold(
+    app: Arc<App>,
+    shared: Arc<Shared>,
+    key: Key,
+    lock: Lock,
+    mut end: oneshot::Receiver<(Stored, Arc<Tenant>)>,
+) {
+    let mut ours = lock == Lock::First;
+    if lock == Lock::Behind {
+        let start = Instant::now();
+        match shared.fdb.take(key).await {
+            Ok(free) => {
+                shared.costs.lock.time(start.elapsed().as_micros() as u64);
+                ours = free;
+                add(&app.reg.t().shared_twice, !free as u64);
+            }
+            Err(e) => app.shared_failed(&shared, &e),
+        }
+    }
+    let result = loop {
+        tokio::select! {
+            r = &mut end => break r,
+            _ = tokio::time::sleep(Duration::from_secs(1)), if ours => { let _ = shared.fdb.renew(key).await; }
+        }
+    };
+    if let Ok((s, tenant)) = result {
+        match shared.fdb.put(key, &s, &tenant.name).await {
+            Ok(None) => return,
+            Ok(Some(size)) => {
+                for sum in [&shared.bytes, &app.common.shared_bytes, &tenant.shared_bytes] {
+                    add(sum, size);
+                }
+                app.charge(&tenant, 0, Work::Store.cost(s.wire.len() as u64));
+                let t = app.reg.t();
+                inc(&t.shared_stored);
+                add(&t.shared_stored_bytes, s.wire.len() as u64);
+                return;
+            }
+            Err(e) => app.shared_failed(&shared, &e),
+        }
+    }
+    if ours {
+        let _ = shared.fdb.release(key).await;
+    }
+}
+
+/// Measure what the shared cache costs now, also if no query uses it because it was slow.
+async fn probe(s: &Shared) -> Result<()> {
+    let mut key = [0; 16];
+    aws_lc_rs::rand::fill(&mut key).ok().context("random numbers")?;
+    let key = u128::from_be_bytes(key);
+    let start = Instant::now();
+    s.fdb.look(key, false, |_| true).await?;
+    s.costs.look.time(start.elapsed().as_micros() as u64);
+    let start = Instant::now();
+    s.fdb.take(key).await?;
+    s.costs.lock.time(start.elapsed().as_micros() as u64);
+    s.fdb.release(key).await
 }
 
 /// Background work: follow rule changes, sweep the shared tier, publish statistics.
@@ -717,7 +787,12 @@ pub fn start_tasks(app: &Arc<App>) {
         let a = app.clone();
         tokio::spawn(async move {
             let mut i = 0;
+            let mut misses = u64::MAX;
             loop {
+                let now = a.reg.stripes.totals().miss;
+                if i % 2 == 0 && now != std::mem::replace(&mut misses, now) {
+                    let _ = probe(&s).await;
+                }
                 if let (Ok(n), Ok(all)) = (s.fdb.size().await, s.fdb.size_of_all().await) {
                     s.bytes.store(n, Relaxed);
                     a.common.shared_bytes.store(all, Relaxed);

@@ -153,7 +153,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
         return Next::LetExpire;
     };
     let good = |s: &Stored| s.created > e.s.created && app.changes.check(s, &spec.tables, &spec.mins).is_ok();
-    let lease = match app.acquire(e.key, good, grant.ttl_ms, None).await {
+    let lease = match app.acquire(e.key, &spec.digest, good, grant.ttl_ms, None).await {
         Acquired::Hit(s) => {
             inc(&app.reg.t().refresh_shared);
             let new = Entry::new(e.key, s, spec.clone());

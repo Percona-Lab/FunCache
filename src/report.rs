@@ -242,6 +242,12 @@ struct Shared {
     stored_bytes: u64,
     not_stored_full: u64,
     short_ttl: u64,
+    /// Not asked, because that takes longer than it would save.
+    not_worth: u64,
+    /// Queries that ran on two proxies at the same time, because they did not wait for the lock.
+    ran_twice: u64,
+    average_lookup_ms: Option<f64>,
+    average_lock_ms: Option<f64>,
     errors: u64,
 }
 
@@ -361,6 +367,10 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
     let mut r = make(&s, rows, local, shared, a.cfg.prefetch.enabled);
     r.node = a.node.clone();
     r.server_group = a.cfg.cluster.clone();
+    if let (Some(r), Some(s)) = (&mut r.shared, &a.shared) {
+        let ms = |x: Option<f64>| x.map(|us| us / 1000.0);
+        (r.average_lookup_ms, r.average_lock_ms) = (ms(s.costs.look.get()), ms(s.costs.lock.get()));
+    }
     r.changes = a.changes.on.then(|| Changed {
         working: a.changes.working(),
         problem: a.changes.beat().problem,
@@ -569,6 +579,10 @@ fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<
             stored_bytes: t.shared_stored_bytes,
             not_stored_full: t.shared_full,
             short_ttl: t.shared_short_ttl,
+            not_worth: t.shared_not_worth,
+            ran_twice: t.shared_twice,
+            average_lookup_ms: None,
+            average_lock_ms: None,
             errors: t.shared_errors,
         }),
         changes: None,
@@ -704,7 +718,7 @@ impl Report {
         let names = [
             "local cache",
             "shared cache",
-            "another client's query",
+            "shared a running query",
             "database, not in cache",
             "database, not cacheable",
         ];
@@ -755,6 +769,17 @@ impl Report {
             writeln!(o, "  {} results stored, {} before compression", n(s.stored), size(s.stored_bytes))?;
             if s.short_ttl > 0 {
                 writeln!(o, "  {} times it was not asked, because the TTL is below fdb.min_ttl", n(s.short_ttl))?;
+            }
+            if s.not_worth > 0 {
+                writeln!(
+                    o,
+                    "  {} times it was not asked, because the database is fast enough: a lookup takes {}",
+                    n(s.not_worth),
+                    od(s.average_lookup_ms)
+                )?;
+            }
+            if s.ran_twice > 0 {
+                writeln!(o, "  {} queries ran on two proxies at the same time", n(s.ran_twice))?;
             }
             if s.errors > 0 {
                 writeln!(o, "  {} errors", n(s.errors))?;

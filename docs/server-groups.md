@@ -74,6 +74,7 @@ knows its replicas if they set `report_host`, but MySQL shows that list only to 
 privilege allows reading the binary log, and so all data. Without it, FunCache tries the addresses from which replicas
 connect, with the port of the primary. If that does not fit, list the servers in `backend.address`. The addresses must be
 reachable from the proxy. `discover = false` uses the listed servers only.
+Other programs that read the binary log can show up as a server that does not answer. It is never used, and does no harm.
 
 ## Reading from replicas
 

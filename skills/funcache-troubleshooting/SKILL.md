@@ -61,6 +61,7 @@ that old: ask first. If nothing is cached longer than 10 s, look for a `PROBLEM`
   only thing FunCache can do.
 - `usage` shows `waiting` queries: a limit of request units was reached. They wait instead of failing. The same for
   limits of the database, in `users` and `groups` under *Limits of the database*. Raise the limit if it is not intended.
+- A result is not found in the shared cache although another proxy has it: probably not worth it, see `shared_cache` in `explain`.
 - Slow answers from the shared cache: FoundationDB is far away or busy. `overview` says if it does not answer; the proxy then goes on without it.
 - Slow login: the proxy opens a connection to the server for each client. Use a connection pool in the application, or `[pool]` in FunCache.
 

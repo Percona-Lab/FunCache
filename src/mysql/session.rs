@@ -1316,7 +1316,7 @@ impl Session {
             });
             let early = local.evictions.early(r.key);
             let good = |s: &Stored| young(s) && current(changes.check(s, tables, mins));
-            let lease = match app.acquire(r.key, good, grant.ttl_ms, Some(deadline)).await {
+            let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
                 Acquired::Hit(s) => {
                     let e = Entry::new(r.key, s, spec);
                     insert(&app, e.clone(), grant.prefetch);

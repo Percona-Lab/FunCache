@@ -343,6 +343,14 @@ section!(Prefetch {
 
 section!(Pool { enabled: bool = false, max_idle: usize = 100, idle_timeout: Ms = Ms(60_000) });
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Share {
+    /// Where it saves time, by what was measured.
+    Auto,
+    Always,
+}
+
 section!(Fdb {
     /// Set to enable FoundationDB for shared state (rules, flushes, statistics).
     cluster_file: Option<String> = None,
@@ -356,6 +364,17 @@ section!(Fdb {
     exchange_interval: Ms = Ms(2_500),
     /// Results with a shorter TTL stay local.
     min_ttl: Ms = Ms(1_000),
+    /// Which queries use the shared cache.
+    share: Share = Share::Auto,
+    /// auto: the time saved, on average over all lookups, must be this many times the time of a lookup.
+    share_gain: f64 = 2.0,
+    /// auto: share one in this many results of the other queries, to see how often they would be found. 0 = none.
+    share_sample: u64 = 64,
+    /// auto: assume that at least this part of the results is found. Keeps very slow queries shared.
+    share_min_found: f64 = 0.01,
+    /// Queries that take this many times as long as taking the lock on their result wait for the lock. Others start
+    /// at once. 0 = all wait.
+    lock_first: f64 = 10.0,
     /// Give up on the shared cache and ask the server after this long.
     timeout: Ms = Ms(500),
 });
@@ -539,6 +558,10 @@ impl Config {
             "invalidation needs an account that may read the binary log: set invalidation.user or monitor.user"
         );
         ensure!(self.fdb.exchange_interval.0 >= 100, "fdb.exchange_interval: at least 100ms");
+        let f = &self.fdb;
+        ensure!(f.share_gain.is_finite() && f.share_gain >= 0.0, "fdb.share_gain: a number, not negative");
+        ensure!(f.lock_first.is_finite() && f.lock_first >= 0.0, "fdb.lock_first: a number, not negative");
+        ensure!((0.0..=1.0).contains(&f.share_min_found), "fdb.share_min_found: from 0 to 1");
         ensure!(i.min_ttl.0 <= crate::policy::MAX_TTL_MS, "invalidation.min_ttl: at most 24h");
         Ok(())
     }

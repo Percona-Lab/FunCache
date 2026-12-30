@@ -54,8 +54,9 @@ when it prepares or refreshes a statement. An ordinary comment is sent unchanged
    flags that change the response, the text without comments, and the parameters of a prepared statement.
 4. Local tier. A hit is the server's original response, sent as it is. Only the transaction flags are adapted.
 5. On a miss, one session becomes the leader for that key and the others wait.
-6. The leader asks FoundationDB. If the result is there, done. If another proxy holds the lease for the key, it waits
-   for that proxy. Otherwise it takes the lease.
+6. The leader asks FoundationDB, [if that is worth the time](#when-the-shared-cache-is-asked). If the result is there, done.
+   If another proxy holds the lease (the lock) for the key, it waits for that proxy. Otherwise it takes the lease, before or
+   while the query runs.
 7. The leader runs the query on its own server connection. Rows go to its client as they arrive and are
    collected at the same time. A slow client does not hold up the others.
 8. The result goes to the waiting clients and the local tier, then in the background to FoundationDB, which also
@@ -74,6 +75,50 @@ can be stored again.
 If the leader fails, one of the waiting clients takes over. If a whole proxy fails, its lease ends after 3 s. A proxy that
 only stood still and finishes later does not replace a newer result in FoundationDB with its older one. SQL
 errors are given to all waiting clients, but not stored.
+
+## When the shared cache is asked
+
+A lookup in FoundationDB is a trip over the network, and a lock is a commit that has to reach the disk. A MySQL server on the same machine
+answers simple queries faster than that. On our test server, with everything on one machine, a lookup took 0.5 ms and the
+lock 1.5 to 2 ms; in a real network both take longer. So FunCache compares, for each pattern of queries, what it has measured lately:
+
+- **How long the query runs**, including the way to the database.
+- **How long a lookup takes** in this proxy. Without traffic to learn from, it measures one every few seconds.
+- **How often a lookup finds something.** With a single proxy that is rare: what has expired locally has expired there too.
+
+A pattern uses the shared cache if the time saved per lookup, `run time × part found`, is more than `fdb.share_gain` (2) times the time
+of a lookup. All others stay local: neither asked nor stored. If the database gets slow, more patterns
+qualify by themselves.
+
+- **To notice when a pattern is found more often**, one in `fdb.share_sample` (64) of its results is shared all the same, the same ones in all
+  proxies. Not for queries that are faster than a lookup, where it could not help.
+- **Very slow queries are always shared**: FunCache assumes that at least 1% is found (`fdb.share_min_found`), so with the defaults this
+  is the case from 200 times the time of a lookup.
+- **A pattern that has not run yet** is asked for.
+- `fdb.share = "always"` asks for every result. Choose it if the shared cache should take work off the database rather than save time, or
+  should fill the local caches again after a restart.
+
+The same query runs only once **within a proxy**, always; that is a look into a table in memory. **Between proxies** it takes the lock,
+which has its price, so that depends on the query too:
+
+| Run time of the query | Lock | Can two proxies run it at the same time? |
+|---|---|---|
+| over 10 times that of taking the lock (`fdb.lock_first`), or not known | before the query starts | no |
+| less | taken while the query runs already | if both start within the few milliseconds until the lock is there |
+| less than taking the lock | none | yes, each proxy once |
+
+A lookup sees the locks of others, so a proxy that comes later waits in the second case as well. `fdb.lock_first = 0` always takes the lock first.
+What a miss costs, with MySQL on the same machine and FoundationDB behind a simulated network with a round trip of 1 ms (one client, one run, median):
+
+| Query without a cached result | Time |
+|---|---|
+| MySQL without FunCache | 0.27 ms |
+| only the local cache | 0.40 ms |
+| with the shared cache, `auto` | 0.39 ms |
+| with the shared cache, `always` | 3.48 ms |
+| before these rules: always, and with the lock first | 9.03 ms |
+
+`funcache explain` tells for a query what applies now and the times behind it, `funcache report` how often the shared cache was left out.
 
 ## When in doubt, do not cache
 

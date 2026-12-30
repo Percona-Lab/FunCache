@@ -32,6 +32,15 @@ pub enum Got {
     Wait(Changed),
 }
 
+#[cfg_attr(not(feature = "fdb"), allow(dead_code))]
+pub enum Look {
+    Hit(Stored),
+    /// No result. Is another proxy producing it?
+    Missing {
+        held: bool,
+    },
+}
+
 #[cfg(not(feature = "fdb"))]
 pub use stub::Fdb;
 #[cfg(not(feature = "fdb"))]
@@ -43,7 +52,13 @@ mod stub {
         pub fn open(_: &str, _: &str, _: u64, _: u64) -> Result<Self> {
             anyhow::bail!("this binary was built without FoundationDB support")
         }
+        pub async fn look(&self, _: Key, _: bool, _: impl Fn(&Stored) -> bool) -> Result<Look> {
+            match *self {}
+        }
         pub async fn acquire(&self, _: Key, _: impl Fn(&Stored) -> bool) -> Result<Got> {
+            match *self {}
+        }
+        pub async fn take(&self, _: Key) -> Result<bool> {
             match *self {}
         }
         pub async fn renew(&self, _: Key) -> Result<()> {
@@ -240,26 +255,62 @@ mod real {
             tr.get_ranges_keyvalues(o, true).map_ok(|kv| (kv.key().to_vec(), kv.value().to_vec())).try_collect().await
         }
 
+        /// Does another proxy hold this lease?
+        fn held(&self, v: Option<&[u8]>) -> bool {
+            v.is_some_and(|v| {
+                v.len() == 16
+                    && v[..8] != self.node.to_be_bytes()
+                    && u64::from_be_bytes(v[8..].try_into().unwrap()) > now_ms()
+            })
+        }
+
         /// Fetch the result with as little work as possible: most results fit into one value, and the lease does not
         /// matter if there is one. May overlook a result stored in the last moment.
-        async fn look(&self, key: Key, good: impl Fn(&Stored) -> bool) -> R<Option<Stored>> {
+        /// `likely` there: then read the lease only afterwards, if needed.
+        pub async fn look(&self, key: Key, likely: bool, good: impl Fn(&Stored) -> bool) -> Result<Look> {
             let tr = self.trx()?;
             tr.set_option(O::CausalReadRisky)?;
-            let Some(first) = tr.get(&self.chunk(key, 0), true).await? else { return Ok(None) };
+            let (chunk, lease) = (self.chunk(key, 0), self.lease(key));
+            let (first, held) = if likely {
+                (tr.get(&chunk, true).await?, None)
+            } else {
+                let (a, b) = tokio::try_join!(tr.get(&chunk, true), tr.get(&lease, true))?;
+                (a, Some(b))
+            };
+            if let Some(s) = self.whole(&tr, key, first.as_deref()).await?.filter(|s| s.expires > now_ms() && good(s)) {
+                return Ok(Look::Hit(s));
+            }
+            let held = match held {
+                Some(h) => h,
+                None => tr.get(&lease, true).await?,
+            };
+            Ok(Look::Missing { held: self.held(held.as_deref()) })
+        }
+        async fn whole(&self, tr: &Transaction, key: Key, first: Option<&[u8]>) -> R<Option<Stored>> {
+            let Some(first) = first else { return Ok(None) };
             let mut rows = vec![];
             if first.len() == CHUNK {
-                rows = self.range(&tr, self.chunk(key, 1), self.chunk(key, u16::MAX), 0).await?;
+                rows = self.range(tr, self.chunk(key, 1), self.chunk(key, u16::MAX), 0).await?;
             }
             let all = std::iter::once(first.to_vec()).chain(rows.into_iter().map(|r| r.1));
-            Ok(decode(all).filter(|s| s.expires > now_ms() && good(s)))
+            Ok(decode(all))
+        }
+
+        /// Take the lease for a query that is running already. False: another proxy runs it as well.
+        pub async fn take(&self, key: Key) -> Result<bool> {
+            let lease = self.lease(key);
+            retry!(self, tr, {
+                tr.set_option(O::CausalReadRisky)?;
+                let free = !self.held(tr.get(&lease, false).await?.as_deref());
+                if free {
+                    tr.set(&lease, &self.lease_value());
+                }
+                Ok(free)
+            })
         }
 
         /// Fetch the result, or become the one who produces it. Results that are not `good` are ignored.
         pub async fn acquire(&self, key: Key, good: impl Fn(&Stored) -> bool) -> Result<Got> {
-            // Errors are handled by the full version below.
-            if let Ok(Some(s)) = self.look(key, &good).await {
-                return Ok(Got::Hit(s));
-            }
             let lease = self.lease(key);
             enum Step {
                 Hit(Stored),
@@ -275,12 +326,7 @@ mod real {
                 match decode(rows.into_iter().map(|r| r.1)).filter(|s| s.expires > now && good(s)) {
                     Some(s) => Ok(Step::Hit(s)),
                     None => {
-                        let live = held.as_deref().is_some_and(|v| {
-                            v.len() == 16
-                                && v[..8] != self.node.to_be_bytes()
-                                && u64::from_be_bytes(v[8..].try_into().unwrap()) > now
-                        });
-                        if live {
+                        if self.held(held.as_deref()) {
                             let w = tr.watch(&lease);
                             Ok(Step::Wait(Box::pin(async move {
                                 if w.await.is_err() {

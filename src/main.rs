@@ -16,6 +16,7 @@ mod mysql;
 mod policy;
 mod prefetch;
 mod report;
+mod sharing;
 mod sql;
 mod stats;
 mod tenants;

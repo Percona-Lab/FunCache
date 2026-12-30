@@ -3,6 +3,7 @@
 //! Counting is always on and costs a few additions per query. What costs more can be switched off, see `[stats]`.
 
 use crate::policy::No;
+use crate::sharing::Avg;
 use crate::sql::{self, Scan, Shape};
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -207,6 +208,10 @@ counters!(
         /// Not stored there: no space, TTL below `fdb.min_ttl`.
         shared_full: AtomicU64,
         shared_short_ttl: AtomicU64,
+        /// Left alone, because asking takes longer than it saves.
+        shared_not_worth: AtomicU64,
+        /// The query was already running when another proxy turned out to run it too.
+        shared_twice: AtomicU64,
         pool_reused: AtomicU64,
     }
 );
@@ -273,7 +278,7 @@ counters!(
         waited: Hist,
         miss: Hist,
         direct: Hist,
-        /// Of one lookup in the shared tier. Without a result it includes taking the right to run the query.
+        /// Of one lookup in the shared tier. Without a result it includes taking the lock, if the query waits for it.
         found: Hist,
         missing: Hist,
     }
@@ -356,6 +361,10 @@ pub struct Digest {
     pub not_cacheable: AtomicU32,
     /// The TTL of the last cacheable call; 0 = never cacheable so far.
     pub ttl_ms: AtomicU64,
+    /// How long it runs on the database lately, in microseconds.
+    pub run_us: Avg,
+    /// Which part of the lookups in the shared cache found a result lately.
+    pub found: Avg,
 }
 
 /// The TTLs that are tried on samples of the queries.
@@ -374,6 +383,8 @@ impl Digest {
             last_seen: AtomicU64::new(now_ms()),
             not_cacheable: AtomicU32::new(0),
             ttl_ms: AtomicU64::new(0),
+            run_us: Avg::default(),
+            found: Avg::starting_at(1.0),
         }
     }
     pub fn rarely_cacheable(&self) -> bool {
@@ -466,6 +477,9 @@ impl Registry {
         let t = self.t();
         inc(&d.c.backend_calls);
         add(&d.c.backend_us, us);
+        if !error {
+            d.run_us.time(us);
+        }
         add(&d.c.bytes, bytes);
         inc(&t.backend_calls);
         add(&t.backend_us, us);

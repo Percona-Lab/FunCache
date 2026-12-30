@@ -28,7 +28,7 @@ arrival of the query to the end of its answer:
 
 - *local cache*: the memory of this proxy
 - *shared cache*: FoundationDB, put there by another proxy or before a restart, or no longer in local memory
-- *another client's query*: the same query was running already, so this client got the same answer
+- *shared a running query*: another client had just sent the same query, so FunCache waited for its answer and gave it to both. It ran once
 - *database, not in cache*: may be cached, but was not there
 - *database, not cacheable*: no rule, or a reason listed at the end of the report
 
@@ -36,8 +36,9 @@ arrival of the query to the end of its answer:
 it was still valid. If there are many, a larger `cache.local_size` helps. The proxy remembers only some of the removed
 results, so the number is a lower limit.
 
-**Shared cache.** A lookup that finds nothing takes longer, because the proxy then also takes the right to run the
-query. If the proxies rarely find anything, the shared cache costs more than it brings for this workload.
+**Shared cache.** A lookup that finds nothing can take longer, because the proxy then also takes the lock for running the query.
+For queries where asking takes longer than it saves, FunCache [leaves the shared cache out](design.md#when-the-shared-cache-is-asked); the report says how often.
+`funcache explain` shows the measured times for one query.
 
 **Refreshes** happen shortly before a popular result expires. When a refreshed result leaves the cache, it counts as
 

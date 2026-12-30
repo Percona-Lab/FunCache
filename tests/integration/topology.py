@@ -78,7 +78,8 @@ class Proxy:
 
     def roles(self):
         """Numbers of the primary and of the replicas in use."""
-        r = {int(a.rsplit(":", 1)[1]) - BASE: s["role"] for a, s in self.servers().items()}
+        # Those in use last: another program that reads the binary log can look like a server with the same port.
+        r = {int(a.rsplit(":", 1)[1]) - BASE: s["role"] for a, s in sorted(self.servers().items(), key=lambda x: x[1]["role"] in ("primary", "replica"))}
         return next((n for n, x in r.items() if x == "primary"), None), sorted(n for n, x in r.items() if x == "replica")
 
     def connect(self, reads=False, user="app", pw="app-pw", **kw):

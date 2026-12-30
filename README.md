@@ -104,7 +104,7 @@ The database worked 79.9 s, instead of 6.3 min without the cache: 78.9% saved.
   Answers from             queries            data   median      95%      99%
   local cache              106,453  59.5%  17.9 MB  0.03 ms  0.05 ms  0.17 ms
   shared cache               2,739   1.5%   913 KB  0.87 ms  4.47 ms    17 ms
-  another client's query        64   0.0%    12 KB  4.77 ms    19 ms    40 ms
+  shared a running query        64   0.0%    12 KB  4.77 ms    19 ms    40 ms
   database, not in cache    20,082  11.2%   8.9 MB  3.88 ms    11 ms    20 ms
   database, not cacheable   49,485  27.7%  11.5 MB  1.36 ms  4.47 ms  4.93 ms
 

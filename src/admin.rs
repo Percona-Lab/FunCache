@@ -1,12 +1,13 @@
 //! HTTP interface for operators: status, query statistics, rules, flushes, Prometheus metrics.
 
 use crate::app::{App, NodeInfo};
-use crate::config::{Mcp, Quota};
+use crate::config::{Mcp, Quota, Share};
 use crate::dbload::DbLimits;
 use crate::limiter::Limiter;
 use crate::mcp::{self, Access};
 use crate::policy::{Change, InTransaction, No, QueryRule, Source, TableRule, UserRule};
 use crate::report::{self, pct};
+use crate::sharing::{self, Lock};
 use crate::stats::{self, BUCKETS_US, Digest, HistCounts, Row, SOURCE_NAMES, now_ms};
 use crate::tenants::{Tenant, UsageCounts};
 use crate::topology::Server;
@@ -140,12 +141,42 @@ struct AskExplain {
     database: String,
 }
 /// Would the statement be cached? It is not run, and leaves no traces in the statistics.
+/// Does this pattern use the shared cache at the moment, and why?
+fn shared_cache(a: &App, d: &Digest, ttl_ms: u64) -> Value {
+    let Some(s) = &a.shared else { return json!("none is configured") };
+    let f = &a.cfg.fdb;
+    if ttl_ms < f.min_ttl.0 {
+        return json!({ "used": false, "why": "the TTL is below fdb.min_ttl" });
+    }
+    // A key outside of the sample.
+    let plan = sharing::plan(f, &s.costs, d, 1);
+    let ms = |x: Option<f64>| x.map(|us| (us / 10.0).round() / 100.0);
+    json!({
+        "used": plan.is_some(),
+        "why": match (f.share, d.run_us.get(), plan) {
+            (Share::Always, ..) => "fdb.share = \"always\"",
+            (_, None, _) => "it has not run yet, so nothing is known about its speed",
+            (.., Some(_)) => "it saves time",
+            (.., None) if f.share_sample > 0 => "asking would take longer than it saves; only a sample does",
+            (.., None) => "asking would take longer than it saves",
+        },
+        "query_ms": ms(d.run_us.get()),
+        "lookup_ms": ms(s.costs.look.get()),
+        "found_pct": d.found.get().map(|x| (x * 100.0).round()),
+        "lock": plan.map(|l| match l {
+            Lock::First => "taken before the query starts",
+            Lock::Behind => "taken while the query runs",
+            Lock::No => "none: the query is faster",
+        }),
+    })
+}
+
 async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
     let sc = crate::sql::scan(q.sql.as_bytes(), false);
     let d = Digest::new(q.sql.as_bytes(), &sc);
     let policy = a.policy.load();
     let r = policy.decide(&q.user, &q.database, &d, sc.directive);
-    let known = a.reg.digests.get(&d.id).map(|k| k.row());
+    let known = a.reg.digests.get(&d.id).map(|k| k.clone());
     let mut v = json!({
         "id": d.id_text,
         "pattern": d.text,
@@ -171,6 +202,7 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
                 });
             }
             v["refreshed_before_expiry"] = json!(g.prefetch.unwrap_or(a.cfg.prefetch.enabled));
+            v["shared_cache"] = shared_cache(&a, known.as_deref().unwrap_or(&d), g.ttl_ms);
             let u = policy.rules.users.get(&q.user);
             let shared = u.and_then(|u| u.group.as_ref());
             v["results_shared_with"] = json!(
@@ -214,7 +246,7 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
     if !notes.is_empty() {
         v["notes"] = json!(notes);
     }
-    v["seen"] = known.map_or(Value::Null, |r| serde_json::to_value(row_report(r, &a)).unwrap_or_default());
+    v["seen"] = known.map_or(Value::Null, |k| serde_json::to_value(row_report(k.row(), &a)).unwrap_or_default());
     if let Some(s) = v["seen"].as_object_mut() {
         s.retain(|k, _| {
             ["calls", "hit_pct", "avg_ms", "saved_ms", "would_hit_pct", "outdated_pct", "could_save_ms", "not_cached"]
@@ -958,8 +990,13 @@ fn metrics_of(a: &App, p: &mut Page) {
         p.split(
             "shared_not_stored_total",
             "reason",
-            "Results kept out of the shared cache: it is full, or the TTL is below fdb.min_ttl.",
-            &[("full", t.shared_full as f64), ("short_ttl", t.shared_short_ttl as f64)],
+            "Results kept out of the shared cache: it is full, the TTL is below fdb.min_ttl, or asking takes longer \
+             than it saves (not_worth: neither asked nor stored).",
+            &[
+                ("full", t.shared_full as f64),
+                ("short_ttl", t.shared_short_ttl as f64),
+                ("not_worth", t.shared_not_worth as f64),
+            ],
         );
     }
 

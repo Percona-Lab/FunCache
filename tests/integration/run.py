@@ -963,7 +963,8 @@ def shared_prefetch(A, B):
 
 # ----------------------------------------------------------------
 
-FD = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "fctest-{RUN}"\n'
+FD = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "fctest-{RUN}"\nshare = "always"\n'
+AUTO = FD.replace('"always"', '"auto"')
 PLAIN = '[backend]\ntls = "disabled"\n'
 def group_proxy(name):
     """A proxy with two server groups, a and b, in front of the same server."""
@@ -1778,10 +1779,59 @@ CONFIGS = {
     **{k: 'cluster = "load"\n' + PLAIN + FD + 'exchange_interval = "200ms"\n' for k in ("load1", "load2")},
     "inv": 'cluster = "inv"\n' + PLAIN + INV, "invfast": PLAIN + INV,
     "invbad": PLAIN + INV.replace("binlog", "nobinlog") + 'fallback_ttl = "1s"\n',
-    **{k: 'cluster = "inv12"\n' + PLAIN + FD + INV for k in ("inv1", "inv2")},
+    # It compares the results of both, so only one may run a query.
+    **{k: 'cluster = "inv12"\n' + PLAIN + FD + 'lock_first = 0.0\n' + INV for k in ("inv1", "inv2")},
     **{k: 'cluster = "inv34"\n' + PLAIN + FD + INV for k in ("inv3", "inv4")},
+    # Local databases make both tiers fast; a high gain makes clear what is worth it.
+    **{k: 'cluster = "auto"\n' + PLAIN + AUTO + "share_gain = 20.0\n" for k in ("auto1", "auto2")},
+    **{k: 'cluster = "behind"\n' + PLAIN + FD + "lock_first = 1000000.0\n" for k in ("behind1", "behind2")},
     "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
+
+
+@test("auto1", "auto2")
+def shared_where_worth_it(A, B):
+    v, w = table("worth"), table("worthslow", rows=3, slow=0.2)
+    a, b = A.connect(), B.connect()
+    fast = lambda i: f"/* sqlcache: ttl=60s, prefetch=off */ select u, {i} from {v} where id=1"
+    slow = lambda i: f"/* sqlcache: ttl=60s, prefetch=off */ select u, {i} from {w} where id=1"
+    for i in range(30):
+        q(a, fast(i)); q(b, fast(1000 + i))
+    x, y = A.totals(), B.totals()
+    r = q(a, fast(5000)); time.sleep(0.3); q(b, fast(5000)); q(b, fast(5000))
+    assert A.totals()["shared_not_worth"] > x["shared_not_worth"] or A.totals()["shared_missing"] > x["shared_missing"]
+    assert y["shared_not_worth"] >= 20, y
+    e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, fast(1)))["shared_cache"]
+    assert e["used"] is False and e["query_ms"] < 20 * e["lookup_ms"], e
+    for i in range(4):
+        r = q(a, slow(i)); time.sleep(0.2); eq(q(b, slow(i)), r, "worth it: from the other proxy")
+    e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, slow(1)))["shared_cache"]
+    assert "used" in e, e
+    assert "a lookup takes" in B.ctl("report")
+
+
+@test("behind1", "behind2")
+def lock_follows_the_query(A, B):
+    v = table("behind", rows=1, slow=0.6)
+    s = lambda i: f"/* sqlcache: ttl=60s, prefetch=off */ select u, {i} from {v}"
+    a, b = A.connect(), B.connect()
+    q(a, s(0)); q(b, s(1))   # now both know how long it takes
+    until(lambda: json.loads(A.ctl("explain", "--user", "app", "--database", DB, s(0)))["shared_cache"]["lock"] == "taken while the query runs", "lock behind", 5)
+    def second(i, wait):
+        time.sleep(wait); return q(b, s(i))
+    for i in range(2, 5):
+        with cf.ThreadPoolExecutor(1) as ex:
+            f = ex.submit(second, i, 0.2); r = q(a, s(i)); eq(f.result(), r, "the second proxy waits for the first")
+    # At the same moment: both may run it, and afterwards there is one result.
+    before = A.totals()["shared_twice"] + B.totals()["shared_twice"]
+    for i in range(10, 13):
+        with cf.ThreadPoolExecutor(1) as ex:
+            f = ex.submit(second, i, 0); r = q(a, s(i)); f.result()
+    assert A.totals()["shared_twice"] + B.totals()["shared_twice"] - before <= 3
+    # A query that ends without a result gives its lock back.
+    c = A.connect(); c._execute_command(3, s(20)); time.sleep(0.2)
+    q(direct(), f"kill query {one(direct(), 'select id from information_schema.processlist where info like %s and info not like %s limit 1', ('%, 20 from%behind%', '%processlist%'))}")
+    time.sleep(0.2); t = time.time(); q(b, s(20)); assert time.time() - t < 1.5, time.time() - t
 
 
 MARIADB = "MariaDB" in one(direct(), "select version()")
@@ -1961,7 +2011,7 @@ def database_trial(P):
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "auto", "behind")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):
