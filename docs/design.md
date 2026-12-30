@@ -280,6 +280,4 @@ not caching (Varnish). None of those we looked at shows the database time saved.
 
 ## PostgreSQL later
 
-`cache/`, `policy.rs`, `prefetch.rs` and `app.rs` work with opaque responses. The parts to add are the wire protocol
-with its response scanner, relaying of SCRAM logins, and the SQL differences in `sql.rs` (dollar quoting, `::`
-casts, `search_path` as part of the session state).
+The plan is in [postgresql.md](postgresql.md).
