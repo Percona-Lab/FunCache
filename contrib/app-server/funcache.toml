@@ -1,0 +1,20 @@
+# FunCache on each application server. See docs/deployment.md. All settings: funcache.example.toml
+listen = ["/run/funcache/mysql.sock"]
+# 0770: only members of the group of the service (funcache) may connect. Add the user of the application to it.
+socket_mode = "0770"
+
+[backend]
+address = "db.internal:3306"
+
+[cache]
+local_size = "256MB"
+
+# Results of expensive queries are shared, and each runs once for all application servers.
+# Which ones are worth it, FunCache measures by itself. Without this section, each server caches alone.
+[fdb]
+cluster_file = "/etc/foundationdb/fdb.cluster"
+# For all results together.
+max_size = "8GB"
+
+[admin]
+listen = "127.0.0.1:3380"

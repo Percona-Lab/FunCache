@@ -379,7 +379,7 @@ impl App {
 
     pub fn set_policy(&self, mut p: Policy) {
         let old = self.policy.load();
-        if p.rules != old.rules || p.flushes != old.flushes {
+        if p.rules != old.rules || p.flushes != old.flushes || p.unread != old.unread {
             p.generation = old.generation + 1;
             tracing::info!(
                 "rules: {} users, {} tables, {} queries",
@@ -469,7 +469,16 @@ impl App {
             }
             return Ok(());
         };
-        let (mut rules, mut flushes, version, _) = s.load().await.context("reading rules from FoundationDB")?;
+        let (mut rules, mut flushes, version, _) = match s.load().await {
+            Ok(x) => x,
+            // The application needs its database also when the shared cache is not there.
+            Err(e) => {
+                let e = format!("{e:#}");
+                tracing::warn!("{}: FoundationDB does not answer, nothing is cached until then: {e}", self.cfg.cluster);
+                self.set_policy(Policy { unread: true, ..Default::default() });
+                return Ok(());
+            }
+        };
         if version == 0 {
             if let Some(r) = from_file()? {
                 tracing::info!("importing rules from the policy file into FoundationDB");
@@ -477,7 +486,7 @@ impl App {
                 (rules, flushes, ..) = s.load().await?;
             }
         }
-        self.set_policy(Policy { rules, flushes, generation: 0 });
+        self.set_policy(Policy { rules, flushes, ..Default::default() });
         Ok(())
     }
 
@@ -492,7 +501,7 @@ impl App {
         if let Some(s) = &self.state {
             s.change(&changes).await?;
             let (rules, flushes, ..) = s.load().await?;
-            self.set_policy(Policy { rules, flushes, generation: 0 });
+            self.set_policy(Policy { rules, flushes, ..Default::default() });
             return Ok(());
         }
         let _one = self.change_lock.lock();
@@ -794,10 +803,18 @@ pub fn start_tasks(app: &Arc<App>) {
     if let Some(s) = app.state.clone() {
         let a = app.clone();
         tokio::spawn(async move {
+            while a.policy.load().unread {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                match a.load_rules().await {
+                    Ok(()) if a.policy.load().unread => {}
+                    Ok(()) => tracing::info!("{}: the rules are known now", a.cfg.cluster),
+                    Err(e) => tracing::warn!("{}: {e:#}", a.cfg.cluster),
+                }
+            }
             loop {
                 match s.load().await {
                     Ok((rules, flushes, _, changed)) => {
-                        a.set_policy(Policy { rules, flushes, generation: 0 });
+                        a.set_policy(Policy { rules, flushes, ..Default::default() });
                         // The timeout covers a lost watch.
                         let _ = tokio::time::timeout(Duration::from_secs(10), changed).await;
                     }

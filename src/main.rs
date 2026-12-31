@@ -394,7 +394,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
             });
         }
         let reads = app.cfg.reads.listen.0.iter().map(|l| format!(", reads on {l}")).collect::<String>();
-        let what = if mysql { "MySQL" } else { "PostgreSQL (experimental, nothing is cached yet)" };
+        let what = if mysql { "MySQL" } else { "PostgreSQL (experimental)" };
         tracing::info!("server group {}: {what} on {}{reads}", app.cfg.cluster, app.cfg.listen);
     }
     tracing::info!("node {}, admin on {admin}", common.node);

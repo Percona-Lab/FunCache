@@ -956,6 +956,7 @@ pub fn remedy(reason: &str) -> &'static str {
         "multi_statement" => "Send the statements one by one.",
         "tables_unknown" => "Write a comment or a rule for the pattern: table rules cannot be used for this statement.",
         "in_transaction" => "Read outside of the transaction, or allow it with in_transaction = until_write.",
+        "rules_unknown" => "FoundationDB did not answer since FunCache was started. It is asked every second.",
         "session_state" => "Avoid unusual session settings, temporary tables and locks on this connection.",
         _ => "Nothing: a statement like this always goes to the database.",
     }
@@ -981,6 +982,7 @@ pub fn why(reason: &str) -> &str {
         "system_table" => "reads system tables",
         "in_transaction" => "inside a transaction",
         "session_state" => "unusual session state",
+        "rules_unknown" => "the rules could not be read yet",
         x => x,
     }
 }

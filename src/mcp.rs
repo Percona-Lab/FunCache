@@ -325,6 +325,7 @@ const DOCS: &[(&str, &str, &str)] = &[
         include_str!("../README.md"),
     ),
     ("monitoring", "How to read the report and the metrics", include_str!("../docs/monitoring.md")),
+    ("deployment", "Where to run it: application servers with a shared tier", include_str!("../docs/deployment.md")),
     (
         "server-groups",
         "Replicas, failover, server groups, users, limits, usage",

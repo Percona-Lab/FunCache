@@ -150,10 +150,11 @@ pub enum No {
     SystemTable,
     InTransaction,
     SessionState,
+    RulesUnknown,
 }
 
 impl No {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 19;
     pub const ALL: [No; No::COUNT] = [
         No::Block(Block::NotSelect),
         No::Block(Block::MultiStatement),
@@ -173,6 +174,7 @@ impl No {
         No::SystemTable,
         No::InTransaction,
         No::SessionState,
+        No::RulesUnknown,
     ];
     /// Position in `ALL`.
     pub fn index(self) -> usize {
@@ -210,6 +212,8 @@ pub struct Policy {
     pub rules: Rules,
     pub flushes: Flushes,
     pub generation: u64,
+    /// The rules could not be read since the start. Nothing is cached: they may forbid it.
+    pub unread: bool,
 }
 
 const SYSTEM: &[&str] = &["mysql", "information_schema", "performance_schema", "sys"];
@@ -290,6 +294,9 @@ impl Policy {
     pub fn decide(&self, user: &str, reads: &Reads, d: &Digest, dir: Option<Directive>) -> Result<Grant, No> {
         if let Some(b) = d.shape.block {
             return Err(No::Block(b));
+        }
+        if self.unread {
+            return Err(No::RulesUnknown);
         }
         let ur = self.rules.users.get(user);
         let dir = dir.filter(|_| !ur.is_some_and(|u| u.ignore_comments));

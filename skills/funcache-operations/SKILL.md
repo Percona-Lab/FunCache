@@ -33,7 +33,7 @@ does not start with unknown ones.
 
 | Question | Answer |
 |---|---|
-| Where to run it | Next to the application for the shortest way to the cache, or a few central ones that share more. Both work |
+| Where to run it | On each application server, with a Unix socket and FoundationDB as the shared tier for expensive queries: `contrib/app-server/`, `docs/deployment.md`. Or a few central ones |
 | With FoundationDB? | With several proxies: they share results, rules and limits, and results survive a restart. With one proxy, local memory and a rules file are enough |
 | `cache.local_size` | As much as the results in use need, plus about 1 KB for each. `report` says if results had to be removed too early |
 | Replicas | List all servers in `backend.address`, give `[monitor]` an account, and set `[reads] listen` for a port that reads from replicas |

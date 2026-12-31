@@ -1,0 +1,27 @@
+[Unit]
+Description=FunCache, caching proxy for the database
+Documentation=https://github.com/Percona-Lab/FunCache/blob/main/docs/deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# As a user of its own: useradd --system funcache
+User=funcache
+Group=funcache
+RuntimeDirectory=funcache
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/bin/funcache serve -c /etc/funcache/funcache.toml
+Restart=always
+RestartSec=200ms
+LimitNOFILE=250000
+# FunCache is in the way of every query: give it a limit above local_size, not below.
+MemoryMax=1G
+NoNewPrivileges=true
+ProtectSystem=strict
+# FoundationDB updates its cluster file when its coordinators change.
+ReadWritePaths=-/etc/foundationdb
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

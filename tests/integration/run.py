@@ -58,16 +58,25 @@ class Proxy:
 
     def start(self):
         # With few files allowed at first, as login shells often have it: the proxy has to raise the limit itself.
+        at = os.path.getsize(self.log) if os.path.exists(self.log) else 0
         self.p = subprocess.Popen(["sh", "-c", 'ulimit -Sn 256; exec "$0" "$@"', BIN, "serve", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
         procs[self.name] = self
         for _ in range(200):
-            try:
-                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+            # Something else can listen on the port: another test run at the same time.
+            if self.p.poll() is not None:
+                text = open(self.log).read()
+                if "Address already in use" not in text[at:]:
+                    raise Exception(f"{self.name} did not start: " + text)
+                conf = open(self.conf).read()
+                for old in (self.port, self.admin):
+                    new = free_port(); conf = conf.replace(f":{old}\"", f":{new}\"")
+                    if old == self.port: self.port = new
+                    else: self.admin = new
+                open(self.conf, "w").write(conf)
+                return self.start()
+            if "admin on" in open(self.log).read()[at:]:
                 return
-            except OSError:
-                if self.p.poll() is not None:
-                    raise Exception(f"{self.name} did not start: " + open(self.log).read())
-                time.sleep(0.05)
+            time.sleep(0.05)
         raise Exception(f"{self.name} does not listen")
 
     def ctl(self, *a, ok=True):
@@ -1351,6 +1360,7 @@ def shared_prefetch(A, B):
 
 # ----------------------------------------------------------------
 
+NOFDB = f"{TMP}/nobody.cluster"; open(NOFDB, "w").write("a:b@127.0.0.1:1")
 FD = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "fctest-{RUN}"\nshare = "always"\n'
 AUTO = FD.replace('"always"', '"auto"')
 PLAIN = '[backend]\ntls = "disabled"\n'
@@ -2215,7 +2225,7 @@ CONFIGS = {
     # Local databases make both tiers fast; a high gain makes clear what is worth it.
     **{k: 'cluster = "auto"\n' + PLAIN + AUTO + "share_gain = 20.0\n" for k in ("auto1", "auto2")},
     **{k: 'cluster = "behind"\n' + PLAIN + FD + "lock_first = 1000000.0\n" for k in ("behind1", "behind2")},
-    "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
+    "fdbgone": PLAIN + f'[fdb]\ncluster_file = "{NOFDB}"\nprefix = "x"\n', "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
 
 
@@ -2238,6 +2248,14 @@ def shared_where_worth_it(A, B):
     e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, slow(1)))["shared_cache"]
     assert "used" in e, e
     assert "a lookup takes" in B.ctl("report")
+
+
+@test("fdbgone")
+def start_without_foundationdb(P):
+    """Its application works, and nothing is cached, since the rules may forbid it. (The cluster file names a server that is not there.)"""
+    v = table("nofdb"); c = P.connect(); s = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
+    ne(one(c, s), one(c, s), "not cached"); eq(P.totals()["not_cached"].get("rules_unknown"), 2)
+    assert "rules_unknown" in P.ctl("explain", "--user", "app", "--database", DB, s) or "rules could not be read" in P.ctl("explain", "--user", "app", "--database", DB, s)
 
 
 @test("behind1", "behind2")
