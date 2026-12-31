@@ -75,7 +75,9 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>) -> Result<Option<Node>> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            s.sweep();
+            // May take a while if very many expire together.
+            let s = s.clone();
+            let _ = tokio::task::spawn_blocking(move || s.sweep()).await;
         }
     });
     let record = Record { address, size: cfg.node.size.0, joined: now_ms(), seen: now_ms(), leaving: false, cert };

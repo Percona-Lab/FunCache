@@ -16,9 +16,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-/// Time-ordered list of results to look at: at their refresh time or at expiry.
+/// Time-ordered lists of results: those to look at, because their refresh may be due, and those that only expire. When a
+/// great many expire together, the refreshes do not have to wait for them.
 #[derive(Default)]
-pub struct Scheduler(Mutex<BTreeSet<Item>>);
+pub struct Scheduler {
+    look: Mutex<BTreeSet<Item>>,
+    end: Mutex<BTreeSet<Item>>,
+}
 
 /// 16 bytes for each result: the tick and the last bits of the time when the result was created, and the hash of its key.
 type Item = (u64, u64);
@@ -32,27 +36,38 @@ fn find(local: &Local, i: &Item) -> Option<Arc<Entry>> {
 
 const TICK_MS: u64 = 5;
 
+/// So many at a time: every new result needs the lock.
+const BATCH: usize = 256;
+
+fn due(list: &Mutex<BTreeSet<Item>>, now: u64) -> Vec<Item> {
+    let end = (now / TICK_MS + 1) << CREATED;
+    let mut l = list.lock();
+    std::iter::from_fn(|| l.first().is_some_and(|i| i.0 < end).then(|| l.pop_first()).flatten()).take(BATCH).collect()
+}
+
 impl Scheduler {
-    fn at(&self, when: u64, e: &Entry) {
-        self.0.lock().insert(item(when / TICK_MS + 1, e));
+    fn look(&self, when: u64, e: &Entry) {
+        self.look.lock().insert(item(when / TICK_MS + 1, e));
     }
-    fn due(&self, now: u64) -> BTreeSet<Item> {
-        let mut m = self.0.lock();
-        let later = m.split_off(&((now / TICK_MS + 1) << CREATED, 0));
-        std::mem::replace(&mut *m, later)
+    fn end(&self, e: &Entry) {
+        self.end.lock().insert(item(e.s.expires / TICK_MS + 1, e));
     }
     pub fn len(&self) -> usize {
-        self.0.lock().len()
+        self.look.lock().len() + self.end.lock().len()
     }
     /// Forget results that were evicted. Without this, those with a long TTL would pile up here.
     fn clean(&self, keep: impl Fn(&Item) -> bool) {
-        // Not under the lock, which every new result needs. Made at once, the tree has no gaps.
-        let old = std::mem::take(&mut *self.0.lock());
-        let mut kept: BTreeSet<Item> = old.into_iter().filter(keep).collect();
-        let mut now = self.0.lock();
-        // Few came meanwhile.
-        kept.append(&mut now);
-        *now = kept;
+        for list in [&self.look, &self.end] {
+            // Not under the lock. Made at once, the tree has no gaps.
+            let old = std::mem::take(&mut *list.lock());
+            let mut kept: BTreeSet<Item> = old.into_iter().filter(&keep).collect();
+            // Those that came meanwhile, first without the lock as well.
+            let new = std::mem::take(&mut *list.lock());
+            kept.extend(new);
+            let mut now = list.lock();
+            kept.extend(std::mem::take(&mut *now));
+            *now = kept;
+        }
     }
 }
 
@@ -226,7 +241,11 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     // If the data has changed by then, the result ends at the minimum TTL: refresh it for that.
     let at = if want { min_end(app, &e).map_or(at, |m| m.min(at).max(now)) } else { at };
     e.want(want);
-    app.sched.at(at, &e);
+    if want {
+        app.sched.look(at, &e)
+    } else {
+        app.sched.end(&e)
+    }
     crate::trace::stored(&e, e.is_refresh());
     app.local().insert(&crate::pack::for_local(app, &e), app.cost_us(&e));
 }
@@ -241,50 +260,63 @@ fn min_end(app: &App, e: &Entry) -> Option<u64> {
     })
 }
 
-pub async fn run(app: Arc<App>) {
-    let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+/// In a thread of its own: with millions of results there are times with much to do, and a task that does not pause for
+/// long holds up connections.
+pub fn run(app: Arc<App>) {
+    let mut tick = 0u64;
     loop {
-        tick.tick().await;
-        let now = now_ms();
+        tick += 1;
+        std::thread::sleep(Duration::from_millis(TICK_MS));
         if app.cfg.cache.compress == Compress::Auto {
             app.local().measure(app.cfg.cache.compress_when_full);
         }
-        if app.sched.len() > app.reg.stripes.totals().local_entries as usize * 5 / 4 + 1000 {
+        // The sum of what all threads counted: not at each tick.
+        if tick.is_multiple_of(20) && app.sched.len() > app.reg.stripes.totals().local_entries as usize * 5 / 4 + 1000 {
             app.sched.clean(|i| find(&app.local(), i).is_some());
         }
-        for i in app.sched.due(now) {
-            // Not found: evicted, so not popular enough. Different: already replaced by a newer result.
-            let Some(e) = find(&app.local(), &i) else { continue };
-            let (key, created) = (e.key, e.s.created);
-            if e.s.expires <= now {
-                app.local().remove(&key, created);
-                let t = app.reg.t();
-                inc(&t.expired);
-                // It was popular, and the next client has to wait.
-                if e.wanted() && e.hits() >= app.cfg.prefetch.min_hits {
-                    inc(&t.refresh_missed);
-                    inc(&e.spec.digest.c.refresh_missed);
-                    add(&t.refresh_missed_us, e.s.runtime_us);
-                    add(&e.spec.digest.c.refresh_missed_us, e.s.runtime_us);
-                }
-            } else if now + TICK_MS < e.s.expires - lead(&e.s) && !app.changes.any(&e.s, e.spec.tables(), &e.spec.mins)
-            {
-                // Looked at for its minimum TTL, but nothing has changed.
-                app.sched.at(e.s.expires - lead(&e.s), &e);
-            } else if app.cfg.prefetch.enabled
-                && e.hits() >= app.cfg.prefetch.min_hits
-                && now.saturating_sub(e.s.client_run) < app.cfg.prefetch.max_age.0
-            {
-                // Its turn may never come.
-                app.sched.at(e.s.expires, &e);
-                let value = e.per_second() * e.s.runtime_us as f64 / 1e6;
-                app.refreshes.push(Due { value, since: Instant::now(), created, key });
-            } else {
-                app.sched.at(e.s.expires, &e);
+        loop {
+            let now = now_ms();
+            let (look, end) = (due(&app.sched.look, now), due(&app.sched.end, now));
+            if look.is_empty() && end.is_empty() {
+                break;
             }
+            for i in look.into_iter().chain(end) {
+                // Not found: evicted, so not popular enough. Different: already replaced by a newer result.
+                if let Some(e) = find(&app.local(), &i) {
+                    due_now(&app, &e, now);
+                }
+            }
+            dispatch(&app);
         }
         dispatch(&app);
+    }
+}
+
+fn due_now(app: &App, e: &Arc<Entry>, now: u64) {
+    let (key, created) = (e.key, e.s.created);
+    if e.s.expires <= now {
+        app.local().remove(&key, created);
+        let t = app.reg.t();
+        inc(&t.expired);
+        // It was popular, and the next client has to wait.
+        if e.wanted() && e.hits() >= app.cfg.prefetch.min_hits {
+            inc(&t.refresh_missed);
+            inc(&e.spec.digest.c.refresh_missed);
+            add(&t.refresh_missed_us, e.s.runtime_us);
+            add(&e.spec.digest.c.refresh_missed_us, e.s.runtime_us);
+        }
+    } else if now + TICK_MS < e.s.expires - lead(&e.s) && !app.changes.any(&e.s, e.spec.tables(), &e.spec.mins) {
+        // Looked at for its minimum TTL, but nothing has changed.
+        app.sched.look(e.s.expires - lead(&e.s), e);
+    } else {
+        app.sched.end(e);
+        if app.cfg.prefetch.enabled
+            && e.hits() >= app.cfg.prefetch.min_hits
+            && now.saturating_sub(e.s.client_run) < app.cfg.prefetch.max_age.0
+        {
+            let value = e.per_second() * e.s.runtime_us as f64 / 1e6;
+            app.refreshes.push(Due { value, since: Instant::now(), created, key });
+        }
     }
 }
 
@@ -301,7 +333,7 @@ fn dispatch(app: &Arc<App>) {
             drop(turn);
             if let Next::Retry = next {
                 let pause = (lead(&e.s) / 8).max(TICK_MS);
-                app.sched.at((now_ms() + pause).min(e.s.expires), &e);
+                app.sched.look((now_ms() + pause).min(e.s.expires), &e);
             }
             // Not only at the next tick.
             dispatch(&app);
@@ -492,13 +524,17 @@ mod tests {
     fn schedule() {
         let s = Scheduler::default();
         for k in 0..5000 {
-            s.0.lock().insert(((k / 10) << CREATED | 7, k));
+            s.look.lock().insert(((k / 10) << CREATED | 7, k));
+            s.end.lock().insert((1000 << CREATED, k));
         }
         s.clean(|i| i.1 % 5 == 0);
-        assert_eq!(s.len(), 1000);
-        let due = s.due(99 * TICK_MS);
-        assert_eq!((due.len(), s.len()), (200, 800));
-        assert!(due.iter().all(|i| i.0 >> CREATED <= 99));
+        assert_eq!(s.len(), 2000);
+        let mut all = due(&s.look, 199 * TICK_MS);
+        assert_eq!(all.len(), BATCH);
+        all.extend(due(&s.look, 199 * TICK_MS));
+        assert_eq!((all.len(), s.len()), (400, 1600));
+        assert!(all.is_sorted() && all.iter().all(|i| i.0 >> CREATED <= 199));
+        assert!(due(&s.look, 199 * TICK_MS).is_empty() && due(&s.end, 999 * TICK_MS).is_empty());
     }
 
     /// Prints what the schedule takes for each result.
@@ -508,7 +544,7 @@ mod tests {
         let (s, before) = (Scheduler::default(), crate::memory::allocated().unwrap());
         let each = |s: &Scheduler| (crate::memory::allocated().unwrap() - before) as f64 / s.len() as f64;
         for k in 0..200_000 {
-            s.0.lock().insert(((k / 30) << CREATED, k.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            s.look.lock().insert(((k / 30) << CREATED, k.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         }
         println!("{} bytes each", each(&s));
         s.clean(|i| i.1 % 5 != 0);

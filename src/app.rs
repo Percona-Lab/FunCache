@@ -849,7 +849,12 @@ pub fn start_tasks(app: &Arc<App>) {
         tokio::spawn(app.clone().follow_servers());
     }
     let a = app.clone();
-    tokio::spawn(crate::prefetch::run(a));
+    let rt = tokio::runtime::Handle::current();
+    let _ = std::thread::Builder::new().name("schedule".into()).spawn(move || {
+        // It starts refreshes there.
+        let _rt = rt.enter();
+        crate::prefetch::run(a)
+    });
     let a = app.clone();
     tokio::spawn(async move {
         loop {
