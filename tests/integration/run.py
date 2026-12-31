@@ -2354,8 +2354,10 @@ def one_proxy_runs_the_query(A, B):
     for i in range(3):
         eq(len(set(str(x) for x in parallel(10, lambda k: q((ca + cb)[k], s(i))))), 1, "at the same moment, one result")
     # A query that ends without a result gives its right back, and so does a client that is gone.
-    a, b = ca[0], cb[0]; a._execute_command(3, s(20)); time.sleep(0.2)
-    q(direct(), f"kill query {one(direct(), 'select id from information_schema.processlist where info like %s and info not like %s limit 1', ('%, 20 from%oneq%', '%processlist%'))}")
+    a, b = ca[0], cb[0]; a._execute_command(3, s(20)); d = direct(); end = time.time() + 5
+    while not (r := q(d, "select id from information_schema.processlist where info like %s and info not like %s limit 1", ("%, 20 from%oneq%", "%processlist%"))):
+        assert time.time() < end, "the query did not start"; time.sleep(0.01)
+    q(d, f"kill query {r[0][0]}")
     time.sleep(0.2); t = time.time(); q(b, s(20)); assert time.time() - t < 1.5, time.time() - t
     c = A.connect(); c._execute_command(3, s(21)); time.sleep(0.2); c._sock.close(); t = time.time(); q(b, s(21)); assert time.time() - t < 2, time.time() - t
 
