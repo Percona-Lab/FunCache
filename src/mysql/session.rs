@@ -168,8 +168,10 @@ pub async fn serve(port: Arc<Port>, sock: Sock, peer: Peer) {
                 cut.notify_one();
             }
             let r = tokio::select! {
-                r = s.serve() => r,
+                // First, so that a suspended user gets no further answer.
+                biased;
                 _ = cut.notified() => Err(anyhow::anyhow!("the server is gone")),
+                r = s.serve() => r,
             };
             app.conn_ids.remove(&id);
             s.q.unregister();

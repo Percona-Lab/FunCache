@@ -546,21 +546,23 @@ impl Announcer {
         };
         let mut side = login().await?;
         let kind = Kind::find(&mut side, &server).await?;
+        let mut dump = login().await?;
+        // Nothing between this and asking for the log: after a reset, the server would leave out changes with numbers that we
+        // say we know.
         let (now, end) = kind.position(&mut side).await?;
-        let mut catalog = Catalog::load(&mut side).await?;
-        let mut roles = Roles::load(&mut side).await;
-        self.beat.unknown_views = catalog.blind.len() as u64;
-        self.beat.server = server.address.clone();
-
         let known = self.place.as_ref().filter(|p| {
             // Without GTIDs, and on Galera with MariaDB, positions mean something on one server only.
             now.reached(&p.pos) && (p.server == kind.id || !kind.local)
         });
         let start = known.map_or(&now, |p| &p.pos).clone();
         let reset = known.is_none();
-        let shared = Arc::new((Mutex::new((Reader::new(start.clone()), Batch::default())), Notify::new()));
-        let mut dump = login().await?;
         kind.ask(&mut dump, &start).await?;
+        let mut catalog = Catalog::load(&mut side).await?;
+        let mut roles = Roles::load(&mut side).await;
+        self.beat.unknown_views = catalog.blind.len() as u64;
+        self.beat.server = server.address.clone();
+
+        let shared = Arc::new((Mutex::new((Reader::new(start.clone()), Batch::default())), Notify::new()));
         let mut stream = Abort(tokio::spawn(stream(dump, shared.clone())));
 
         // Announced again later: a change can be in the log before others see it. (when, tables, position)

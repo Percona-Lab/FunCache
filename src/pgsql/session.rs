@@ -159,7 +159,8 @@ pub async fn serve(port: Arc<Port>, sock: Sock, mut peer: Peer) {
         cut.notify_one();
     }
     let r = tokio::select! {
-        r = s.run() => r,
+        // First, so that a suspended user gets no further answer.
+        biased;
         _ = cut.notified() => {
             // Not into the middle of something else.
             if s.calm {
@@ -167,6 +168,7 @@ pub async fn serve(port: Arc<Port>, sock: Sock, mut peer: Peer) {
             }
             Ok(())
         }
+        r = s.run() => r,
     };
     app.conn_ids.remove(&id);
     s.q.unregister();
