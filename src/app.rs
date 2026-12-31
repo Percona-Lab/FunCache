@@ -1,7 +1,7 @@
 //! State shared by all connections of one proxy process.
 
 use crate::cache::fdb::{Fdb, Got, Look};
-use crate::cache::{Key, Local, Spec, Stored};
+use crate::cache::{Entry, Key, Local, Spec, Stored};
 use crate::config::Config;
 use crate::config::Quota;
 use crate::dbload::DbLimits;
@@ -96,7 +96,7 @@ impl Common {
         let mut b = [0u8; 8];
         aws_lc_rs::rand::fill(&mut b).ok().context("random numbers")?;
         let node = u64::from_be_bytes(b);
-        let open = |f: &str| Fdb::open(f, &cfg.fdb.prefix, node, cfg.fdb.timeout.0);
+        let open = |f: &str| Fdb::open(f, &cfg.fdb.prefix, node, cfg.fdb.timeout.0, cfg.fdb.read_age.get());
         let state = cfg.fdb.cluster_file.as_deref().map(open).transpose()?;
         let shared = match (&state, &cfg.fdb.cache_cluster_file) {
             (Some(_), Some(f)) if cfg.fdb.cache => Some(open(f)?),
@@ -568,20 +568,31 @@ impl App {
             found(true);
             Acquired::Hit(e)
         };
-        match s.fdb.look(key, d.found.get().is_none_or(|f| f > 0.5), &good).await {
-            Ok(Look::Hit(e)) => {
-                s.costs.look.time(us(start));
-                return hit(e, start);
-            }
-            Ok(Look::Missing { held }) => {
-                s.costs.look.time(us(start));
-                if !held && lock != Lock::First {
-                    missing();
-                    return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key, lock)));
+        // Results that are probably there are read as of a moment ago, which is twice as fast. But that view can miss that
+        // another proxy has just started the query. Look again if it takes long enough to matter; `acquire` always does.
+        let likely = d.found.get().is_none_or(|f| f > 0.5);
+        let mut recent = likely || lock != Lock::Behind;
+        loop {
+            match s.fdb.look(key, likely, recent, &good).await {
+                Ok(Look::Hit(e)) => {
+                    s.costs.look.time(us(start));
+                    return hit(e, start);
                 }
+                Ok(Look::Missing { held: false }) if recent && lock == Lock::Behind => recent = false,
+                Ok(Look::Missing { held }) => {
+                    s.costs.look.time(us(start));
+                    if !held && lock != Lock::First {
+                        missing();
+                        if self.cfg.fdb.store_uses > 1 && wait_until.is_some() {
+                            return Acquired::Later;
+                        }
+                        return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key, lock)));
+                    }
+                    break;
+                }
+                // The full version below repeats what can be repeated.
+                Err(_) => break,
             }
-            // The full version below repeats what can be repeated.
-            Err(_) => {}
         }
         loop {
             let began = Instant::now();
@@ -609,6 +620,17 @@ impl App {
                 return Acquired::Run(None);
             }
         }
+    }
+
+    /// A result that this proxy has kept for itself so far was used again.
+    pub fn share(self: &Arc<Self>, e: &Entry) {
+        let Some(s) = self.shared.as_ref().filter(|s| !s.down.load(Relaxed)) else { return };
+        if e.s.expires < now_ms() + self.cfg.fdb.min_ttl.0 {
+            return;
+        }
+        let mut result = e.s.clone();
+        result.wire = e.plain();
+        Lease::new(self.clone(), s.clone(), e.key, Lock::No).store(result, e.spec.clone());
     }
 
     fn shared_failed(&self, s: &Arc<Shared>, e: &anyhow::Error) {
@@ -656,6 +678,8 @@ pub enum Acquired {
     Hit(Stored),
     /// Run the query. With a lease, other proxies wait for the result.
     Run(Option<Lease>),
+    /// Run the query, and share the result once it has been used often enough. See `App::share`.
+    Later,
     /// Another proxy is running it.
     Busy,
 }
@@ -760,7 +784,7 @@ async fn probe(s: &Shared) -> Result<()> {
     aws_lc_rs::rand::fill(&mut key).ok().context("random numbers")?;
     let key = u128::from_be_bytes(key);
     let start = Instant::now();
-    s.fdb.look(key, false, |_| true).await?;
+    s.fdb.look(key, true, true, |_| true).await?;
     s.costs.look.time(start.elapsed().as_micros() as u64);
     let start = Instant::now();
     s.fdb.take(key).await?;

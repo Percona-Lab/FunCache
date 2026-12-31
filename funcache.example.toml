@@ -205,6 +205,11 @@ share_min_found = 0.01
 # Queries that take this many times as long as the lock on their result wait for it, so that only one proxy runs them.
 # Faster ones start at once. 0 = all wait.
 lock_first = 10.0
+# Store a result there when it is used for this many times: 1 = at once, 2 = when it has been useful once. More saves writes if many
+# results are asked for only once, but other proxies find a result later. Those of slow queries (see lock_first) are always stored at once.
+store_uses = 1
+# A lookup may miss what was stored in this time. This saves one of two round trips. 0 = always up to date.
+read_age = "100ms"
 timeout = "500ms"
 
 [policy]

@@ -637,9 +637,13 @@ async fn direct<P: Protocol>(s: &mut P, f: &Bytes, key: Key, d: &Digest, since: 
 }
 
 async fn reply<P: Protocol>(s: &mut P, e: &Entry, source: Source) -> Result<()> {
-    e.hits.fetch_add(1, Relaxed);
+    // The first use was the client that ran the query.
+    let uses = e.hits.fetch_add(1, Relaxed) + 2;
     let d = &e.spec.digest;
     let q = s.q();
+    if e.later.load(Relaxed) && uses >= q.app.cfg.fdb.store_uses && e.later.swap(false, Relaxed) {
+        q.app.share(e);
+    }
     q.served(d, source, e.len(), e.s.runtime_us);
     if q.app.reg.sampled(d, e.key) {
         q.app.reg.sample(d, e.key, None);
@@ -743,6 +747,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             s.q().remark("evicted");
         }
         let good = |x: &Stored| young(x) && current(changes.check(x, &me, tables, mins));
+        let mut later = false;
         let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
             Acquired::Hit(x) => {
                 let e = Entry::new(r.key, x, spec);
@@ -752,6 +757,10 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
                 return reply(s, &e, Source::Shared).await;
             }
             Acquired::Run(l) => l,
+            Acquired::Later => {
+                later = true;
+                None
+            }
             Acquired::Busy => None,
         };
         inc(&r.digest.c.miss);
@@ -797,6 +806,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
                 (Some(x), ..) => {
                     r.digest.not_cacheable.store(0, Relaxed);
                     let e = Entry::new(r.key, x, spec);
+                    e.later.store(later, Relaxed);
                     insert(&app, e.clone(), grant.prefetch);
                     flight.finish(Outcome::Done(e.clone()));
                     if let Some(l) = lease {

@@ -50,10 +50,10 @@ mod stub {
     /// Built without FoundationDB: no value of this type exists.
     pub enum Fdb {}
     impl Fdb {
-        pub fn open(_: &str, _: &str, _: u64, _: u64) -> Result<Self> {
+        pub fn open(_: &str, _: &str, _: u64, _: u64, _: std::time::Duration) -> Result<Self> {
             anyhow::bail!("this binary was built without FoundationDB support")
         }
-        pub async fn look(&self, _: Key, _: bool, _: impl Fn(&Stored) -> bool) -> Result<Look> {
+        pub async fn look(&self, _: Key, _: bool, _: bool, _: impl Fn(&Stored) -> bool) -> Result<Look> {
             match *self {}
         }
         pub async fn acquire(&self, _: Key, _: impl Fn(&Stored) -> bool) -> Result<Got> {
@@ -153,14 +153,29 @@ mod real {
     use foundationdb::options::{MutationType, TransactionOption as O};
     use foundationdb::{Database, FdbError, RangeOption, Transaction};
     use futures_util::TryStreamExt;
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
 
     const CHUNK: usize = 90_000;
     const LEASE_MS: u64 = 3_000;
     const BUCKET_MS: u64 = 5_000;
 
+    /// The latest version of the database that is known, for reads that may miss the last moment. Asking for one takes
+    /// as long as the read itself.
+    #[derive(Default)]
+    struct Recent {
+        /// When it was asked for, and the version.
+        last: Mutex<Option<(Instant, i64)>>,
+        asking: AtomicBool,
+    }
+
     pub struct Fdb {
         db: Arc<Database>,
+        recent: Arc<Recent>,
+        /// Use `recent` for this long.
+        read_age: Duration,
         /// Of the installation, and of the server group within it.
         root: String,
         prefix: String,
@@ -189,8 +204,17 @@ mod real {
         }};
     }
 
+    impl Recent {
+        fn learn(&self, asked: Instant, version: i64) {
+            let mut l = self.last.lock();
+            if l.is_none_or(|l| l.0 < asked) {
+                *l = Some((asked, version));
+            }
+        }
+    }
+
     impl Fdb {
-        pub fn open(cluster_file: &str, prefix: &str, node: u64, timeout_ms: u64) -> Result<Self> {
+        pub fn open(cluster_file: &str, prefix: &str, node: u64, timeout_ms: u64, read_age: Duration) -> Result<Self> {
             NETWORK.get_or_init(|| {
                 // Called once per process. The network thread runs until the process exits, so the
                 // guard is deliberately leaked; no transaction can outlive it.
@@ -200,6 +224,8 @@ mod real {
             let db = Database::from_path(cluster_file).with_context(|| format!("opening {cluster_file}"))?;
             Ok(Fdb {
                 db: Arc::new(db),
+                recent: Default::default(),
+                read_age,
                 root: prefix.into(),
                 prefix: prefix.into(),
                 node,
@@ -209,7 +235,13 @@ mod real {
 
         /// The part of one server group.
         pub fn group(&self, name: &str) -> Self {
-            Fdb { db: self.db.clone(), prefix: format!("{}/{name}", self.root), root: self.root.clone(), ..*self }
+            Fdb {
+                db: self.db.clone(),
+                recent: self.recent.clone(),
+                prefix: format!("{}/{name}", self.root),
+                root: self.root.clone(),
+                ..*self
+            }
         }
 
         fn trx(&self) -> R<Transaction> {
@@ -266,12 +298,41 @@ mod real {
             })
         }
 
+        /// Read a version that is at most `read_age` old. Before it gets too old, the next one is fetched in the background.
+        async fn read_recent(&self, tr: &Transaction) -> R<()> {
+            let r = &self.recent;
+            let last = r.last.lock().filter(|l| l.0.elapsed() < self.read_age);
+            let Some((at, version)) = last else {
+                let start = Instant::now();
+                let v = tr.get_read_version().await?;
+                r.learn(start, v);
+                return Ok(());
+            };
+            tr.set_read_version(version);
+            if at.elapsed() > self.read_age / 2 && !r.asking.swap(true, Relaxed) {
+                let next = self.trx().inspect_err(|_| r.asking.store(false, Relaxed))?;
+                let r = r.clone();
+                tokio::spawn(async move {
+                    let start = Instant::now();
+                    if let (Ok(()), Ok(v)) = (next.set_option(O::CausalReadRisky), next.get_read_version().await) {
+                        r.learn(start, v);
+                    }
+                    r.asking.store(false, Relaxed);
+                });
+            }
+            Ok(())
+        }
+
         /// Fetch the result with as little work as possible: most results fit into one value, and the lease does not
         /// matter if there is one. May overlook a result stored in the last moment.
-        /// `likely` there: then read the lease only afterwards, if needed.
-        pub async fn look(&self, key: Key, likely: bool, good: impl Fn(&Stored) -> bool) -> Result<Look> {
+        /// `likely` there: then read the lease only afterwards, if needed. `recent`: may miss the last moment, but takes only one
+        /// round trip.
+        pub async fn look(&self, key: Key, likely: bool, recent: bool, good: impl Fn(&Stored) -> bool) -> Result<Look> {
             let tr = self.trx()?;
             tr.set_option(O::CausalReadRisky)?;
+            if recent && !self.read_age.is_zero() {
+                self.read_recent(&tr).await?;
+            }
             let (chunk, lease) = (self.chunk(key, 0), self.lease(key));
             let (first, held) = if likely {
                 (tr.get(&chunk, true).await?, None)

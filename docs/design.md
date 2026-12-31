@@ -118,6 +118,19 @@ What a miss costs, with MySQL on the same machine and FoundationDB behind a simu
 | with the shared cache, `always` | 3.48 ms |
 | before these rules: always, and with the lock first | 9.03 ms |
 
+**What a lookup costs.** Read exactly, it takes two round trips: FoundationDB first says which version is the latest, then reads it. For results that are probably there, and for
+all queries that take the lock anyway, FunCache reads as of a moment ago instead, at most `fdb.read_age` (100 ms), and saves the first trip. Such a view can miss a result that was stored in this time, but never shows one that must not be used: expiry, flushes and changes of
+tables are checked on every result that is found. Where missing the start of the same query elsewhere would matter, it looks again exactly. Measured with a simulated round trip of 0.5 ms (3,000 small results, medians, two runs each):
+
+| Clients | `read_age = 0` | `100ms` (default) |
+|---|---|---|
+| 1 | 1.76 ms | 0.77 ms |
+| 6 | 1.84 ms | 0.83 ms |
+| 32 | 2.13 ms | 1.3 ms |
+
+**What storing costs.** A result is stored as soon as it is there (`fdb.store_uses = 1`), in the background. If many results are asked for only once, `store_uses = 2` stores a result only
+when it is used again, which saves these writes; other proxies then find it later. Results of queries slow enough to take the lock first are always stored at once, since other proxies wait for them.
+
 `funcache explain` tells for a query what applies now and the times behind it, `funcache report` how often the shared cache was left out.
 
 ## When in doubt, do not cache

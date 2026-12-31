@@ -1324,6 +1324,17 @@ def shared_cache(A, B):
     a = q(A.connect(), s); time.sleep(0.5); eq(q(B.connect(), s), a)
 
 
+@test("second1", "second2")
+def shared_on_second_use(A, B):
+    v = table("sh2"); s = lambda i: f"/* sqlcache: ttl=20s, prefetch=off */ select u from {v} where id={i}"
+    a, b = A.connect(), B.connect()
+    # Slow queries are stored at once. This pattern is known to be fast after a few.
+    for i in range(1, 3): one(a, s(i)); one(b, s(i))
+    x = {i: one(a, s(i)) for i in (3, 4)}
+    eq(one(a, s(3)), x[3], "from local memory"); time.sleep(0.4)
+    eq(one(b, s(3)), x[3], "used twice: shared"); ne(one(b, s(4)), x[4], "used once: not shared")
+
+
 @test("fdb1", "fdb2")
 def shared_coalescing(A, B):
     v = table("shc", rows=1, slow=1.5)
@@ -2262,6 +2273,7 @@ CONFIGS = {
     # Local databases make both tiers fast; a high gain makes clear what is worth it.
     **{k: 'cluster = "auto"\n' + PLAIN + AUTO + "share_gain = 20.0\n" for k in ("auto1", "auto2")},
     **{k: 'cluster = "behind"\n' + PLAIN + FD + "lock_first = 1000000.0\n" for k in ("behind1", "behind2")},
+    **{k: 'cluster = "second"\n' + PLAIN + FD + "lock_first = 1000000.0\nstore_uses = 2\n" for k in ("second1", "second2")},
     "fdbgone": PLAIN + f'[fdb]\ncluster_file = "{NOFDB}"\nprefix = "x"\n', "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
 
@@ -2555,7 +2567,7 @@ def revoked_privileges(P, A, B):
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "auto", "behind")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "auto", "behind", "second")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):
@@ -2598,4 +2610,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # Also after an error, such as a proxy that does not start.
+        for p in procs.values():
+            if p.p.poll() is None:
+                p.p.kill()

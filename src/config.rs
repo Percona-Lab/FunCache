@@ -462,6 +462,11 @@ section!(Fdb {
     /// Queries that take this many times as long as taking the lock on their result wait for the lock. Others start
     /// at once. 0 = all wait.
     lock_first: f64 = 10.0,
+    /// Store a result there when it is used for this many times: 1 = at once, 2 = when it has been useful once. Results of
+    /// slow queries, for which other proxies wait, are always stored at once.
+    store_uses: u32 = 1,
+    /// A lookup may miss what was stored in this time, which saves it one of two round trips. 0 = always up to date.
+    read_age: Ms = Ms(100),
     /// Give up on the shared cache and ask the server after this long.
     timeout: Ms = Ms(500),
 });
