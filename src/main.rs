@@ -13,6 +13,7 @@ mod invalidate;
 mod limiter;
 mod mcp;
 mod memory;
+mod mirror;
 mod mysql;
 mod net;
 mod pack;
@@ -151,6 +152,23 @@ enum Cmd {
         /// Add up all proxies that share the state, since their start
         #[arg(long)]
         all_nodes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copies of SELECTs that also run on another server ([mirror] in the configuration): show how they do, or change
+    /// what is sent. Changes are for this proxy, until it is started again
+    Mirror {
+        #[arg(value_parser = ["on", "off"])]
+        switch: Option<String>,
+        /// 10 = every tenth query, 300 = each three times
+        #[arg(long)]
+        percent: Option<u32>,
+        /// all, or misses: only what runs on the database
+        #[arg(long, value_parser = ["all", "misses"])]
+        queries: Option<String>,
+        /// Send BEGIN and COMMIT too (true), or run each query by itself (false)
+        #[arg(long)]
+        transactions: Option<bool>,
         #[arg(long)]
         json: bool,
     },
@@ -570,6 +588,22 @@ fn ctl(cli: &Cli) -> Result<()> {
             let g = cli.server_group.as_ref().map(|g| format!("?server_group={}", enc(g))).unwrap_or_default();
             let data = || http_bytes(&cli.admin, cli.token.as_deref(), "GET", &format!("/v1/trace/data{g}"), None);
             capture(&call, &data, time, output, !no_names)
+        }
+        Cmd::Mirror { switch, percent, queries, transactions, json } => {
+            let mut b = serde_json::Map::new();
+            switch.iter().for_each(|s| _ = b.insert("on".into(), json!(s == "on")));
+            percent.iter().for_each(|p| _ = b.insert("percent".into(), json!(p)));
+            queries.iter().for_each(|q| _ = b.insert("queries".into(), json!(q)));
+            transactions.iter().for_each(|t| _ = b.insert("transactions".into(), json!(t)));
+            let v = match b.is_empty() {
+                true => call("GET", "/v1/mirror", None)?,
+                false => call("PATCH", "/v1/mirror", Some(b.into()))?,
+            };
+            if *json {
+                return show(v);
+            }
+            print!("{}", report::mirror_text(&v));
+            Ok(())
         }
         Cmd::Rules => show(call("GET", "/v1/rules", None)?),
         Cmd::Queries { sort, limit, since, all_nodes, json } => {

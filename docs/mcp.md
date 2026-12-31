@@ -50,6 +50,7 @@ For programs that start MCP servers themselves, `funcache mcp` does the same on 
 | `explain_query` | Would this statement be cached, and why not? The statement is not run |
 | `usage` | What server groups and users take |
 | `list_rules` | Rules and limits |
+| `mirroring` | Copies of SELECTs for a test server: reached, finished, failed, dropped, and how fast: like `funcache mirror` |
 | `changes` | Is the binary log followed, and which tables end the most results: like `funcache changes` |
 
 | Change something | |
@@ -58,13 +59,14 @@ For programs that start MCP servers themselves, `funcache mcp` does the same on 
 | `set_limits` | Limits for a server group, a user, or every user |
 | `suspend` | Refuse a user, or let them in again |
 | `flush` | Discard results |
+| `set_mirroring` | Send copies of SELECTs to the configured test server, or stop that; for this proxy only |
 
 Changes apply at once, to all proxies that share FoundationDB, and remain after a restart. The tools return what was there before, so a change can be
 taken back. The documentation of the running version is there as resources, `funcache://docs/...`.
 
 ### What an assistant can see and do
 
-- It sees the texts of query patterns, without their values, and the names of users, tables and servers. It sees no results and no passwords, and cannot run SQL.
+- It sees the texts of query patterns, without their values (with full access also examples of [mirrored](mirroring.md) queries that failed, with values), and the names of users, tables and servers. It sees no results and no passwords, and cannot run SQL.
 - **With full access it can change what your applications get**: a rule for the wrong query gives them old data. Most assistants ask before
   they use a tool that changes something; keep it that way for production.
 - For looking only, use the second token, or `--read-only`. The tools that change something are then not offered, and refused.

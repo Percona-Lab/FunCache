@@ -3,7 +3,7 @@
 use super::auth::{self, Login, NO_PLUGIN};
 use super::packed::Method;
 use super::wire::{Conn, Expect, Io, Refused, Scanner, cap, frame, get_lenenc, get_nul, parse_error};
-use crate::cache::{Cmd, Spec};
+use crate::cache::{Cmd, Ctx, Spec};
 use crate::config::{self, BackendTls};
 use crate::invalidate::Joined;
 use crate::net::{self, Peer, Sock};
@@ -710,15 +710,20 @@ pub fn can_replay(charset: u16) -> bool {
     names(charset).is_some()
 }
 
+/// The commands for that, with their texts.
+pub fn state_commands(ctx: &Ctx) -> Result<Vec<(u8, String)>> {
+    let mut cmds: Vec<(u8, String)> = vec![];
+    if !ctx.db.is_empty() {
+        cmds.push((2, ctx.db.clone()));
+    }
+    cmds.push((3, format!("SET NAMES {}", names(ctx.charset).context("character set")?)));
+    cmds.extend(ctx.set_log.iter().map(|s| (3, s.clone())));
+    Ok(cmds)
+}
+
 /// Bring a freshly reset session into the state a query was cached under.
 pub async fn replay(b: &mut BackConn, spec: &Spec) -> Result<()> {
-    let mut cmds: Vec<(u8, String)> = vec![];
-    if !spec.ctx.db.is_empty() {
-        cmds.push((2, spec.ctx.db.clone()));
-    }
-    cmds.push((3, format!("SET NAMES {}", names(spec.ctx.charset).context("character set")?)));
-    cmds.extend(spec.ctx.set_log.iter().map(|s| (3, s.clone())));
-    for (c, s) in cmds {
+    for (c, s) in state_commands(&spec.ctx)? {
         let mut p = vec![c];
         p.extend_from_slice(s.as_bytes());
         let e = exchange(&mut b.c, None, &frame(0, &p), Expect::Result, b.caps, Want::default()).await?;

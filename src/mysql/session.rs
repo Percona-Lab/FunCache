@@ -10,7 +10,7 @@ use crate::limiter::Work;
 use crate::net::{Peer, Sock, proxy_header};
 use crate::policy::{No, qualify};
 use crate::query::{self, Core, Fault, Member, Placed, Protocol, enter_database, first16};
-use crate::sql::{self, Block, Directive, Effect, Kind, SetVar};
+use crate::sql::{self, Block, Boundary, Directive, Effect, Kind, SetVar};
 use crate::stats::{Client, Digest, Doing, inc, now_ms};
 use crate::tenants::Refused;
 use crate::topology::Server;
@@ -786,14 +786,43 @@ impl Session {
         let tables = fx.iter().flat_map(|e| self.tables_of(e)).collect();
         let done = self.q.writes(tables, plain);
         let finished = done.as_ref().map(|f| f as &(dyn Fn() + Send + Sync));
+        let bound = d.as_ref().filter(|_| self.q.app.mirror.is_some()).and_then(|d| sql::boundary(&d.text));
+        if let (Some(t), Some(d)) = (&mut self.q.mirrored, &d) {
+            t.end = match bound {
+                Some(Boundary::Commit) => Some((d.clone(), false)),
+                Some(Boundary::Rollback) => Some((d.clone(), true)),
+                _ => None,
+            };
+        }
         let x = self.pass_with(f, answer(f), Want { finished, ..Default::default() }).await?;
         if let Some(d) = d {
             let fault = self.fault(&x);
             self.q.ran(&d, &x, fault);
+            if let Some(b) = bound.filter(|_| x.error.is_none()) {
+                self.mirror_boundary(b, d);
+            }
         }
         self.apply(fx, &x);
         self.q.written();
         Ok(())
+    }
+    /// A transaction starts or ends in the mirror as well.
+    fn mirror_boundary(&mut self, b: Boundary, d: Arc<Digest>) {
+        if let Boundary::Level(l, session) = b {
+            self.q.levels[session as usize] = Some(l);
+            return;
+        }
+        // BEGIN ends an open one.
+        self.q.mirrored = None;
+        let (d, snapshot) = match b {
+            Boundary::Begin { snapshot } => (Some(d), snapshot),
+            // AND CHAIN
+            _ => (None, false),
+        };
+        if self.q.open {
+            let ctx = self.about();
+            self.q.mirrored = self.q.start_there(ctx, d, snapshot);
+        }
     }
     /// Which tables this writes to; None = any.
     fn tables_of(&self, e: &Effect) -> Vec<Option<String>> {

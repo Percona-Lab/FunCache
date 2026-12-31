@@ -219,6 +219,32 @@ size = "1GB"
 # When it is stopped, it hands its results over to the other nodes, for at most this long.
 leave_time = "10s"
 
+# Test another server with real load: the SELECTs of clients also run there, at the same time and on many connections.
+# Clients never wait for it: what it cannot take is dropped. Results are read and thrown away. See docs/mirroring.md.
+[mirror]
+# One server, or a list of the nodes of a cluster, which share the queries evenly. Without it, nothing is mirrored.
+# address = ["test-db1:3306", "test-db2:3306"]
+# An account that may only read.
+# user = "mirror"
+# password = "..."
+# As in [backend].
+tls = "preferred"
+# ca = "/etc/funcache/ca.pem"
+# all, or misses: only what runs on the database, not what the cache answers.
+queries = "all"
+# 10 = every tenth query, 300 = each three times. 0 = off until "funcache mirror on".
+percent = 100
+# Transactions of clients are transactions there, too, from BEGIN to COMMIT. false = each query by itself.
+transactions = true
+# To all these servers together: queries at the same time, and open transactions.
+connections = 100
+# Queries that wait longer for a connection are dropped.
+max_wait = "1s"
+# For the queries that wait or run. Without room, new ones are dropped.
+max_memory = "16MB"
+# Longest run time.
+timeout = "30s"
+
 [policy]
 # Without FoundationDB: where rules are kept; the admin commands update it.
 # With FoundationDB: imported once, when no rules exist there yet.
@@ -249,7 +275,7 @@ metrics_users = 20
 metrics_recent = "10m"
 
 # Several server groups in one proxy, each with its own port, servers, rules, results and statistics. listen, backend,
-# reads, policy, quota, user_quota and user_quotas are then set per group; protocol, monitor, invalidation and prefetch can be. Everything else is common.
+# reads, mirror, policy, quota, user_quota and user_quotas are then set per group; protocol, monitor, invalidation and prefetch can be. Everything else is common.
 # [[group]]
 # name = "shop"
 # listen = "0.0.0.0:3307"

@@ -249,6 +249,27 @@ const TOOLS: &[Tool] = &[
         required: &["suspended"],
     },
     Tool {
+        name: "mirroring",
+        title: "Mirrored traffic",
+        about: "If SELECTs are also sent to another server to test it: is that server reached, how many queries finished, \
+                failed or were dropped, and for each pattern its errors and its time there next to the time on the database.",
+        changes: None,
+        args: "",
+        required: &[],
+    },
+    Tool {
+        name: "set_mirroring",
+        title: "Change mirroring",
+        about: "Switch the mirroring of SELECTs to the configured test server on or off, or change how much is sent. For \
+                this proxy only, until it is started again. Clients do not wait for mirrored queries.",
+        changes: Some(false),
+        args: r#""on":{"type":"boolean"},
+"percent":{"type":"integer","minimum":1,"description":"100 = each query once, 10 = every tenth, 300 = each three times"},
+"queries":{"type":"string","enum":["all","misses"],"description":"misses = only what runs on the database, not what the cache answers"},
+"transactions":{"type":"boolean","description":"Send BEGIN and COMMIT too, so that snapshots there last as long as those of clients; false = each query by itself"}"#,
+        required: &[],
+    },
+    Tool {
         name: "flush",
         title: "Discard cached results",
         about: "Discard results on all proxies: of a table, of a query pattern, or all. Give exactly one. The next \
@@ -341,6 +362,11 @@ const DOCS: &[(&str, &str, &str)] = &[
         "invalidation",
         "Results that end when their data changes: setup, checks, minimum TTL, limits",
         include_str!("../docs/invalidation.md"),
+    ),
+    (
+        "mirroring",
+        "Copies of SELECTs for another server, to test it with real load",
+        include_str!("../docs/mirroring.md"),
     ),
     ("configuration", "All settings with their defaults", include_str!("../funcache.example.toml")),
 ];
@@ -448,6 +474,12 @@ async fn run(api: &impl Api, name: &str, args: &Map<String, Value>) -> Result<St
             anyhow::ensure!(text("user").is_some() != yes("everyone"), "give either user, or everyone = true");
             let v = if yes("suspended") { Value::Bool(true) } else { Value::Null };
             patch(quota_path(text("user")), [("suspended".to_string(), v)].into_iter().collect()).await?
+        }
+        "mirroring" => report::mirror_text(&api.call("GET", &at("/v1/mirror"), None).await?),
+        "set_mirroring" => {
+            let f = fields(&[]);
+            anyhow::ensure!(!f.is_empty(), "nothing to change: give on, percent, queries or transactions");
+            report::mirror_text(&api.call("PATCH", &at("/v1/mirror"), Some(f.into())).await?)
         }
         "flush" => {
             let n = text("table").is_some() as u32 + text("query").is_some() as u32 + yes("all") as u32;
@@ -773,6 +805,8 @@ pub async fn serve(
         let e = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } });
         return (StatusCode::BAD_REQUEST, axum::Json(e)).into_response();
     };
+    // What a request may see can depend on that.
+    let api = Inside(api.0.layer(Extension(access)));
     match answer(&api, &msg, Some(&h), access).await {
         (s, Some(v)) => (s, axum::Json(v)).into_response(),
         (s, None) => s.into_response(),
@@ -882,7 +916,7 @@ mod tests {
         let list = |a| ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), None, a).1;
         let n = |v: &Value| v["result"]["tools"].as_array().unwrap().len();
         let (full, read) = (list(Access::Full), list(Access::Read));
-        assert_eq!((n(&full), n(&read)), (TOOLS.len(), 7));
+        assert_eq!((n(&full), n(&read)), (TOOLS.len(), 8));
         assert!(!read.to_string().contains("flush\""));
         let m = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "flush", "arguments": { "all": true } } });
         assert_eq!(ask(m, None, Access::Read).1["result"]["isError"], true);

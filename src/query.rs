@@ -5,6 +5,7 @@ use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, Times, wai
 use crate::dbload::{Held, Late, Waited};
 use crate::invalidate::Old;
 use crate::limiter::Work;
+use crate::mirror::{Begin, Offer, Skip, Trx};
 use crate::mysql::backend::{Exec, Want};
 use crate::pgsql::names::Names;
 use crate::policy::{Grant, InTransaction, Mins, No, Policy, Reads};
@@ -112,6 +113,12 @@ pub struct Core {
     why: Option<usize>,
     /// The current query is recorded.
     note: Option<Note>,
+    /// The current query is to be mirrored if it runs on the database.
+    offer: Option<Offer>,
+    /// The open transaction, as it is mirrored.
+    pub mirrored: Option<Trx>,
+    /// Isolation level that the client has set for the next transaction, and for all of its session.
+    pub levels: [Option<&'static str>; 2],
 }
 
 #[derive(Clone)]
@@ -223,6 +230,9 @@ impl Core {
             source: None,
             why: None,
             note: None,
+            offer: None,
+            mirrored: None,
+            levels: [None; 2],
         }
     }
 
@@ -277,6 +287,7 @@ impl Core {
         self.set_hint(None);
         self.opaque = false;
         self.locked = false;
+        (self.mirrored, self.levels) = (None, [None; 2]);
         self.temp.clear();
         self.trx_wrote = false;
         // Ending the transaction rolled it back, so nothing pending became visible.
@@ -374,6 +385,7 @@ impl Core {
     pub fn transaction(&mut self, open: bool, autocommit: bool) {
         (self.open, self.autocommit) = (open, autocommit);
         if !open {
+            self.mirrored = None;
             self.trx_wrote = false;
             if !self.pending.is_empty() {
                 let p = std::mem::take(&mut self.pending);
@@ -410,13 +422,34 @@ impl Core {
         p
     }
 
+    fn uses_temp(&self, d: &Digest) -> bool {
+        !self.temp.is_empty() && d.shape.tables.iter().any(|t| self.temp.contains(t.rsplit('.').next().unwrap_or(t)))
+    }
+
+    /// The current query runs on the database now.
+    fn runs(&mut self) {
+        if let Some(o) = self.offer.take() {
+            self.give(o);
+        }
+    }
+    fn give(&mut self, o: Offer) {
+        let Some(m) = self.app.mirror.clone() else { return };
+        // With autocommit = 0, or if mirroring was switched on in the middle of it.
+        if self.mirrored.is_none() && m.transactions() && (self.open || !self.autocommit) {
+            self.mirrored = self.start_there(o.ctx.clone(), None, false);
+        }
+        m.send(o, self.mirrored.as_ref());
+    }
+    /// The client starts a transaction.
+    pub fn start_there(&mut self, ctx: Arc<Ctx>, digest: Option<Arc<Digest>>, snapshot: bool) -> Option<Trx> {
+        let level = self.levels[0].take().or(self.levels[1]);
+        let m = self.app.mirror.as_ref().filter(|m| m.on() && m.transactions() && ctx.replayable && !self.opaque)?;
+        Some(m.begin(Begin { ctx, digest, snapshot, level }))
+    }
+
     /// Can this session use cached results for the query right now?
     fn allowed(&self, d: &Digest) -> Result<(), No> {
-        if self.opaque
-            || self.locked
-            || (!self.temp.is_empty()
-                && d.shape.tables.iter().any(|t| self.temp.contains(t.rsplit('.').next().unwrap_or(t))))
-        {
+        if self.opaque || self.locked || self.uses_temp(d) {
             return Err(No::SessionState);
         }
         if self.open || !self.autocommit {
@@ -590,6 +623,9 @@ pub async fn select<P: Protocol>(
     let run = q.app.reg.stripes.trace.follows(key);
     q.note = run.is_some().then(|| Note { since: Instant::now(), why: "", us: 0, db_us: 0, bytes: 0 });
     q.wait_for_units(d).await;
+    if q.app.mirror.as_ref().is_some_and(|m| m.on()) {
+        mirror(s, f, d, &cmd, fit);
+    }
     let since = Instant::now();
     let r = if ok.is_err() || !P::whole(f) {
         direct(s, f, key, d, since).await
@@ -597,6 +633,7 @@ pub async fn select<P: Protocol>(
         cached(s, Request { frame: f, key, digest: d, directive, plan, cmd, since }).await
     };
     let q = s.q();
+    q.offer = None;
     if let (Some(run), Some(mut note), Some(source)) = (run, q.note.take(), q.source) {
         let why = q.why.map_or(note.why.into(), |i| No::ALL[i].name().into());
         note.us = note.since.elapsed().as_micros() as u64;
@@ -610,6 +647,28 @@ pub async fn select<P: Protocol>(
         });
     }
     r
+}
+
+/// Give the query to the mirror, now or when it turns out that it runs on the database.
+fn mirror<P: Protocol>(s: &mut P, f: &Bytes, d: &Arc<Digest>, cmd: &Cmd, fit: bool) {
+    let q = s.q();
+    let Some(m) = q.app.mirror.clone() else { return };
+    let skip = match d.shape.block.and_then(Skip::of) {
+        Some(why) => Some(why),
+        None if !P::whole(f) => Some(Skip::TooLong),
+        None if !fit || q.opaque => Some(Skip::SessionState),
+        None if q.uses_temp(d) => Some(Skip::TemporaryTable),
+        None => None,
+    };
+    if let Some(why) = skip {
+        return m.skip(why);
+    }
+    let ctx = s.about();
+    if !ctx.replayable {
+        return m.skip(Skip::SessionState);
+    }
+    let o = Offer { ctx, digest: d.clone(), cmd: cmd.clone() };
+    if m.only_misses() { s.q().offer = Some(o) } else { s.q().give(o) }
 }
 
 /// Before a query runs on the database: wait until the limits of the user and the group allow it.
@@ -682,6 +741,7 @@ async fn direct<P: Protocol>(s: &mut P, f: &Bytes, key: Key, d: &Digest, since: 
     if !enter_database(s, f, Some(d), since).await? {
         return Ok(());
     }
+    s.q().runs();
     let hash = d.shape.block.is_none() && s.q().app.reg.sampled(d, key);
     let x = s.run(f, Want { hash, ..Default::default() }).await?;
     let fault = s.fault(&x);
@@ -817,6 +877,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         if !enter_database(s, r.frame, Some(r.digest), r.since).await? {
             return Ok(());
         }
+        s.q().runs();
         if r.digest.unexplained.load(Relaxed) {
             s.only_changes().await?;
         }

@@ -123,6 +123,7 @@ section!(Config {
     monitor: Monitor = Monitor::default(),
     invalidation: Invalidation = Invalidation::default(),
     reads: Reads = Reads::default(),
+    mirror: Mirror = Mirror::default(),
     /// Of the whole group.
     quota: Quota = Quota::default(),
     /// Of every user in it. local_size is a limit here; no memory is set aside.
@@ -188,6 +189,7 @@ section!(Group {
     monitor: Option<Monitor> = None,
     invalidation: Option<Invalidation> = None,
     reads: Reads = Reads::default(),
+    mirror: Mirror = Mirror::default(),
     prefetch: Option<Prefetch> = None,
     policy: Policy = Policy::default(),
     /// Of the whole group.
@@ -233,6 +235,38 @@ pub enum NoReplica {
     Primary,
     Refuse,
 }
+
+/// Which SELECTs are mirrored.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorQueries {
+    All,
+    /// Those that run on the database, not those that the cache answers.
+    Misses,
+}
+pub const MAX_MIRROR_PERCENT: u32 = 10_000;
+
+section!(Mirror {
+    /// Other servers that also get the SELECTs of clients. Empty: no mirroring.
+    address: Addresses = Addresses::default(),
+    user: String = String::new(),
+    password: String = String::new(),
+    tls: BackendTls = BackendTls::Preferred,
+    ca: Option<String> = None,
+    queries: MirrorQueries = MirrorQueries::All,
+    /// 0 = configured, but switched off at the start. More than 100: queries are sent several times.
+    percent: u32 = 100,
+    /// Also BEGIN and COMMIT, so that snapshots there last as long as those of clients.
+    transactions: bool = true,
+    /// To all the servers together. An open transaction has one for itself.
+    connections: usize = 100,
+    /// Queries that have waited longer for a connection are dropped.
+    max_wait: Ms = Ms(1_000),
+    /// For queries that wait or run. When it is used up, queries are dropped.
+    max_memory: Size = Size(16 << 20),
+    /// Longest run time.
+    timeout: Ms = Ms(30_000),
+});
 
 section!(Reads {
     /// Sessions that connect here are placed on replicas.
@@ -586,6 +620,7 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| if pg(g) { Default::default() } else { self.invalidation.clone() }),
             reads: g.reads.clone(),
+            mirror: g.mirror.clone(),
             prefetch: g
                 .prefetch
                 .clone()
@@ -630,10 +665,11 @@ impl Config {
                     && self.cluster == d.cluster
                     && self.backend.address == d.backend.address
                     && self.reads.listen.0.is_empty()
+                    && self.mirror.address.0.is_empty()
                     && self.quota == d.quota
                     && self.user_quota == d.user_quota
                     && self.user_quotas.is_empty(),
-                "with groups, set listen, name, backend, reads and quotas in each group"
+                "with groups, set listen, name, backend, reads, mirror and quotas in each group"
             );
         }
         let common = groups.iter().any(|g| g.quota.local_size.is_none());
@@ -764,6 +800,17 @@ impl Config {
             i.databases.is_empty() || self.protocol == Protocol::Postgresql,
             "invalidation.databases is for protocol = \"postgresql\": the binary log has all databases"
         );
+        let m = &self.mirror;
+        if !m.address.0.is_empty() {
+            ensure!(self.protocol == Protocol::Mysql, "mirror: only for MySQL and MariaDB so far");
+            ensure!(!m.user.is_empty(), "mirror.user: an account that may read there");
+            let twice = m.address.0.iter().find(|a| self.backend.address.0.contains(a));
+            ensure!(twice.is_none(), "mirror.address: {} is the database itself", twice.unwrap());
+            ensure!(m.percent <= MAX_MIRROR_PERCENT, "mirror.percent: at most {MAX_MIRROR_PERCENT}");
+            ensure!(m.connections > 0, "mirror.connections: at least 1");
+            ensure!(m.max_wait.0 > 0 && m.timeout.0 > 0, "mirror.max_wait and mirror.timeout: more than 0");
+            ensure!(m.max_memory.0 >= 64 << 10, "mirror.max_memory: at least 64KB");
+        }
         ensure!(self.fdb.exchange_interval.0 >= 100, "fdb.exchange_interval: at least 100ms");
         let f = &self.shared;
         ensure!(f.share_gain.is_finite() && f.share_gain >= 0.0, "shared.share_gain: a number, not negative");
@@ -825,6 +872,12 @@ mod tests {
         assert!(ok("[invalidation]\ndatabases = [\"x\"]").unwrap_err().contains("postgresql"));
         assert!(ok(&format!("{pg}monitor.user = \"x\"")).is_ok());
         assert!(ok(&format!("{pg}backend.compression = [\"zstd\"]")).unwrap_err().contains("so far"));
+        let mirror = "[mirror]\naddress = \"x:3306\"\n";
+        assert!(ok(&format!("{mirror}user = \"m\"")).is_ok());
+        assert!(ok(mirror).unwrap_err().contains("mirror.user"));
+        assert!(ok(&format!("{pg}{mirror}user = \"m\"")).unwrap_err().contains("so far"));
+        assert!(ok("[mirror]\naddress = \"127.0.0.1:3306\"\nuser = \"m\"").unwrap_err().contains("database itself"));
+        assert!(ok(&format!("{two}[mirror]\naddress = \"z:1\"\nuser = \"m\"")).unwrap_err().contains("in each group"));
         assert!(ok(&format!("{pg}quota.request_units = 5")).is_ok());
         assert!(ok(&format!("{pg}user_quota.max_connections = 5")).is_ok());
         // One port for several groups: the user decides.

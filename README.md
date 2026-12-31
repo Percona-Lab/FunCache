@@ -31,6 +31,8 @@ proxies share. If a node is lost, only its part of the results is. Rules and the
 - **Works with AI assistants**: a built-in [MCP server](docs/mcp.md) to look at the cache and change it, and skills that teach them to use it
   in your code.
 - **Fits more into memory** if you want: results compressed with LZ4 or zstd [when memory gets short](docs/design.md#compressed-results), except the most used ones.
+- **Tests another server with real load**: optionally sends copies of all SELECTs, or of the misses, with their transactions, to a second server or cluster, on many connections and without
+  holding up clients. See [mirroring](docs/mirroring.md).
 - **Handles many connections**: tested with [100,000 clients](docs/connections.md) at 12 KB each. The server has to carry them too.
 - **Keeps rules in one place.** With FoundationDB a rule or flush made on one proxy applies to all of them.
 

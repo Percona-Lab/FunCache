@@ -104,6 +104,19 @@ It speaks plain HTTP. Across untrusted networks, use a tunnel or a proxy with TL
 - Alert on: no primary server, changes not followed, FoundationDB or a cache node not answering, queries waiting for a limit, database time saved near zero or negative.
 - After every change: `funcache report --since 10m`.
 
+## Test another server with the real load
+
+`[mirror]` with `address`, `user` (may only read) and `password` sends copies of the clients' SELECTs to another server: a new version, new hardware, a compatible database.
+Clients never wait for it; what it cannot take is dropped. No writes are sent, so let it replicate from the primary.
+
+- `percent = 0` in the configuration, then `funcache mirror on --percent 10`, look at `funcache mirror`, and go up. More than 100 sends queries several times.
+- `queries = "all"` is the load without a cache, `"misses"` the load that the database really has.
+- `address` can list the nodes of a cluster. They get equal parts.
+- `BEGIN` and `COMMIT` are sent, too, so snapshots last as long as those of clients. Each open transaction needs a connection: raise `connections` if queries are dropped as `late`.
+  `--transactions false` runs each query by itself, to compare.
+- `funcache mirror` lists errors with an example, and times next to those of the database. Results are not compared.
+- MySQL and MariaDB only.
+
 ## Many connections
 
 - Every client has a connection of its own to the server, active or not. The server must allow as many (`max_connections`), and pays for each:

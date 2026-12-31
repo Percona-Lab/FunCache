@@ -140,6 +140,7 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_database_would_wait_total` | with `database_trial`: queries that would have waited |
 | `funcache_database_queries_running`, `funcache_database_queries_waiting`, `funcache_database_limit_*` | now, and the limits of the group |
 | `funcache_request_units_total`, `funcache_request_units_limit`, `funcache_request_units_saved_up` | what the cache does for the group, its limit, and what is left for bursts |
+| `funcache_mirror_queries_total{server,result}`, `funcache_mirror_seconds_total{server}`, `funcache_mirror_transactions_open`, `funcache_mirror_dropped_total{reason}`, `funcache_mirror_available{server}` | with [mirroring](mirroring.md): `ok` and `error` on the server under test, its time, and what it could not take |
 | `funcache_user_*{user}` | units, load, savings, memory, storage, connections and waiting times of the busiest users |
 | `funcache_query_*{query}` | the query patterns with the most database time; `funcache_query_info` has their text |
 

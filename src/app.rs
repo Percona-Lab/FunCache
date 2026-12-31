@@ -7,6 +7,7 @@ use crate::config::Quota;
 use crate::dbload::DbLimits;
 use crate::invalidate::Changes;
 use crate::limiter::{Limiter, Rate, Work};
+use crate::mirror::Mirror;
 use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
 use crate::mysql::tls::{Acceptor, acceptor};
@@ -167,6 +168,8 @@ pub struct App {
     /// Holds rules and statistics; may be a different cluster than `shared`.
     pub state: Option<Arc<Fdb>>,
     pub backend: Arc<Backend>,
+    /// Another server gets copies of queries.
+    pub mirror: Option<Arc<Mirror>>,
     pub dedicated: Dedicated,
     /// The same for PostgreSQL: connections of the prefetch account, and the state each was left in.
     pub pg_dedicated: Mutex<Vec<(crate::pgsql::auth::Own, u128)>>,
@@ -211,6 +214,7 @@ impl App {
         });
         let reg = Registry::with_room(cfg.stats.sample, (cfg.cache.local_size.0 / 16).clamp(2 << 20, 64 << 20));
         let quota = cfg.quota.clone();
+        let backend = Arc::new(Backend::new(&cfg)?);
         let app = App {
             common: common.clone(),
             node: common.node.clone(),
@@ -228,7 +232,8 @@ impl App {
             reg,
             shared,
             state,
-            backend: Arc::new(Backend::new(&cfg)?),
+            mirror: Mirror::new(&cfg, &backend)?,
+            backend,
             dedicated: Default::default(),
             pg_dedicated: Default::default(),
             functions: Default::default(),

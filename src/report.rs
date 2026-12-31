@@ -1261,6 +1261,129 @@ pub fn servers_text(v: &Value) -> String {
     o
 }
 
+/// `funcache mirror`.
+pub fn mirror_text(v: &Value) -> String {
+    if v["configured"] == false {
+        return "Mirroring is not configured. It needs [mirror] with address and user, see docs/mirroring.md.\n".into();
+    }
+    let (s, i) = (|v: &Value| v.as_str().unwrap_or("-").to_string(), |v: &Value| v.as_u64().unwrap_or(0));
+    let mut o = String::new();
+    let what = if v["queries"] == "misses" { "SELECTs that run on the database" } else { "all SELECTs" };
+    let _ = match v["on"] == true {
+        true => writeln!(o, "On: {}% of {what}, on up to {} connections\n", i(&v["percent"]), i(&v["max_connections"])),
+        false => writeln!(o, "Off. To start: funcache mirror on\n"),
+    };
+    let mut t = vec![row(&["server", "connections", "finished", "errors", "average", "version", "state"])];
+    for r in v["servers"].as_array().into_iter().flatten() {
+        let state = match r["error"].as_str() {
+            Some(e) => {
+                let ago = now_ms().saturating_sub(i(&r["since"]));
+                format!("since {}: {e}", d(ago as f64))
+            }
+            None if r["version"].is_null() => "not used yet".into(),
+            None => "ok".into(),
+        };
+        t.push(vec![
+            s(&r["address"]),
+            n(i(&r["connections"])),
+            n(i(&r["finished"])),
+            n(i(&r["failed"])),
+            od(r["avg_ms"].as_f64()),
+            s(&r["version"]),
+            cut(&state, 160),
+        ]);
+    }
+    table(&mut o, &t, true);
+    let _ = writeln!(
+        o,
+        "\n{} queries finished, {} of them with an error. {} running, {} waiting.",
+        n(i(&v["finished"])),
+        n(i(&v["failed"])),
+        n(i(&v["running"])),
+        n(i(&v["waiting"]))
+    );
+    let t = &v["transactions"];
+    if t["mirrored"] == false {
+        let _ = writeln!(o, "Each query runs by itself, not in the transaction of the client.");
+    }
+    if i(&t["open"]) + i(&t["finished"]) > 0 {
+        let _ = writeln!(
+            o,
+            "{} transactions open, {} finished, {} of them failed. On average they lasted {}, the longest {}.",
+            n(i(&t["open"])),
+            n(i(&t["finished"])),
+            n(i(&t["failed"])),
+            od(t["avg_ms"].as_f64()),
+            od(t["max_ms"].as_f64())
+        );
+    }
+    let list = |v: &Value, name: &dyn Fn(&str) -> &'static str| -> Vec<String> {
+        let all = v.as_object().into_iter().flatten().filter(|(_, x)| i(x) > 0);
+        all.map(|(k, x)| format!("{} {}", n(i(x)), name(k))).collect()
+    };
+    let dropped = list(&v["dropped"], &|k| match k {
+        "full" => "because mirror.max_memory was used up",
+        "late" => "because no connection was free within mirror.max_wait",
+        "unreachable" => "because no server could be reached",
+        "transaction" => "because their transaction was dropped or its connection lost",
+        _ => "because mirroring was switched off",
+    });
+    let skipped = list(&v["skipped"], &|k| match k {
+        "locking_read" => "that lock rows",
+        "select_into" => "with INTO",
+        "session_function" => "with functions like GET_LOCK() or LAST_INSERT_ID()",
+        "variable" => "with variables",
+        "temporary_table" => "of temporary tables",
+        "session_state" => "of sessions in a state that cannot be repeated",
+        "too_long" => "of 16 MB or more",
+        _ => "that were not understood",
+    });
+    for (head, l) in [("Dropped", dropped), ("Not mirrored on purpose", skipped)] {
+        if !l.is_empty() {
+            let _ = writeln!(o, "{head}: {}.", l.join(", "));
+        }
+    }
+    if let Some(r) = v["settings_refused"].as_object() {
+        let _ = writeln!(o, "\nSettings of sessions that the server refused:");
+        r.iter().for_each(|(k, e)| _ = writeln!(o, "  {}\n      {}", cut(k, 200), s(e)));
+    }
+    let all: Vec<&Value> = v["patterns"].as_array().into_iter().flatten().collect();
+    if all.is_empty() {
+        return o;
+    }
+    let mut t = vec![row(&["id", "finished", "errors", "average", "longest", "database", "query"])];
+    for r in all.iter().take(30) {
+        t.push(vec![
+            s(&r["id"]),
+            n(i(&r["finished"])),
+            n(i(&r["failed"])),
+            od(r["avg_ms"].as_f64()),
+            od(r["max_ms"].as_f64()),
+            od(r["database_avg_ms"].as_f64()),
+            cut(&s(&r["text"]).split_whitespace().collect::<Vec<_>>().join(" "), 100),
+        ]);
+    }
+    let _ = writeln!(o, "\nPatterns, with their average time there and, over the same period, on the database:");
+    table(&mut o, &t, true);
+    if all.len() > 30 {
+        let _ = writeln!(o, "  and {} more: --json", all.len() - 30);
+    }
+    let bad: Vec<_> = all.iter().filter(|r| r["last_error"].is_object()).collect();
+    if !bad.is_empty() {
+        let _ = writeln!(o, "\nLast error of each pattern that had one:");
+    }
+    for r in bad.iter().take(20) {
+        let e = &r["last_error"];
+        let code = if i(&e["code"]) > 0 { format!("error {}", i(&e["code"])) } else { "no answer".into() };
+        let _ = writeln!(o, "  {}  {code}: {}", s(&r["id"]), e["message"].as_str().unwrap_or(""));
+        if let Some(q) = e["example"].as_str() {
+            let db = e["database"].as_str().filter(|d| !d.is_empty()).map(|d| format!("USE {d}; ")).unwrap_or_default();
+            let _ = writeln!(o, "      {db}{}", cut(&q.split_whitespace().collect::<Vec<_>>().join(" "), 400));
+        }
+    }
+    o
+}
+
 /// The table of `funcache queries`.
 pub fn queries_text(v: &Value) -> String {
     let four = |v: &Value| match v.as_array() {

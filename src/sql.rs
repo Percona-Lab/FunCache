@@ -872,6 +872,44 @@ pub fn begins(sql: &[u8], sc: &Scan) -> bool {
     }
 }
 
+/// Statements about transactions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Boundary {
+    Begin {
+        snapshot: bool,
+    },
+    Commit,
+    Rollback,
+    /// Isolation level, for the next transaction or for the session.
+    Level(&'static str, bool),
+}
+
+/// Of the text of a pattern.
+pub fn boundary(text: &str) -> Option<Boundary> {
+    let w: Vec<String> =
+        text.split([' ', '\n', '\t', ',', ';']).filter(|w| !w.is_empty()).take(12).map(|w| w.to_lowercase()).collect();
+    let has = |x: &str| w.iter().any(|w| w == x);
+    let at = |i: usize| w.get(i).map_or("", |w| w.as_str());
+    Some(match at(0) {
+        "begin" if w.len() == 1 || at(1) == "work" => Boundary::Begin { snapshot: false },
+        "start" if at(1) == "transaction" => Boundary::Begin { snapshot: has("snapshot") },
+        "commit" => Boundary::Commit,
+        "rollback" if !has("to") => Boundary::Rollback,
+        "set" if at(1) == "transaction" || at(2) == "transaction" && ["session", "local"].contains(&at(1)) => {
+            let l = w.iter().position(|w| w == "level")?;
+            let level = match (at(l + 1), at(l + 2)) {
+                ("serializable", _) => "SERIALIZABLE",
+                ("repeatable", _) => "REPEATABLE READ",
+                (_, "committed") => "READ COMMITTED",
+                (_, "uncommitted") => "READ UNCOMMITTED",
+                _ => return None,
+            };
+            Boundary::Level(level, at(1) != "transaction")
+        }
+        _ => return None,
+    })
+}
+
 /// The tables that a query reads, with their databases. None = unknown.
 pub fn tables_of(q: &str, db: &str) -> Option<Vec<String>> {
     let sc = scan(q.as_bytes(), false);
@@ -1138,6 +1176,24 @@ fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boundaries() {
+        let b = |q: &str| boundary(&scan(q.as_bytes(), false).digest_text(q.as_bytes()));
+        let begin = |snapshot| Some(Boundary::Begin { snapshot });
+        assert_eq!([b("BEGIN"), b("begin work;"), b("start transaction read write")], [begin(false); 3]);
+        assert_eq!(b("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"), begin(true));
+        assert_eq!([b("commit"), b("COMMIT WORK AND CHAIN")], [Some(Boundary::Commit); 2]);
+        assert_eq!([b("rollback"), b("ROLLBACK AND NO CHAIN")], [Some(Boundary::Rollback); 2]);
+        let none = ["rollback to s", "rollback work to savepoint s", "start replica", "begin not atomic select 1; end"];
+        assert_eq!(none.map(b), [None; 4]);
+        assert_eq!(b("set transaction isolation level read committed"), Some(Boundary::Level("READ COMMITTED", false)));
+        let s = "SET SESSION TRANSACTION READ ONLY, ISOLATION LEVEL Serializable";
+        assert_eq!(b(s), Some(Boundary::Level("SERIALIZABLE", true)));
+        assert_eq!(
+            [b("set global transaction isolation level serializable"), b("set transaction read only")],
+            [None; 2]
+        );
+    }
     fn sh(q: &str) -> Shape {
         shape(q.as_bytes(), &scan(q.as_bytes(), false))
     }

@@ -19,7 +19,7 @@ use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -94,6 +94,7 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/v1/flush", post(flush))
         .route("/v1/trace", get(trace_status).post(trace_start).delete(trace_stop))
         .route("/v1/trace/data", get(trace_data))
+        .route("/v1/mirror", get(mirror).patch(patch_mirror))
         .with_state(app.clone());
     let all = match mode {
         Mcp::Off => api,
@@ -126,7 +127,7 @@ async fn auth(State(app): S, mut req: Request, next: Next) -> Response {
         // Without a token, do not let web pages in a local browser use the interface.
         return Fail(StatusCode::FORBIDDEN, "requests from browsers need a token".into()).into_response();
     }
-    if cfg.mcp == Mcp::Read {
+    if cfg.mcp == Mcp::Read && req.uri().path() == "/mcp" {
         access = Access::Read;
     }
     req.extensions_mut().insert(access);
@@ -183,6 +184,21 @@ async fn trace_status(One(a): One) -> Out {
             "pool": c.pool.enabled,
         },
     })))
+}
+
+/// Examples have values from queries: not for those who may only read.
+async fn mirror(One(a): One, Extension(access): Extension<Access>) -> Out {
+    Ok(Json(match &a.mirror {
+        Some(m) => m.status(access == Access::Full),
+        None => json!({ "configured": false, "server_group": a.cfg.cluster, "on": false }),
+    }))
+}
+/// Of this proxy, until it is started again.
+async fn patch_mirror(One(a): One, Json(c): Json<crate::mirror::Change>) -> Out {
+    let m =
+        a.mirror.as_ref().ok_or_else(|| anyhow::anyhow!("set [mirror] address and user in the configuration first"))?;
+    m.change(&c)?;
+    Ok(Json(m.status(true)))
 }
 
 #[derive(Deserialize)]
@@ -587,10 +603,10 @@ async fn status_of(a: &App) -> Value {
             Err(_) => state = "unavailable",
         }
     }
-    let v = a.backend.servers.now();
-    let p = v.primary.as_ref();
+    let view = a.backend.servers.now();
+    let p = view.primary.as_ref();
     let t = a.reg.stripes.totals();
-    json!({
+    let mut v = json!({
         "node": a.node,
         "server_group": a.cfg.cluster,
         "version": env!("CARGO_PKG_VERSION"),
@@ -599,8 +615,8 @@ async fn status_of(a: &App) -> Value {
             "address": p.map(|p| p.address.clone()),
             "version": p.and_then(|p| Some(p.info.load().as_ref()?.version.clone())),
             "idle_pooled": a.backend.idle_len(),
-            "kind": v.kind,
-            "problem": v.problem,
+            "kind": view.kind,
+            "problem": view.problem,
         },
         "servers": servers_of(a),
         // The bytes and entries of this group; the space may be shared with others.
@@ -625,7 +641,17 @@ async fn status_of(a: &App) -> Value {
         "running_queries_shared_by_clients": a.local().flights.len(),
         "totals": totals(a),
         "nodes": nodes,
-    })
+    });
+    if let Some(m) = &a.mirror {
+        let f = m.figures();
+        let servers = f
+            .servers
+            .iter()
+            .map(|s| json!({ "address": s.address, "available": s.available, "connections": s.connections }));
+        v["mirror"] = json!({ "on": f.on, "servers": servers.collect::<Vec<_>>(), "finished": f.finished, "failed": f.failed,
+            "dropped": f.dropped.iter().map(|d| d.1).sum::<f64>() as u64 });
+    }
+    v
 }
 
 /// The names used by `not_cached` and `bytes` are filled in, so that nobody needs to know the order.
@@ -1071,6 +1097,55 @@ fn metrics_of(a: &App, p: &mut Page) {
              invalidation.fallback_ttl.",
             t.unconfirmed,
         );
+    }
+    if let Some(m) = &a.mirror {
+        let f = m.figures();
+        p.one("mirror_on", "gauge", "1 if SELECTs are mirrored to another server.", f.on as u8 as f64);
+        p.head(
+            "mirror_queries_total",
+            "counter",
+            "Mirrored queries that the other server has answered, with a result or an error.",
+        );
+        for s in &f.servers {
+            for (result, n) in [("ok", s.finished - s.failed.min(s.finished)), ("error", s.failed)] {
+                p.line("mirror_queries_total", &[("server", &s.address), ("result", result)], n as f64);
+            }
+        }
+        let mut each = |name: &str, kind: &str, help: &str, f_: &dyn Fn(&crate::mirror::ServerFigures) -> f64| {
+            p.head(name, kind, help);
+            f.servers.iter().for_each(|s| p.line(name, &[("server", &s.address)], f_(s)));
+        };
+        each("mirror_seconds_total", "counter", "Time the other server spent on mirrored queries.", &|s| secs(s.us));
+        each("mirror_connections", "gauge", "Connections for mirrored queries.", &|s| s.connections as f64);
+        each(
+            "mirror_available",
+            "gauge",
+            "1 if this server accepted the last connection for mirrored queries.",
+            &|s| s.available as u8 as f64,
+        );
+        let [open, done, failed, us] = f.transactions;
+        p.one("mirror_transactions_open", "gauge", "Mirrored transactions that are open now.", open as f64);
+        p.split(
+            "mirror_transactions_total",
+            "result",
+            "Mirrored transactions that have ended. error: BEGIN or COMMIT failed, or the connection was lost.",
+            &[("ok", (done - failed.min(done)) as f64), ("error", failed as f64)],
+        );
+        p.one("mirror_transaction_seconds_total", "counter", "How long mirrored transactions were open.", secs(us));
+        p.split(
+            "mirror_dropped_total",
+            "reason",
+            "Queries that were not mirrored because the other server could not keep up or be reached.",
+            &f.dropped,
+        );
+        p.split(
+            "mirror_skipped_total",
+            "reason",
+            "Queries that are not mirrored because of what they do, such as SELECT ... FOR UPDATE.",
+            &f.skipped,
+        );
+        p.one("mirror_running", "gauge", "Mirrored queries that run now.", f.running as f64);
+        p.one("mirror_waiting", "gauge", "Mirrored queries that wait for a connection.", f.waiting as f64);
     }
     p.count("too_large_total", "Results larger than cache.max_result.", t.too_large);
 

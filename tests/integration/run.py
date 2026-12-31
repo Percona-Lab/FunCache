@@ -1703,7 +1703,7 @@ def users_as_tenants(P, Q):
         q(b, "/* sqlcache: ttl=4s refresh */ select b from ten_big where id=1"); time.sleep(0.2)
     until(lambda: use()["ten_b"]["shared_bytes"] > 100_000, "stored")
     time.sleep(6)
-    assert use()["ten_b"]["shared_bytes"] < 102_000, use()["ten_b"]
+    x = use()["ten_b"]["shared_bytes"]; assert x < 120_000, x  # one takes 112 KB of memory
     until(lambda: use()["ten_b"]["shared_bytes"] == small, "expired results are given back")
     assert use()["ten_a"]["shared_bytes"] <= 1_250_000, "of a"
     m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
@@ -2729,6 +2729,268 @@ def revoked_privileges(P, A, B):
         end[0] = True; [t.join() for t in T]
 
 
+class Relay:
+    """Another address of the server, which can be slow, hang or be away. Remembers the commands that pass."""
+    def __init__(self):
+        self.mode, self.seen, self.by, self.socks, self.most, self.now = "ok", [], {}, set(), 0, 0
+        self.port = free_port(); self.listen()
+
+    def listen(self):
+        self.l = socket.create_server(("127.0.0.1", self.port), reuse_port=False, backlog=200)
+        threading.Thread(target=self.accept, args=(self.l,), daemon=True).start()
+
+    def accept(self, l):
+        while True:
+            try: c, _ = l.accept()
+            except OSError: return
+            try: b = socket.create_connection((HOST, PORT))
+            except OSError: c.close(); continue
+            self.socks |= {c, b}
+            for x in (c, b): x.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            threading.Thread(target=self.pump, args=(c, b, True), daemon=True).start()
+            threading.Thread(target=self.pump, args=(b, c, False), daemon=True).start()
+
+    def pump(self, a, b, up):
+        self.now += up; self.most = max(self.most, self.now)
+        try:
+            while d := a.recv(1 << 16):
+                if up: self.seen.append(d); self.by.setdefault(id(a), []).append(d)
+                if up and self.mode == "slow": time.sleep(0.1)
+                while self.mode == "hang": time.sleep(0.02)
+                b.sendall(d)
+        except OSError: pass
+        self.now -= up
+        for x in (a, b):
+            try: x.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            x.close()
+
+    def away(self):
+        self.l.shutdown(socket.SHUT_RDWR); self.l.close()
+        for x in list(self.socks):
+            try: x.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+        self.socks.clear()
+
+    def count(self, text): return sum(d.count(text.encode()) for d in self.seen)
+
+
+def mirrored(P): return json.loads(P.ctl("mirror", "--json"))
+
+
+def mirror_conf(R, more=""):
+    a = [f"127.0.0.1:{r.port}" for r in (R if isinstance(R, list) else [R])]
+    return f'[mirror]\naddress = {json.dumps(a)}\nuser = "mir"\npassword = "mir-pw"\ntls = "disabled"\n{more}'
+
+
+def mirror_user():
+    r = direct(db=DB)
+    with LOCK:
+        if not q(r, "select 1 from mysql.user where user='mir'"):
+            q(r, f"create user mir@'%' {identified('mysql_native_password' if MARIADB else 'caching_sha2_password', 'mir-pw')}")
+            q(r, f"grant select, show view, execute on {DB}.* to mir@'%'")
+    return r
+
+
+LOCK = threading.Lock()
+
+
+@test()
+def mirror_copies_selects():
+    r = mirror_user(); R = Relay(); table("mir"); table("mir_other")
+    q(r, "create table mir_log (x int)")
+    q(r, f"create database {DB}_m"); q(r, f"create table {DB}_m.only_here (a int)"); q(r, f"insert into {DB}_m.only_here values (5)"); q(r, f"grant all on {DB}_m.* to app@'%'")
+    P = Proxy("mirror1", '[admin]\ntoken = "admin"\nread_token = "reader"\n' + mirror_conf(R));
+    ctl = lambda *a, **k: P.ctl("--token", "admin", *a, **k)
+    look = lambda: json.loads(ctl("mirror", "--json"))
+    c = P.connect()
+    def sent(sql, n, m=None):
+        """The mirror gets it so many times."""
+        until(lambda: R.count(m or sql) >= n and look()["running"] == 0, f"{sql} {R.count(m or sql)}"); time.sleep(0.1); eq(R.count(m or sql), n, sql)
+    # Whether or not the cache answers.
+    h = "select a, 'one' from mir where id = 1 /* sqlcache: ttl=1m */"
+    for _ in range(5): eq(q(c, h), (("row 1", "one"),))
+    sent("'one'", 5)
+    v = look(); eq((v["finished"], v["failed"], v["on"], v["queries"], v["percent"]), (5, 0, True, "all", 100)); eq(sum(v["dropped"].values()), 0)
+    p = v["patterns"][0]; assert p["finished"] == 5 and p["avg_ms"] > 0 and p["database_avg_ms"] is not None, p
+    # Not: writes, and what is about the session.
+    q(c, "insert into mir values (100, 'no1')"); q(c, "set @x = 'no2'"); q(c, "select 'no3', @x"); q(c, "select 'no4', a from mir where id=1 for update")
+    q(c, "select 'no5', get_lock('mir', 0)"); q(c, "create temporary table mir_t (a int)"); q(c, "select 'no6', a from mir_t"); q(c, "select 'no7', last_insert_id()")
+    q(c, "select 'yes1'"); sent("yes1", 1)
+    eq([R.count(f"no{i}") for i in range(1, 8)], [0] * 7)
+    k = look()["skipped"]; eq((k["variable"], k["locking_read"], k["session_function"], k["temporary_table"]), (1, 1, 2, 1), str(k))
+    # Prepared statements stay prepared, and are prepared once.
+    pc = P.connector(); k = pc.cursor(prepared=True)
+    for i in (1, 2, 3): k.execute("select a, 'pre' p from mir where id = %s", (i,)); eq(k.fetchall(), [(f"row {i}", "pre")])
+    pre = lambda: [(x["failed"], x["finished"]) for x in look()["patterns"] if x["text"].startswith("select a, ? p")]
+    until(lambda: pre() == [(0, 3)], "prepared"); n = R.count("select a, 'pre'"); assert 1 <= n <= 3
+    for i in range(10): k.execute("select a, 'pre' p from mir where id = %s", (i,)); k.fetchall(); time.sleep(0.02)
+    until(lambda: pre() == [(0, 13)], "prepared"); assert R.count("select a, 'pre'") <= n + 1, "prepared again and again"
+    # The state of the session goes along.
+    x = P.connect(db=f"{DB}", charset="latin1"); q(x, "set session sql_mode='ANSI_QUOTES'"); q(x, "set time_zone='+03:00'"); q(x, 'select "a", \'ansi\' from mir where id=1'); sent("'ansi'", 1)
+    assert R.count("SET NAMES latin1") and R.count("+03:00") and R.count("ANSI_QUOTES")
+    eq(look()["failed"], 0)
+    # An error there is no error here. The example is only for those who may change something.
+    x = P.connect(db=f"{DB}_m"); eq(one(x, "select a from only_here where a = 5"), 5)
+    until(lambda: look()["failed"] == 1, "failed")
+    e = look()["patterns"][0]["last_error"]; assert e["code"] in (1044, 1142, 1046) and e["message"] and e["example"] == "select a from only_here where a = 5" and e["database"] == f"{DB}_m", e
+    assert "only_here where a = 5" in ctl("mirror") and "where a = 5" in tool(P, "mirroring", token="admin")
+    for t in (http(P, "GET", "/v1/mirror", token="reader")[1], tool(P, "mirroring", token="reader")): assert "a = 5" not in str(t) and str(e["code"]) in str(t), t
+    eq(http(P, "PATCH", "/v1/mirror", {"on": False}, "reader")[0], 403)
+    # Functions cannot write.
+    eq(one(c, "select mir_f()"), 7); until(lambda: any(x.get("last_error", {}).get("code") == 1792 for x in look()["patterns"]), "read-only"); eq(one(r, "select count(*) from mir_log"), 1)
+    # Only what runs on the database.
+    ctl("mirror", "--queries", "misses"); m = "select a, 'miss' from mir where id = 1 /* sqlcache: ttl=1m */"
+    for _ in range(5): q(c, m)
+    for _ in range(3): q(c, "select 'uncached'")
+    sent("'miss'", 1); sent("'uncached'", 3)
+    # A part, or more than all.
+    tool(P, "set_mirroring", token="admin", percent=25, queries="all")
+    for _ in range(100): q(c, "select 'part'")
+    time.sleep(0.5); n = R.count("'part'"); assert 22 <= n <= 28, (n, look())
+    ctl("mirror", "--percent", "300")
+    for _ in range(10): q(c, "select 'thrice'")
+    sent("'thrice'", 30)
+    assert "Off" in ctl("mirror", "off"); q(c, "select 'off1'"); time.sleep(0.2); eq(R.count("off1"), 0); until(lambda: R.now == 0, "connections closed")
+    assert "On: 300%" in ctl("mirror", "on"); q(c, "select 'on1'"); sent("on1", 3)
+    eq(ctl("mirror", "--percent", "0", ok=False)[0], 1)
+    page = http(P, "GET", "/metrics", token="admin")[1]
+    v = look(); assert f'funcache_mirror_queries_total{{db_cluster="default",server="127.0.0.1:{R.port}",result="error"}} {v["failed"]}\n' in page and "funcache_mirror_available" in page
+
+
+@test()
+def mirror_never_holds_up_clients():
+    mirror_user(); R = Relay(); table("mirb")
+    P = Proxy("mirror2", mirror_conf(R, 'connections = 8\nmax_wait = "300ms"\ntimeout = "2s"\nmax_memory = "64KB"\n'))
+    cs = [P.connect() for _ in range(20)]
+    def load(s, what):
+        end, n, worst = time.time() + s, [0] * 20, [0] * 20
+        def go(i):
+            while time.time() < end:
+                t = time.time(); eq(one(cs[i], f"select a, '{what}' from mirb where id=1"), "row 1"); worst[i] = max(worst[i], time.time() - t); n[i] += 1
+        parallel(20, go); return sum(n), max(worst)
+    n, w = load(1, "good"); base = n
+    until(lambda: mirrored(P)["running"] == 0, "done"); v = mirrored(P); assert v["finished"] + sum(v["dropped"].values()) == n and v["finished"] > 0, v
+    assert 1 < R.most <= 8, R.most
+    out = [f"good {n}/{w * 1e3:.0f}ms"]
+    for mode, why in (("slow", ("late", "full")), ("hang", ("late", "full"))):
+        R.mode = mode; before = mirrored(P); n, w = load(1.5, mode); now = mirrored(P); out.append(f"{mode} {n}/{w * 1e3:.0f}ms")
+        assert n > base / 3 and w < 0.5, (mode, n, base, w)
+        assert sum(now["dropped"][k] - before["dropped"][k] for k in why) > n / 2, now["dropped"]
+        assert now["waiting_bytes"] <= 64 << 10, now["waiting_bytes"]
+    until(lambda: any(x.get("last_error", {}).get("message") == "no answer within mirror.timeout" for x in mirrored(P)["patterns"]), "timeout", 6)
+    R.mode = "ok"; R.away(); n, w = load(1.5, "away"); out.append(f"away {n}/{w * 1e3:.0f}ms"); assert n > base / 3 and w < 0.5, (n, w)
+    until(lambda: mirrored(P)["dropped"]["unreachable"] > 0 and mirrored(P)["servers"][0]["error"], "unreachable")
+    assert "Connection refused" in P.ctl("mirror"), P.ctl("mirror")
+    R.listen(); until(lambda: one(cs[0], "select 'back'") and R.count("'back'"), "back again", 10); until(lambda: not mirrored(P)["servers"][0]["error"], "ok")
+    until(lambda: mirrored(P)["waiting_bytes"] == 0, "memory is free")
+    return ", ".join(out)
+
+
+@test()
+def mirror_transactions():
+    """Those of clients are transactions there, too, on one connection, and as long."""
+    r = mirror_user(); R = Relay(); table("mirt"); P = Proxy("mirror4", mirror_conf(R, "connections = 6\nmax_wait = \"500ms\"\n"))
+    told = lambda seen=None: re.findall(r"(START TRANSACTION(?: WITH CONSISTENT SNAPSHOT)?|COMMIT|ROLLBACK|SET TRANSACTION ISOLATION LEVEL [A-Z ]+[A-Z]|select 't\d+')", b"\n".join(R.seen if seen is None else seen).decode("latin1"))
+    trx = lambda: mirrored(P)["transactions"]
+    def units(l):
+        """Transactions and single queries. In which order those of different connections run does not matter."""
+        out, now = [], []
+        for x in l:
+            now.append(x)
+            if x in ("COMMIT", "ROLLBACK") or x[0] == "s" and len(now) == 1: out.append(now); now = []
+        return sorted(out + [now] * bool(now))
+    def gets(want, f):
+        R.seen.clear(); R.by.clear(); f(); wait = time.time() + 5
+        while len(told()) < len(want) and time.time() < wait: time.sleep(0.02)
+        time.sleep(0.05); eq(sorted(u for x in list(R.by.values()) for u in units(told(x))), units(want))
+    def runs(*all): return lambda: [q(c, s) for s in all]
+    ST, SN = "START TRANSACTION", "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+    c = P.connect()
+    gets([ST, "select 't1'", "select 't2'", "COMMIT"], runs("begin", "select 't1'", "insert into mirt values (50, 'x')", "select 't2'", "commit"))
+    gets([SN, "select 't3'", "ROLLBACK"], runs("start transaction with consistent snapshot", "select 't3'", "rollback"))
+    # Without a statement: BEGIN and DDL commit, and so does the end of the connection.
+    gets([ST, "select 't4'", "COMMIT", ST, "select 't5'", "COMMIT", "select 't6'"], runs("begin", "select 't4'", "begin", "select 't5'", "create table mirt_ddl (a int)", "select 't6'"))
+    gets([ST, "select 't7'", "COMMIT", ST, "select 't8'", "COMMIT"], runs("start transaction", "select 't7'", "commit and chain", "select 't8'", "commit"))
+    gets(["select 't9'"], runs("select 't9'"))
+    x = P.connect(autocommit=False)
+    gets([ST, "select 't1'", "select 't2'", "COMMIT"], lambda: [q(x, "select 't1' from mirt where id=1"), q(x, "select 't2'"), x.commit()])
+    gets([ST, "select 't3'", "COMMIT"], lambda: [q(x, "select 't3' from mirt where id=1"), x.close()])
+    # Isolation levels: for one transaction, and for all.
+    L = "SET TRANSACTION ISOLATION LEVEL "
+    gets([L + "READ COMMITTED", ST, "COMMIT", ST, "COMMIT"], runs("set transaction isolation level read committed", "begin", "commit", "begin", "commit"))
+    gets([L + "SERIALIZABLE", ST, "COMMIT", L + "SERIALIZABLE", ST, "COMMIT"], runs("set session transaction isolation level serializable", "begin", "commit", "begin", "commit"))
+    # A real snapshot, which can only be read.
+    c = P.connect()
+    n = trx()["finished"]; q(c, "start transaction with consistent snapshot"); until(lambda: trx()["open"] == 1, "open")
+    q(c, "select mirt_f()"); q(c, "use information_schema"); q(c, "select schema()"); q(c, f"use {DB}"); q(c, "select 'last' from mirt where id = 1")
+    until(lambda: R.count("'last'"), "after another database"); time.sleep(0.8); eq((trx()["open"], trx()["finished"]), (1, n)); q(c, "commit")
+    until(lambda: trx()["finished"] == n + 1, "finished"); t = trx(); assert t["max_ms"] > 800 and not t["failed"], t
+    v = mirrored(P); eq([(p["last_error"]["code"], p["failed"]) for p in v["patterns"] if p["failed"]], [(1792, 1)]); assert any(p["text"].lower() == "commit" and p["database_avg_ms"] for p in v["patterns"]), v["patterns"]
+    q(c, "select 'after'"); until(lambda: R.count("'after'"), "usable again"); eq(mirrored(P)["failed"], 1)
+    # More transactions than connections: whole ones are left out, and others are complete.
+    cs = [P.connect() for _ in range(10)]; before = mirrored(P)["dropped"]
+    for x in cs: q(x, "begin")
+    until(lambda: trx()["open"] == 6, "six"); time.sleep(0.7)
+    for x in cs: q(x, "select 'many'"); q(x, "commit")
+    until(lambda: trx()["open"] == 0, "none"); d = mirrored(P)["dropped"]
+    eq((R.count("'many'"), d["late"] - before["late"], d["transaction"] - before["transaction"]), (6, 4, 4)); eq(mirrored(P)["waiting_bytes"], 0)
+    # A part of the transactions, not of their queries.
+    P.ctl("mirror", "--percent", "50"); R.seen.clear()
+    for _ in range(20): runs("begin", "select 't1'", "select 't2'", "commit")(); time.sleep(0.01)
+    until(lambda: trx()["open"] == 0 and mirrored(P)["running"] == 0 and told().count("COMMIT") >= 9, "half"); a = told(); n = a.count(ST); assert 9 <= n <= 11, a
+    eq((a.count("select 't1'"), a.count("select 't2'"), a.count("COMMIT")), (n, n, n))
+    # Every query by itself.
+    P.ctl("mirror", "--percent", "100", "--transactions", "false"); gets(["select 't1'"], runs("begin", "select 't1'", "commit")); assert "Each query runs by itself" in P.ctl("mirror")
+    # Switched off in the middle, and back on.
+    P.ctl("mirror", "--transactions", "true"); q(c, "begin"); until(lambda: trx()["open"] == 1, "open"); P.ctl("mirror", "off"); until(lambda: trx()["open"] == 0 and R.now == 0, "ended")
+    P.ctl("mirror", "on"); q(c, "select 'lost'"); q(c, "commit"); gets([ST, "select 't1'", "COMMIT"], runs("begin", "select 't1'", "commit")); eq(R.count("'lost'"), 0)
+    # The connection breaks in a transaction.
+    q(c, "begin"); q(c, "select 't1'"); until(lambda: trx()["open"] == 1, "open"); time.sleep(0.1); R.away(); R.listen()
+    q(c, "select 't2'"); until(lambda: trx()["open"] == 0, "broken"); q(c, "select 't3'"); q(c, "commit"); until(lambda: mirrored(P)["dropped"]["transaction"] > d["transaction"], "counted")
+    gets([ST, "select 't4'", "COMMIT"], runs("begin", "select 't4'", "commit"))
+
+
+@test()
+def mirror_several_nodes():
+    """All get the same load, also when only one client asks, and share that of one that is away."""
+    mirror_user(); Rs = [Relay() for _ in range(3)]; table("mirn"); P = Proxy("mirror5", mirror_conf(Rs, "connections = 12\n")); cs = [P.connect() for _ in range(24)]
+    done = lambda: [s["finished"] for s in mirrored(P)["servers"]]
+    def load(n, clients, trx=False):
+        before = done()
+        def go(i):
+            for _ in range(n // clients):
+                if trx: q(cs[i], "begin")
+                q(cs[i], "select a, 'node' from mirn where id=1")
+                if trx: q(cs[i], "commit")
+                time.sleep(0.002)
+        parallel(clients, go); until(lambda: mirrored(P)["running"] == 0 and mirrored(P)["waiting"] == 0, "done"); return [a - b for a, b in zip(done(), before)]
+    out = []
+    for n, clients, trx in ((90, 1, False), (90, 1, True), (960, 24, False), (960, 24, True)):
+        x = load(n, clients, trx); out.append(x)
+        # A node that is busy just then gets less, which shows with few queries.
+        assert sum(x) > n * 0.9 and max(x) < (1.3 if n > 500 else 2) * min(x), (n, clients, trx, x)
+    eq([s["connections"] for s in mirrored(P)["servers"]], [4, 4, 4])
+    Rs[1].away(); load(240, 24); x = load(960, 24); out.append(x); eq(x[1], 0); assert sum(x) > 900 and max(x) < 1.3 * min(x[0], x[2]), x
+    c = [s["connections"] for s in mirrored(P)["servers"]]; assert c[1] == 0 and c[0] > 4 and c[2] > 4, c
+    Rs[1].listen()
+    def back(): load(48, 24); return [s["connections"] for s in mirrored(P)["servers"]] == [4, 4, 4]
+    until(back, "its share again", 40); x = load(960, 24); out.append(x); assert max(x) < 1.3 * min(x), x
+    m = {k: v for k, v in metrics(P).items() if "mirror_queries_total" in k and '"ok"' in k}; assert len(m) == 3 and all(m.values()), m
+    return str(out)
+
+
+@test()
+def mirror_not_to_the_database_itself():
+    if MARIADB: return "MySQL only"
+    r = mirror_user(); R = Relay(); q(r, "create user mirmon@'%' identified by 'mirmon-pw'"); q(r, "grant replication client on *.* to mirmon@'%'")
+    direct("mirmon", "mirmon-pw").close()
+    P = Proxy("mirror3", '[monitor]\nuser = "mirmon"\npassword = "mirmon-pw"\ndiscover = false\n' + mirror_conf(R))
+    until(lambda: json.loads(P.ctl("status"))["servers"][0]["state"], "monitored"); c = P.connect(); q(c, "select 'self'")
+    until(lambda: "database itself" in str(mirrored(P)["servers"][0]["error"]), "refused"); eq(R.count("'self'"), 0)
+    eq(mirrored(P)["finished"], 0); eq(q(c, "select 'x'"), (("x",),))
+
+
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
     todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "byw1", "auto", "one", "many")) for n in t[1]))]
@@ -2739,6 +3001,9 @@ def main():
     q(r, f"create database {DB}")
     for (u,) in q(r, "select distinct user from mysql.user where host='%' and user not in ('root', '', 'PUBLIC')"):
         q(r, f"drop user '{u}'@'%'")
+    # Not during the tests: a new function may change what any view returns, so all results end.
+    for f, t in (("mir_f", "mir_log values (1)"), ("mirt_f", "mirt values (77, 'f')")):
+        q(r, f"create function {DB}.{f}() returns int deterministic modifies sql data begin insert into {DB}.{t}; return 7; end")
     user("app"); user("prefetcher"); user("binlog"); user("nobinlog")
     q(r, f"grant select, show view, replication slave, {'binlog monitor' if MARIADB else 'replication client'} on *.* to binlog@'%'")
     q(r, "revoke all privileges, grant option from nobinlog@'%'")
