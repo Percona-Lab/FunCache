@@ -4874,7 +4874,7 @@
    },
    "type": "bargauge",
    "title": "Why queries could not use the cache",
-   "description": "Number of queries in the selected time. no_rule: nothing allows caching them; funcache report shows which are worth it.",
+   "description": "One bar for each reason, with the number of queries in the selected time. Common ones: no_rule = no rule or comment allows it (funcache report shows which are worth it), not_select = a write or another command, in_transaction = inside a transaction, nondeterministic = NOW(), RAND() or similar, rule_off, comment_off, session_off = turned off. Many of these are normal: only no_rule asks for a decision.",
    "targets": [
     {
      "refId": "A",
@@ -4890,6 +4890,7 @@
    ],
    "fieldConfig": {
     "defaults": {
+     "displayName": "${__field.labels.reason}",
      "unit": "short",
      "min": 0,
      "color": {
@@ -4936,7 +4937,7 @@
    },
    "type": "bargauge",
    "title": "... and their database time",
-   "description": "The same queries by the time they took.",
+   "description": "The same queries and reasons, by the time they took on the database. A long bar at no_rule is time that caching might save.",
    "targets": [
     {
      "refId": "A",
@@ -4952,6 +4953,7 @@
    ],
    "fieldConfig": {
     "defaults": {
+     "displayName": "${__field.labels.reason}",
      "unit": "s",
      "min": 0,
      "color": {
