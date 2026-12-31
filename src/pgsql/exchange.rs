@@ -364,9 +364,9 @@ impl Run {
 }
 
 /// Run a cached query again in a session whose state fits.
-pub async fn rerun(c: &mut Conn, spec: &Spec, max: usize) -> Result<Exec> {
+pub async fn rerun(c: &mut Conn, cmd: &Cmd, max: usize) -> Result<Exec> {
     let want = Want { keep: max, hash: true, ..Default::default() };
-    let (sql, exec) = match &spec.cmd {
+    let (sql, exec) = match cmd {
         Cmd::Query(q) => return Ok(exchange(c, None, &build(b'Q', &[q, &b"\0"[..]].concat()), want).await?.0),
         Cmd::Stmt { sql, exec } => (sql, exec),
     };

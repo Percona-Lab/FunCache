@@ -658,12 +658,12 @@ pub async fn rows(b: &mut BackConn, sql: &str) -> Result<Vec<HashMap<String, Opt
 }
 
 /// Execute a cached query again on a connection whose session state already fits.
-pub async fn rerun(b: &mut BackConn, spec: &Spec, max: usize) -> Result<Exec> {
+pub async fn rerun(b: &mut BackConn, spec: &Spec, cmd: &Cmd, max: usize) -> Result<Exec> {
     let want = || Want { keep: max, hash: true, ..Default::default() };
     if spec.digest.unexplained.load(Relaxed) {
         b.only_changes().await?;
     }
-    match &spec.cmd {
+    match cmd {
         Cmd::Query(q) => {
             let mut p = BytesMut::with_capacity(q.len() + 1);
             p.put_u8(3);

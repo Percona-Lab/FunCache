@@ -48,14 +48,78 @@ pub fn allocated() -> Option<u64> {
     None
 }
 
+/// Memory in pages that are partly in use, and cannot be given back for that reason.
+pub fn holes() -> u64 {
+    #[cfg(not(target_env = "msvc"))]
+    {
+        let used = allocated().unwrap_or(0);
+        tikv_jemalloc_ctl::stats::active::read().map_or(0, |n| (n as u64).saturating_sub(used))
+    }
+    #[cfg(target_env = "msvc")]
+    0
+}
+
+/// For each place: does it share its page with much free space? Then it should move.
+#[cfg(not(target_env = "msvc"))]
+fn sparse(places: &[*const u8]) -> Vec<bool> {
+    // For each: free places of the same size in its group of pages, how many there are, and the size of the group.
+    let mut out = vec![[0usize; 3]; places.len()];
+    let mut len = size_of_val(&out[..]);
+    // SAFETY: the allocator reads `places`, addresses of memory that is in use, and writes `out`, both with their lengths.
+    let r = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"experimental.utilization.batch_query".as_ptr(),
+            out.as_mut_ptr().cast(),
+            &mut len,
+            places.as_ptr() as *mut _,
+            size_of_val(places),
+        )
+    };
+    out.iter().map(|[free, all, _]| r == 0 && free * 8 > *all).collect()
+}
+#[cfg(target_env = "msvc")]
+fn sparse(places: &[*const u8]) -> Vec<bool> {
+    vec![false; places.len()]
+}
+
+/// Results that left the cache leave holes between those that stay. Move these together, so that whole pages get free.
+/// It needs no lock for long, and results that are being sent at the moment stay where they are.
+fn compact(spaces: &[Arc<dyn Space>]) -> usize {
+    // In a thread that does not keep freed memory for itself: it would put the next one into the hole just made.
+    #[cfg(not(target_env = "msvc"))]
+    let _ = unsafe { tikv_jemalloc_ctl::raw::write(b"thread.tcache.enabled\0", false) };
+    spaces.iter().map(|s| s.compact()).sum()
+}
+
+/// When to do that. If it helps little, it is tried less often.
+#[derive(Default)]
+struct Pace {
+    wait: u32,
+    pause: u32,
+}
+impl Pace {
+    fn now(&mut self, holes: u64, size: u64) -> bool {
+        self.wait = self.wait.saturating_sub(1);
+        self.wait == 0 && holes > size / 20
+    }
+    fn done(&mut self, before: u64, after: u64) {
+        self.pause = if after < before / 4 * 3 { 1 } else { (self.pause * 2).clamp(2, 64) };
+        self.wait = self.pause;
+    }
+}
+
 /// Memory for the results of a cache.
-trait Space {
+trait Space: Send + Sync {
+    fn compact(&self) -> usize;
     fn size(&self) -> u64;
     fn used(&self) -> u64;
     /// Use only this part of it.
     fn squeeze(&self, part: f64);
 }
 impl Space for Local {
+    fn compact(&self) -> usize {
+        self.compact(sparse)
+    }
     fn size(&self) -> u64 {
         self.capacity()
     }
@@ -67,6 +131,9 @@ impl Space for Local {
     }
 }
 impl Space for Store {
+    fn compact(&self) -> usize {
+        self.compact(sparse)
+    }
     fn size(&self) -> u64 {
         self.capacity()
     }
@@ -119,7 +186,7 @@ pub fn watch(common: &Arc<Common>, groups: Vec<Arc<App>>, store: Option<Arc<Stor
     let common = common.clone();
     tokio::spawn(async move {
         let mut o = Overhead { base: base + WARM, ..Default::default() };
-        let mut was = 1.0;
+        let (mut was, mut pace) = (1.0, Pace::default());
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let Some(now) = process() else { return };
@@ -127,7 +194,9 @@ pub fn watch(common: &Arc<Common>, groups: Vec<Arc<App>>, store: Option<Arc<Stor
             let mut locals: Vec<Arc<Local>> = groups.iter().map(|a| a.local()).collect();
             locals.sort_by_key(|l| Arc::as_ptr(l) as usize);
             locals.dedup_by(|a, b| Arc::ptr_eq(a, b));
-            let all = || locals.iter().map(|l| &**l as &dyn Space).chain(store.iter().map(|s| &**s as &dyn Space));
+            let all: Vec<Arc<dyn Space>> =
+                locals.iter().map(|l| l.clone() as _).chain(store.iter().map(|s| s.clone() as _)).collect();
+            let all = || all.iter();
             let used = all().map(|s| s.used()).sum();
             let over = o.note(now, used, common.open.load(Relaxed));
             OVERHEAD.store(over, Relaxed);
@@ -137,6 +206,20 @@ pub fn watch(common: &Arc<Common>, groups: Vec<Arc<App>>, store: Option<Arc<Stor
                 was = p;
             }
             all().for_each(|s| s.squeeze(was));
+            let holes = holes();
+            if pace.now(holes, all().map(|s| s.size()).sum()) {
+                let (all, start) = (all().cloned().collect::<Vec<_>>(), std::time::Instant::now());
+                let work = move || std::thread::spawn(move || compact(&all)).join();
+                let n = tokio::task::spawn_blocking(work).await.ok().and_then(|r| r.ok()).unwrap_or(0);
+                let after = self::holes();
+                pace.done(holes, after);
+                tracing::debug!(
+                    "memory: {n} pieces moved together in {:?}, {} KB between results instead of {}",
+                    start.elapsed(),
+                    after >> 10,
+                    holes >> 10
+                );
+            }
         }
     });
 }
@@ -158,6 +241,45 @@ mod tests {
         // Connections are no waste.
         assert_eq!(o.note(mb(100) + 1000 * CONNECTION, mb(90), 1000), 0);
         assert_eq!((part(mb(100), mb(20)), part(mb(100), mb(300)), part(0, 0)), (0.8, LEAST, 1.0));
+    }
+
+    #[cfg(not(target_env = "msvc"))]
+    #[test]
+    fn what_is_left_moves_together() {
+        let s = Arc::new(Store::new(256 << 20, 1 << 20));
+        let end = crate::stats::now_ms() + 600_000;
+        let data = |k: u128| vec![k as u8; 100 + k as usize % 700];
+        (0..100_000u128).for_each(|k| drop(s.put(k, "g", "u", 1, end, data(k).into())));
+        // Nine of ten go.
+        let gone: Vec<_> = s.since(0).iter().filter(|i| i.key % 10 > 0).map(|i| (i.key, i.version)).collect();
+        s.forget(&gone);
+        let alone = || {
+            let all = s.since(0);
+            let places: Vec<_> = all.iter().map(|i| i.data.as_ptr()).collect();
+            sparse(&places).iter().filter(|x| **x).count() as f64 / all.len() as f64
+        };
+        let before = alone();
+        let all: Vec<Arc<dyn Space>> = vec![s.clone()];
+        let n = std::thread::spawn(move || compact(&all)).join().unwrap();
+        assert!(before > 0.8 && alone() < 0.2 && n > 10_000, "{before} {} {n}", alone());
+        assert!(s.since(0).len() == 10_000 && s.since(0).iter().all(|i| i.data[..] == data(i.key)));
+    }
+
+    #[test]
+    fn when_to_move() {
+        let mut p = Pace::default();
+        assert!(!p.now(4, 100) && p.now(6, 100));
+        p.done(60, 10);
+        assert!(p.now(60, 100));
+        // Did not help: less often, but it does not stop.
+        let mut tries = 0;
+        for _ in 0..1000 {
+            if p.now(60, 100) {
+                p.done(60, 59);
+                tries += 1;
+            }
+        }
+        assert!((15..25).contains(&tries), "{tries}");
     }
 
     #[test]

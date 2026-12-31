@@ -228,7 +228,7 @@ Simulated in a unit test (`saves_more_time_than_the_usual_order`), with some res
 | All cost the same, half asked only once | 73% | 76% |
 
 These are simulations, not measurements of an application. The share of queries answered from the cache can fall a little while the time saved rises, 62% to 58% in the first of them. That is intended.
-It costs about 150 bytes more for each result, and when a full cache changes a lot it is slower: 8 to 9 million operations per second, one in ten of them a new result, instead of 9 to 15, on 8 cores. Both are far more than a proxy handles. Mere lookups are faster than before.
+When a full cache changes a lot it is slower: 8 to 9 million operations per second, one in ten of them a new result, instead of 9 to 15, on 8 cores (measured with the first version of it, which had other lists). Both are far more than a proxy handles.
 
 ## Memory
 
@@ -237,6 +237,8 @@ It costs about 150 bytes more for each result, and when a full cache changes a l
 - **Once per second the process is measured.** What it uses besides the results is overhead, and is taken from the space for results. So fragmentation means that fewer results fit, not that the machine has less memory.
   The smallest overhead of the last 10 s counts, so that a few large responses on their way do not empty the cache. At least a quarter of the space stays for results.
 - **On top of it** come the program itself (what it uses at the start and 8 MB, together about 15 MB) and 14 KB for each client connection. With large responses that are not cached, their buffers for the time of the transfer.
+- **Results move together.** When many small results have left, those that stay are spread over pages that are partly free, and none of these can be given back. If this space is more than 5% of the cache, the results in pages with
+  more than 1/8 free are copied to others, and the empty pages go back. Results are never changed, so a copy is enough. One that is being sent stays where it is. 64 results at a time, then others get their turn. If it helps little, it is tried less often.
 - **Free memory** goes back to the system after about a second, and is used again until then. The allocator is jemalloc, since that of glibc keeps such memory without a limit.
 - **Statistics of query patterns** use at most 1/16 of `cache.local_size`, between 2 and 64 MB. Those not seen for the longest time leave first.
 - **Cache nodes** do the same with `node.size`.
@@ -252,6 +254,26 @@ Measured with `cache.local_size = "64MB"`, 24 clients for 50 s on 8 CPUs, one ru
 
 Part of it is buffers for results of several MB for 24 clients at once. Answers are as fast as with glibc: within 2%, small and with 1 MB, cached and not (median of 5 runs, 8 clients).
 
+### What a result takes
+
+With small results, most of the memory is not data but what comes with it, so this is kept small:
+
+- One piece of memory for the text of the query and the response, and one of 160 bytes for the rest, such as times and counters.
+- What is the same for many results is there once: the state of the session, the names of the tables, hints and rules. Also if each result comes from another connection.
+- The lists (which one leaves next, which one to refresh when, how often those were used that had to leave) hold short numbers and no copies of the 16-byte key. About 120 bytes for each result in a full cache.
+
+Bytes in use for each result, with the data (response and text of the query, 100 to 250 bytes here). 200,000 different queries over 8 connections, one run each:
+
+| | Before | Now |
+|---|---|---|
+| Query without tables | 950 | 389 |
+| Join of two tables | 1,130 | 515 |
+| One table, a new connection for every 10 queries | 1,105 | 491 |
+
+A full cache with `local_size = "64MB"`, after 500,000 different small queries without tables: 158,000 results instead of 48,000, and the process uses 76 MB instead of 78 MB. A hit takes no more CPU than before, a new result 2 to 4% less.
+
+400,000 results of 50 to 950 bytes, 80% of which expire after 20 s: the process used 291 MB for the remaining 77 MB before results moved together, and 120 MB with it. The time for a hit did not change meanwhile (99.9% within 0.3 ms).
+
 `funcache_memory_bytes` shows the memory of the process, what is in use, and the overhead.
 
 ## Compressed results
@@ -265,7 +287,7 @@ Each use of a compressed result has to decompress it, so there are exceptions:
 
 - Results that are used often, more than `compress_max_hits` times per second, stay as they are. A compressed result that gets popular is put back uncompressed.
 - Every query pattern remembers how well its results compressed. If they saved less than `compress_min_saving`, only one of `compress_retry` results is tried again, since data changes.
-- Results below `compress_min_size` have little to gain, as each takes about 1.1 KB of memory besides its data.
+- Results below `compress_min_size` have little to gain, as each takes about 280 bytes of memory besides its data.
 
 `always` compresses whatever gets smaller, at any time. The default is `off`.
 

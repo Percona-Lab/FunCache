@@ -8,13 +8,15 @@ use crate::sql::Hints;
 use crate::stats::{Digest, Stripes, add, inc, now_ms};
 use crate::tenants::Tenant;
 use arc_swap::ArcSwap;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use dashmap::DashMap;
 use quick_cache::sync::Cache;
-use room::Room;
+use room::{Keyed, Room, mix};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{Semaphore, watch};
 
 pub type Key = u128;
@@ -37,19 +39,94 @@ pub struct Ctx {
     pub tenant: Arc<Tenant>,
 }
 
-/// How to run the query again, for refreshes.
+impl PartialEq for Ctx {
+    fn eq(&self, o: &Self) -> bool {
+        (self.id, &self.user, &self.db, self.charset, self.caps, &self.set_log, self.replayable)
+            == (o.id, &o.user, &o.db, o.charset, o.caps, &o.set_log, o.replayable)
+            && Arc::ptr_eq(&self.stats, &o.stats)
+            && Arc::ptr_eq(&self.tenant, &o.tenant)
+    }
+}
+impl Hash for Ctx {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.id, Arc::as_ptr(&self.tenant)).hash(h);
+    }
+}
+
+/// How to run a query again, for refreshes, except for its text. Shared by all results that have it in common.
 pub struct Spec {
     pub ctx: Arc<Ctx>,
-    pub cmd: Cmd,
     pub digest: Arc<Digest>,
-    /// The full names of its tables.
-    pub tables: Arc<[String]>,
     pub reads: Reads,
     pub hints: Hints,
     /// When changes of the tables matter.
     pub mins: Mins,
 }
+impl PartialEq for Spec {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.ctx, &o.ctx)
+            && Arc::ptr_eq(&self.digest, &o.digest)
+            && (&self.reads, &self.hints, &self.mins) == (&o.reads, &o.hints, &o.mins)
+    }
+}
+impl Hash for Spec {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (Arc::as_ptr(&self.ctx), Arc::as_ptr(&self.digest), &self.reads, &self.hints, &self.mins).hash(h);
+    }
+}
+impl Spec {
+    /// The full names of its tables.
+    pub fn tables(&self) -> &[String] {
+        &self.reads.tables
+    }
+}
 
+/// Things that are often the same are kept once, as long as somebody has them.
+pub struct Same<T> {
+    all: DashMap<u64, Weak<T>>,
+    /// Look for those that nobody has any more when there are so many.
+    clean: AtomicUsize,
+}
+impl<T> Default for Same<T> {
+    fn default() -> Self {
+        Same { all: DashMap::new(), clean: AtomicUsize::new(1000) }
+    }
+}
+impl<T: PartialEq + Hash> Same<T> {
+    pub fn get(&self, x: T) -> Arc<T> {
+        let mut h = DefaultHasher::new();
+        x.hash(&mut h);
+        let new = match self.all.entry(h.finish()) {
+            dashmap::Entry::Occupied(mut e) => {
+                if let Some(old) = e.get().upgrade().filter(|o| **o == x) {
+                    return old;
+                }
+                let new = Arc::new(x);
+                e.insert(Arc::downgrade(&new));
+                new
+            }
+            dashmap::Entry::Vacant(v) => {
+                let new = Arc::new(x);
+                v.insert(Arc::downgrade(&new));
+                new
+            }
+        };
+        if self.all.len() > self.clean.load(Relaxed) {
+            self.all.retain(|_, w| w.strong_count() > 0);
+            self.clean.store(2 * self.all.len() + 1000, Relaxed);
+        }
+        new
+    }
+}
+
+/// A copy that uses only as much memory as it is long. What comes from the network is a part of a read buffer of
+/// 16 KB or more, and keeps all of it in memory.
+pub fn exact(b: &Bytes) -> Bytes {
+    Bytes::copy_from_slice(b)
+}
+
+/// The text of a query.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Query(Bytes),
     /// SQL text and the COM_STMT_EXECUTE payload after the statement id, with parameter types included.
@@ -59,24 +136,9 @@ pub enum Cmd {
     },
 }
 
-/// A copy that uses only as much memory as it is long. What comes from the network is a part of a read buffer of
-/// 16 KB or more, and keeps all of it in memory.
-pub fn exact(b: &Bytes) -> Bytes {
-    Bytes::copy_from_slice(b)
-}
-
-impl Cmd {
-    pub fn exact(&self) -> Cmd {
-        match self {
-            Cmd::Query(q) => Cmd::Query(exact(q)),
-            Cmd::Stmt { sql, exec } => Cmd::Stmt { sql: exact(sql), exec: exact(exec) },
-        }
-    }
-}
-
-/// What travels to the shared tier: a complete server response and its times.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Stored {
+/// When and how a result came to be.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Times {
     /// Start of the query that produced the result, ms since epoch. Age is counted from here.
     pub created: u64,
     pub expires: u64,
@@ -85,47 +147,91 @@ pub struct Stored {
     pub runtime_us: u64,
     /// When a client (not a refresh) last ran the query.
     pub client_run: u64,
+}
+
+/// What travels to the shared tier: a complete server response and its times.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Stored {
+    pub times: Times,
     /// Offsets of the two-byte server status in `wire`.
     pub status_at: Vec<u32>,
     /// See `Exec::load`.
     #[serde(skip)]
     pub load: f32,
-    /// Compressed if `Entry::packed`.
     #[serde(skip)]
     pub wire: Bytes,
 }
+impl std::ops::Deref for Stored {
+    type Target = Times;
+    fn deref(&self) -> &Times {
+        &self.times
+    }
+}
 
+/// A result in memory. There can be millions of them, most of them small: a test limits what each takes.
 pub struct Entry {
     pub key: Key,
-    pub s: Stored,
-    /// Length of the response before compression; 0 = not compressed.
-    raw: u32,
-    /// When this proxy got it.
-    since: u64,
-    /// Shared by the compressed and the uncompressed form.
-    pub hits: Arc<AtomicU32>,
-    /// `hits` when the quota of the tenant was enforced last.
-    seen: AtomicU32,
+    pub s: Times,
+    /// Changes of the data up to this number do not touch it.
+    pub checked: AtomicU64,
     pub spec: Arc<Spec>,
+    /// Its status offsets, the text of the query, and the response: one piece of memory instead of four.
+    data: Box<[u8]>,
     /// The shortest time that this query took lately, with the same values.
     pub best_us: u64,
-    /// Not touched by changes up to this number.
-    pub checked: AtomicU64,
-    /// To be refreshed before it expires, if popular.
-    pub wanted: AtomicBool,
-    /// This proxy ran the query ahead of time: count how often the result was used.
-    refreshed: AtomicBool,
-    /// Counted as part of the group's memory.
-    kept: AtomicBool,
-    /// Left the cache for a newer result, not to make room.
-    replaced: AtomicBool,
+    /// Set if there is a compressed and an uncompressed form: the uses of both.
+    both: OnceLock<Arc<AtomicU32>>,
+    hits: AtomicU32,
+    /// Hits when the quota of the tenant was enforced last.
+    seen: AtomicU32,
+    /// When this proxy got it, in ms after `created`.
+    since: u32,
+    /// Length of the response before compression; 0 = not compressed.
+    raw: u32,
+    pub load: f32,
+    /// Lengths in `data`. For a query without parameters, `exec` is `NO_EXEC`.
+    sql: u32,
+    exec: u32,
+    marks: u8,
+    flags: AtomicU8,
+}
+const NO_EXEC: u32 = u32::MAX;
+/// Memory for each result besides `data`, measured in a full cache: the entry 160, its places in the cache, in the list
+/// for refreshes and among those that had to leave 120.
+const EACH: usize = 280;
+
+/// To be refreshed before it expires, if popular.
+const WANTED: u8 = 1;
+/// This proxy ran the query ahead of time: count how often the result was used.
+const REFRESHED: u8 = 2;
+/// Counted as part of the group's memory.
+const KEPT: u8 = 4;
+/// Left the cache for a newer result, not to make room.
+const REPLACED: u8 = 8;
+
+impl Keyed for Entry {
+    fn key(&self) -> Key {
+        self.key
+    }
+    fn data(&self) -> &[u8] {
+        &self.data
+    }
+    fn move_data(&mut self) {
+        self.data = self.data.clone();
+    }
+}
+
+/// How much memory the allocator uses for so many bytes: it has four sizes between one power of two and the next.
+pub fn allocated(n: usize) -> usize {
+    if n <= 128 { n.next_multiple_of(16) } else { n.next_multiple_of(1 << ((n - 1).ilog2() - 2)) }
 }
 
 /// Every refreshed result ends here, whether it was replaced, evicted, flushed or expired.
 impl Drop for Entry {
     fn drop(&mut self) {
         let t = self.spec.ctx.stats.mine();
-        if *self.kept.get_mut() {
+        let (kept, refresh, hits) = (self.is(KEPT), self.is(REFRESHED), self.hits());
+        if kept {
             t.local_entries.fetch_sub(1, Relaxed);
             t.local_bytes.fetch_sub(self.weight(), Relaxed);
             let u = self.spec.ctx.tenant.u();
@@ -133,20 +239,19 @@ impl Drop for Entry {
             u.local_bytes.fetch_sub(self.weight(), Relaxed);
             if self.packed() {
                 t.local_packed.fetch_sub(1, Relaxed);
-                t.local_saved.fetch_sub((self.len() - self.s.wire.len()) as u64, Relaxed);
+                t.local_saved.fetch_sub((self.len() - self.kept_wire().len()) as u64, Relaxed);
             }
         }
-        let refresh = *self.refreshed.get_mut();
         // Not if it lives on in another form.
-        if *self.kept.get_mut() && Arc::strong_count(&self.hits) == 1 {
+        if kept && self.both.get().is_none_or(|b| Arc::strong_count(b) == 1) {
             self.spec.ctx.stats.trace.add(self.key, || crate::trace::Event::Ended {
                 key: self.key,
                 why: match () {
-                    _ if self.replaced.load(Relaxed) => "replaced",
+                    _ if self.is(REPLACED) => "replaced",
                     _ if self.s.expires <= now_ms() => "expired",
                     _ => "removed",
                 },
-                hits: self.hits.load(Relaxed),
+                hits,
                 refresh,
                 age_ms: now_ms().saturating_sub(self.s.created),
             });
@@ -154,7 +259,7 @@ impl Drop for Entry {
         if !refresh {
             return;
         }
-        let (c, hits, us) = (&self.spec.digest.c, self.hits.load(Relaxed) as u64, self.s.runtime_us);
+        let (c, hits, us) = (&self.spec.digest.c, hits as u64, self.s.runtime_us);
         if hits > 0 {
             inc(&t.refresh_used);
             inc(&c.refresh_used);
@@ -177,85 +282,134 @@ const STATUS_IN_TRANS_RO: u16 = 0x2000;
 pub const STATUS_SESSION: u16 = STATUS_IN_TRANS | STATUS_AUTOCOMMIT | STATUS_IN_TRANS_RO;
 
 impl Entry {
-    pub fn new(key: Key, s: Stored, spec: Arc<Spec>) -> Arc<Self> {
-        Self::make(key, s, spec, None)
+    pub fn new(key: Key, s: &Stored, spec: Arc<Spec>, cmd: &Cmd) -> Arc<Self> {
+        Self::make(key, s, spec, cmd, None)
     }
-    pub fn refreshed(key: Key, s: Stored, spec: Arc<Spec>, best_us: u64) -> Arc<Self> {
-        Self::make(key, s, spec, Some(best_us))
+    pub fn refreshed(key: Key, s: &Stored, spec: Arc<Spec>, cmd: &Cmd, best_us: u64) -> Arc<Self> {
+        Self::make(key, s, spec, cmd, Some(best_us))
     }
-    fn make(key: Key, mut s: Stored, spec: Arc<Spec>, refreshed: Option<u64>) -> Arc<Self> {
-        s.wire = exact(&s.wire);
-        s.status_at.shrink_to_fit();
+    fn make(key: Key, s: &Stored, spec: Arc<Spec>, cmd: &Cmd, refreshed: Option<u64>) -> Arc<Self> {
+        let (sql, exec) = match cmd {
+            Cmd::Query(q) => (q, None),
+            Cmd::Stmt { sql, exec } => (sql, Some(exec)),
+        };
+        let marks: Vec<u8> = s.status_at.iter().flat_map(|a| a.to_le_bytes()).collect();
+        // A copy: what comes from the network is a part of a read buffer of 16 KB or more, and keeps all of it in memory.
+        let data = [&marks[..], sql, exec.map_or(&[], |e| &e[..]), &s.wire].concat().into_boxed_slice();
         Arc::new(Entry {
             key,
+            s: s.times,
             checked: AtomicU64::new(s.pos),
-            best_us: refreshed.unwrap_or(s.runtime_us),
-            s,
-            raw: 0,
-            since: now_ms(),
-            hits: Default::default(),
-            seen: AtomicU32::new(0),
             spec,
-            wanted: AtomicBool::new(false),
-            refreshed: AtomicBool::new(refreshed.is_some()),
-            kept: AtomicBool::new(false),
-            replaced: AtomicBool::new(false),
+            data,
+            best_us: refreshed.unwrap_or(s.runtime_us),
+            both: OnceLock::new(),
+            hits: AtomicU32::new(0),
+            seen: AtomicU32::new(0),
+            since: now_ms().saturating_sub(s.created).try_into().unwrap_or(u32::MAX),
+            raw: 0,
+            load: s.load,
+            sql: sql.len() as u32,
+            exec: exec.map_or(NO_EXEC, |e| e.len() as u32),
+            // One result set has one or two.
+            marks: s.status_at.len().try_into().expect("a few"),
+            flags: AtomicU8::new(if refreshed.is_some() { REFRESHED } else { 0 }),
         })
     }
     /// The same result in another form, which takes its place.
-    pub fn with(&self, wire: Bytes, raw: u32) -> Arc<Self> {
+    pub fn with(&self, wire: &[u8], raw: u32) -> Arc<Self> {
+        let both = self.both.get_or_init(Default::default).clone();
+        // Only one of them counts as refreshed.
+        let flags = self.flags.fetch_and(!REFRESHED, Relaxed) & (WANTED | REFRESHED);
         Arc::new(Entry {
-            key: self.key,
-            s: Stored { wire, ..self.s.clone() },
+            data: [&self.data[..self.head()], wire].concat().into_boxed_slice(),
             raw,
-            since: self.since,
-            hits: self.hits.clone(),
+            both: OnceLock::from(both),
+            hits: AtomicU32::new(self.hits.load(Relaxed)),
             seen: AtomicU32::new(self.seen.load(Relaxed)),
-            spec: self.spec.clone(),
-            best_us: self.best_us,
             checked: AtomicU64::new(self.checked.load(Relaxed)),
-            wanted: AtomicBool::new(self.wanted.load(Relaxed)),
-            // Only one of them counts.
-            refreshed: AtomicBool::new(self.refreshed.swap(false, Relaxed)),
-            kept: AtomicBool::new(false),
-            replaced: AtomicBool::new(false),
+            flags: AtomicU8::new(flags),
+            spec: self.spec.clone(),
+            ..*self
         })
     }
+    fn is(&self, flag: u8) -> bool {
+        self.flags.load(Relaxed) & flag != 0
+    }
+    /// Returns what it was.
+    fn set(&self, flag: u8, on: bool) -> bool {
+        let old = if on { self.flags.fetch_or(flag, Relaxed) } else { self.flags.fetch_and(!flag, Relaxed) };
+        old & flag != 0
+    }
     pub fn is_refresh(&self) -> bool {
-        self.refreshed.load(Relaxed)
+        self.is(REFRESHED)
+    }
+    pub fn wanted(&self) -> bool {
+        self.is(WANTED)
+    }
+    pub fn want(&self, on: bool) {
+        self.set(WANTED, on);
+    }
+    /// It was used.
+    pub fn hit(&self) {
+        self.both.get().map_or(&self.hits, |b| b).fetch_add(1, Relaxed);
+    }
+    pub fn hits(&self) -> u32 {
+        self.hits.load(Relaxed) + self.both.get().map_or(0, |b| b.load(Relaxed))
     }
     pub fn packed(&self) -> bool {
         self.raw > 0
     }
+    /// What is in `data` before the response.
+    fn head(&self) -> usize {
+        let exec = if self.exec == NO_EXEC { 0 } else { self.exec as usize };
+        4 * self.marks as usize + self.sql as usize + exec
+    }
+    /// The response as it is in memory, maybe compressed.
+    fn kept_wire(&self) -> &[u8] {
+        &self.data[self.head()..]
+    }
+    /// To run it again.
+    pub fn cmd(&self) -> Cmd {
+        let (sql, rest) = self.data[4 * self.marks as usize..].split_at(self.sql as usize);
+        let sql = Bytes::copy_from_slice(sql);
+        match self.exec {
+            NO_EXEC => Cmd::Query(sql),
+            n => Cmd::Stmt { sql, exec: Bytes::copy_from_slice(&rest[..n as usize]) },
+        }
+    }
     /// Length of the response.
     pub fn len(&self) -> usize {
-        if self.packed() { self.raw as usize } else { self.s.wire.len() }
+        if self.packed() { self.raw as usize } else { self.kept_wire().len() }
     }
     /// The response as it came from the server.
-    pub fn plain(&self) -> Bytes {
+    pub fn plain(&self) -> Cow<'_, [u8]> {
         if !self.packed() {
-            return self.s.wire.clone();
+            return self.kept_wire().into();
         }
         let start = std::time::Instant::now();
-        let b = crate::pack::unpack(&self.s.wire, self.len());
+        let b = crate::pack::unpack(self.kept_wire(), self.len());
         let t = self.spec.ctx.stats.mine();
         inc(&t.unpacked);
         add(&t.unpack_ns, start.elapsed().as_nanos() as u64);
         b.into()
     }
+    fn age_here(&self) -> u64 {
+        now_ms().saturating_sub(self.s.created + self.since as u64)
+    }
     /// At least this many times per second, on average.
     pub fn used_often(&self, per_second: f64) -> bool {
-        let n = self.hits.load(Relaxed) as f64;
+        let n = self.hits() as f64;
         // Not at once: with a single use after a millisecond, the average would say little.
-        n >= per_second.max(2.0) && n * 1000.0 >= per_second * now_ms().saturating_sub(self.since) as f64
+        n >= per_second.max(2.0) && n * 1000.0 >= per_second * self.age_here() as f64
     }
     /// How often it is asked for. Since it came, but for at least a second, since a short time says little.
     pub fn per_second(&self) -> f64 {
-        self.hits.load(Relaxed) as f64 * 1000.0 / now_ms().saturating_sub(self.since).max(1000) as f64
+        self.hits() as f64 * 1000.0 / self.age_here().max(1000) as f64
     }
     /// About to go into the local tier.
     fn keep(&self) {
-        if !self.kept.swap(true, Relaxed) {
+        if !self.set(KEPT, true) {
             let t = self.spec.ctx.stats.mine();
             inc(&t.local_entries);
             add(&t.local_bytes, self.weight());
@@ -264,44 +418,35 @@ impl Entry {
             add(&u.local_bytes, self.weight());
             if self.packed() {
                 inc(&t.local_packed);
-                add(&t.local_saved, (self.len() - self.s.wire.len()) as u64);
+                add(&t.local_saved, (self.len() - self.kept_wire().len()) as u64);
             }
         }
     }
     pub fn used_since_last_look(&self) -> bool {
-        let h = self.hits.load(Relaxed);
+        let h = self.hits();
         self.seen.swap(h, Relaxed) != h
     }
     pub fn weight(&self) -> u64 {
-        // Measured: the entry, its spec, the refresh list and the allocator take about 1100 bytes besides the payload.
-        self.s.wire.len() as u64
-            + 1100
-            + match &self.spec.cmd {
-                Cmd::Query(q) => q.len() as u64,
-                Cmd::Stmt { sql, exec } => (sql.len() + exec.len()) as u64,
-            }
+        (allocated(self.data.len()) + EACH) as u64
     }
 
     pub fn flushed(&self, p: &Policy) -> bool {
-        p.flushed_at(&self.spec.digest.id_text, &self.spec.tables) >= self.s.created
+        p.flushed_at(&self.spec.digest.id_text, self.spec.tables()) >= self.s.created
     }
 
     /// The response with the transaction flags of the receiving session.
-    pub fn wire_for(&self, status: u16) -> Bytes {
+    pub fn wire_for(&self, status: u16) -> Cow<'_, [u8]> {
         let want = status & STATUS_SESSION;
-        let wire = self.plain();
-        let get = |at: u32| u16::from_le_bytes([wire[at as usize], wire[at as usize + 1]]);
-        if self.s.status_at.iter().all(|&at| get(at) & STATUS_SESSION == want) {
-            return wire;
+        let mut wire = self.plain();
+        for at in self.data[..4 * self.marks as usize].as_chunks().0 {
+            let at = u32::from_le_bytes(*at) as usize;
+            let v = u16::from_le_bytes([wire[at], wire[at + 1]]);
+            if v & STATUS_SESSION != want {
+                let v = (v & !STATUS_SESSION) | want;
+                wire.to_mut()[at..at + 2].copy_from_slice(&v.to_le_bytes());
+            }
         }
-        // Without a copy if nobody else has it, as after decompression.
-        let mut b = BytesMut::from(wire);
-        for &at in &self.s.status_at {
-            let v = u16::from_le_bytes([b[at as usize], b[at as usize + 1]]);
-            let v = (v & !STATUS_SESSION) | want;
-            b[at as usize..at as usize + 2].copy_from_slice(&v.to_le_bytes());
-        }
-        b.freeze()
+        wire
     }
 }
 
@@ -324,7 +469,7 @@ impl Evictions {
         (key >> 96) as u64
     }
     fn note(&self, e: &Entry) {
-        if e.s.expires > now_ms() && !e.replaced.load(Relaxed) {
+        if e.s.expires > now_ms() && !e.is(REPLACED) {
             inc(&e.spec.ctx.stats.mine().evicted);
             inc(&e.spec.ctx.tenant.u().evicted);
             self.slot(e.key).store(Self::tag(e.key) << 32 | (e.s.expires / 1000) & 0xffff_ffff, Relaxed);
@@ -390,9 +535,9 @@ impl Local {
         }
         let new = Arc::new(Room::new(size, parts));
         self.map.store(new.clone());
-        for (k, e) in old.all().into_iter().filter(|(k, _)| new.peek(k).is_none()) {
+        for e in old.all().into_iter().filter(|e| new.peek(&e.key).is_none()) {
             let (weight, cost) = (e.weight(), e.s.runtime_us);
-            new.insert(k, e, weight, cost).evicted.iter().for_each(|e| self.evictions.note(e));
+            new.insert(e, weight, cost).evicted.iter().for_each(|e| self.evictions.note(e));
         }
     }
     pub fn get(&self, key: &Key) -> Option<Arc<Entry>> {
@@ -402,13 +547,23 @@ impl Local {
         self.map.load().peek(key)
     }
     pub fn all(&self) -> Vec<Arc<Entry>> {
-        self.map.load().all().into_iter().map(|(_, e)| e).collect()
+        self.map.load().all()
+    }
+    /// What lists of results keep instead of a key.
+    pub fn hash(e: &Entry) -> u64 {
+        mix(e.key)
+    }
+    pub fn peek_hash(&self, hash: u64, is: impl Fn(&Entry) -> bool) -> Option<Arc<Entry>> {
+        self.map.load().peek_hash(hash, is)
     }
     pub fn retain(&self, f: impl Fn(&Entry) -> bool) {
         self.map.load().retain(f);
     }
     pub fn remove(&self, key: &Key, created: u64) -> Option<Arc<Entry>> {
         self.map.load().remove_if(key, |x| x.s.created == created)
+    }
+    pub fn compact(&self, sparse: impl Fn(&[*const u8]) -> Vec<bool>) -> usize {
+        self.map.load().compact(sparse)
     }
     /// See whether more than this part is in use.
     pub fn measure(&self, part: f64) {
@@ -429,9 +584,9 @@ impl Local {
     /// `cost`: what it takes to get it again, in microseconds.
     pub fn insert(&self, e: &Arc<Entry>, cost: u64) {
         e.keep();
-        let gone = self.map.load().insert(e.key, e.clone(), e.weight(), cost);
+        let gone = self.map.load().insert(e.clone(), e.weight(), cost);
         if let Some(old) = gone.replaced {
-            old.replaced.store(true, Relaxed);
+            old.set(REPLACED, true);
         }
         gone.evicted.iter().for_each(|e| self.evictions.note(e));
         e.spec.ctx.tenant.trim(self, e);
@@ -542,6 +697,24 @@ mod tests {
         assert_eq!(Local::new(1 << 20, 4 << 20).map.load().parts(), 1);
     }
 
+    /// A cache of small results is mostly made of this. Think twice before a field is added.
+    #[test]
+    fn entries_are_small() {
+        assert_eq!(size_of::<Entry>() + 2 * size_of::<usize>(), 160);
+        for (n, m) in [(0, 0), (1, 16), (128, 128), (129, 160), (160, 160), (161, 192), (257, 320), (5000, 5120)] {
+            assert_eq!(allocated(n), m);
+        }
+    }
+
+    #[test]
+    fn what_is_the_same_is_kept_once() {
+        let s = Same::default();
+        let a = s.get("a".to_string());
+        assert!(Arc::ptr_eq(&a, &s.get("a".to_string())) && !Arc::ptr_eq(&a, &s.get("b".to_string())));
+        (0..5000).for_each(|i| drop(s.get(i.to_string())));
+        assert!(s.all.len() <= 2000 && Arc::ptr_eq(&a, &s.get("a".to_string())), "{}", s.all.len());
+    }
+
     #[test]
     fn memory_and_evictions_are_counted() {
         let reg = crate::stats::Registry::new(0);
@@ -561,9 +734,7 @@ mod tests {
         let digest = reg.digest(&sql, &crate::sql::scan(&sql, false));
         let spec = Arc::new(Spec {
             ctx: Arc::new(ctx),
-            cmd: Cmd::Query(sql),
-            digest,
-            tables: vec![].into(),
+            digest: digest.clone(),
             reads: Default::default(),
             hints: Hints::default(),
             mins: Mins { each: Arc::new([]), least: 0, unknown: false },
@@ -571,17 +742,30 @@ mod tests {
         let l = Local::new(1 << 20, 100 << 10);
         let put = |k: u128| {
             let s = Stored {
-                pos: 0,
-                created: now_ms(),
-                expires: now_ms() + 60_000,
+                times: Times { created: now_ms(), expires: now_ms() + 60_000, runtime_us: 1, ..Default::default() },
                 wire: vec![0; 10_000].into(),
-                runtime_us: 1,
-                client_run: now_ms(),
                 status_at: vec![],
                 load: 0.0,
             };
-            l.insert(&Entry::new(k, s, spec.clone()), 1);
+            l.insert(&Entry::new(k, &s, spec.clone(), &Cmd::Query(sql.clone())), 1);
         };
+        // All parts of an entry come back, also in its other form. Both count the uses together.
+        for cmd in [Cmd::Query(sql.clone()), Cmd::Stmt { sql: sql.clone(), exec: Bytes::from_static(b"xyz") }] {
+            let times = Times { created: now_ms(), expires: now_ms() + 60_000, ..Default::default() };
+            let s = Stored { times, status_at: vec![3, 5], load: 0.5, wire: Bytes::from_static(b"abc\x02\0\x03\0def") };
+            let e = Entry::new(9, &s, spec.clone(), &cmd);
+            e.hit();
+            let p = e.with(&lz4_flex::compress_prepend_size(&s.wire), s.wire.len() as u32);
+            [&e, &p, &p].iter().for_each(|e| e.hit());
+            for e in [&e, &p, &p.with(&p.plain(), 0)] {
+                assert_eq!(
+                    (e.cmd(), &e.plain()[..], e.len(), e.hits(), e.load),
+                    (cmd.clone(), &s.wire[..], 10, 4, 0.5)
+                );
+                assert_eq!(&e.wire_for(STATUS_AUTOCOMMIT)[..], b"abc\x02\0\x02\0def");
+                assert_eq!(&e.wire_for(0)[..], b"abc\0\0\0\0def");
+            }
+        }
         // A newer result in place of an older one is no lack of space.
         (0..5).for_each(|_| put(1));
         let t = stats.totals();

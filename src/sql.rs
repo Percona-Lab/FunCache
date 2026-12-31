@@ -131,7 +131,7 @@ pub fn session_value(sql: &[u8], val: &[Tok]) -> Option<Directive> {
 }
 
 /// The hints for a query: those in its comment, and those that the session has set.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
 pub struct Hints {
     pub comment: Option<Directive>,
     pub session: Option<Directive>,

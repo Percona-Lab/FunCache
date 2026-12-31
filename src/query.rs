@@ -1,7 +1,7 @@
 //! The life of a query that may come from the cache, whatever the protocol of the client.
 
 use crate::app::{Acquired, App, Handle};
-use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, wait};
+use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, Times, wait};
 use crate::dbload::{Held, Late, Waited};
 use crate::invalidate::Old;
 use crate::limiter::Work;
@@ -693,7 +693,7 @@ async fn direct<P: Protocol>(s: &mut P, f: &Bytes, key: Key, d: &Digest, since: 
 }
 
 async fn reply<P: Protocol>(s: &mut P, e: &Entry, source: Source) -> Result<()> {
-    e.hits.fetch_add(1, Relaxed);
+    e.hit();
     let d = &e.spec.digest;
     let q = s.q();
     q.served(d, source, e.len(), e.s.runtime_us);
@@ -714,7 +714,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
     // Inside a transaction the result may come from an old snapshot, which must not be given to others.
     let may_fill = !s.q().open;
     // The rules may allow a shorter age now than when the result was stored.
-    let young = |x: &Stored| x.expires.min(x.created + grant.ttl_ms) > now_ms() && x.created > floor;
+    let young = |x: &Times| x.expires.min(x.created + grant.ttl_ms) > now_ms() && x.created > floor;
     // Found, but the data has changed since.
     let (changes, tables, mins) = (&app.changes, &r.plan.reads.tables, &r.plan.mins);
     let me = s.q().user.clone();
@@ -785,11 +785,9 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             flight.finish(Outcome::Done(e.clone()));
             return reply(s, &e, Source::Local).await;
         }
-        let spec = Arc::new(Spec {
+        let spec = app.specs.get(Spec {
             ctx: s.about(),
-            cmd: r.cmd.exact(),
             digest: r.digest.clone(),
-            tables: tables.clone(),
             reads: r.plan.reads.clone(),
             hints: Hints { comment: r.directive, session: s.q().hint },
             mins: r.plan.mins.clone(),
@@ -801,7 +799,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         let good = |x: &Stored| young(x) && current(changes.check(x, &me, tables, mins));
         let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
             Acquired::Hit(x) => {
-                let e = Entry::new(r.key, x, spec);
+                let e = Entry::new(r.key, &x, spec, &r.cmd);
                 insert(&app, e.clone(), grant.prefetch);
                 flight.finish(Outcome::Done(e.clone()));
                 add(&app.reg.t().early_shared, early as u64);
@@ -853,11 +851,11 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
                 _ if !same_rights => flight.finish(Outcome::Abandoned),
                 (Some(x), ..) => {
                     r.digest.not_cacheable.store(0, Relaxed);
-                    let e = Entry::new(r.key, x, spec);
+                    let e = Entry::new(r.key, &x, spec, &r.cmd);
                     insert(&app, e.clone(), grant.prefetch);
                     flight.finish(Outcome::Done(e.clone()));
                     if let Some(l) = lease {
-                        l.store(e.s.clone(), e.spec.clone());
+                        l.store(x, e.spec.clone());
                     }
                 }
                 // Too long for this user, and nobody else can wait for it: the others would run into the same limit.

@@ -435,11 +435,11 @@ impl Session {
                                 self.calm = false;
                                 self.limit_time(self.q.app.db_timeout(&self.q.seat.0)).await?;
                                 // A simple query makes the server forget the unnamed statement.
-                                if let (Cmd::Query(_), Some(s)) = (&job.spec.cmd, self.stmts.get_mut(&b""[..])) {
+                                if let (Cmd::Query(_), Some(s)) = (&job.cmd, self.stmts.get_mut(&b""[..])) {
                                     s.sent = false;
                                 }
                                 let max = self.q.app.cfg.cache.max_result.0 as usize;
-                                let mut x = rerun(&mut self.back, &job.spec, max).await?;
+                                let mut x = rerun(&mut self.back, &job.cmd, max).await?;
                                 x.behind_ms = behind;
                                 let _ = job.reply.send(x);
                                 self.calm = true;
@@ -1305,7 +1305,7 @@ impl Protocol for Session {
             let said = ["client_encoding", "DateStyle", "IntervalStyle", "TimeZone"];
             let said = said.iter().filter_map(|k| Some(set(k, self.reported.get(*k)?)));
             let path = self.path().filter(|p| !p.is_empty()).map(|p| set("search_path", &all(p)));
-            Arc::new(Ctx {
+            self.q.app.ctxs.get(Ctx {
                 id: self.q.ctx,
                 user: self.q.user.clone(),
                 db: self.q.db.clone(),

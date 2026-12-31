@@ -6,7 +6,6 @@ use crate::cache::Entry;
 use crate::config::{self, Compress, PackMethod};
 use crate::sharing::Avg;
 use crate::stats::{add, inc, now_ms};
-use bytes::Bytes;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -41,7 +40,7 @@ impl Shrink {
 }
 
 /// The compressed form if it saves enough.
-fn pack(s: &Shrink, wire: &Bytes, c: &config::Cache) -> Option<Bytes> {
+fn pack(s: &Shrink, wire: &[u8], c: &config::Cache) -> Option<Vec<u8>> {
     if !s.promising(c.compress_min_saving, c.compress_retry) {
         return None;
     }
@@ -55,11 +54,11 @@ fn pack(s: &Shrink, wire: &Bytes, c: &config::Cache) -> Option<Bytes> {
         })?,
     };
     s.learn(wire.len(), p.len());
-    (p.len() as f64 <= wire.len() as f64 * (1.0 - c.compress_min_saving)).then(|| Bytes::copy_from_slice(&p))
+    (p.len() as f64 <= wire.len() as f64 * (1.0 - c.compress_min_saving)).then_some(p)
 }
 
 /// `len`: the length before compression.
-pub fn unpack(b: &Bytes, len: usize) -> Vec<u8> {
+pub fn unpack(b: &[u8], len: usize) -> Vec<u8> {
     if b.starts_with(&ZSTD) {
         return UNPACK.with_borrow_mut(|z| {
             let z = z.get_or_insert_with(|| zstd::bulk::Decompressor::new().expect("memory for zstd"));
@@ -72,7 +71,11 @@ pub fn unpack(b: &Bytes, len: usize) -> Vec<u8> {
 /// The form in which a result goes into the local cache.
 pub fn for_local(app: &App, e: &Arc<Entry>) -> Arc<Entry> {
     let c = &app.cfg.cache;
-    if c.compress == Compress::Off || e.packed() || e.len() < c.compress_min_size.0 as usize {
+    if c.compress == Compress::Off
+        || e.packed()
+        || e.len() < c.compress_min_size.0 as usize
+        || e.len() > u32::MAX as usize
+    {
         return e.clone();
     }
     if c.compress == Compress::Auto {
@@ -83,9 +86,9 @@ pub fn for_local(app: &App, e: &Arc<Entry>) -> Arc<Entry> {
         }
     }
     let start = Instant::now();
-    let p = pack(&e.spec.digest.shrink, &e.s.wire, c);
+    let p = pack(&e.spec.digest.shrink, &e.plain(), c);
     add(&e.spec.ctx.stats.mine().pack_us, start.elapsed().as_micros() as u64);
-    p.map_or_else(|| e.clone(), |p| e.with(p, e.len() as u32))
+    p.map_or_else(|| e.clone(), |p| e.with(&p, e.len() as u32))
 }
 
 /// A compressed result that turns out to be used often is put back uncompressed.
@@ -94,7 +97,7 @@ pub fn used(app: &App, e: Arc<Entry>) -> Arc<Entry> {
     if !e.packed() || c.compress != Compress::Auto || !e.used_often(c.compress_max_hits) || e.s.expires <= now_ms() {
         return e;
     }
-    let new = e.with(e.plain(), 0);
+    let new = e.with(&e.plain(), 0);
     inc(&e.spec.ctx.stats.mine().unpacked_for_good);
     app.local().insert(&new, app.cost_us(&new));
     new
@@ -103,6 +106,7 @@ pub fn used(app: &App, e: Arc<Entry>) -> Arc<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     #[test]
     fn learns_what_compresses() {

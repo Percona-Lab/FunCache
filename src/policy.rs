@@ -199,7 +199,7 @@ pub struct Grant {
 }
 
 /// From which age on a result is given up when its tables change.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Mins {
     /// For each table of the query.
     pub each: Arc<[u64]>,
@@ -227,7 +227,7 @@ pub fn qualify(table: &str, db: &str) -> String {
 }
 
 /// What a query reads, as far as it is known.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct Reads {
     /// Full names, in lower case: `db.table`, for PostgreSQL `db.schema.table`.
     pub tables: Arc<[String]>,

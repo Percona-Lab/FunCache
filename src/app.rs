@@ -1,7 +1,7 @@
 //! State shared by all connections of one proxy process.
 
 use crate::cache::fdb::Fdb;
-use crate::cache::{Key, Local, Spec, Stored};
+use crate::cache::{Cmd, Ctx, Key, Local, Same, Spec, Stored};
 use crate::config::Config;
 use crate::config::Quota;
 use crate::dbload::DbLimits;
@@ -35,6 +35,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 /// A refresh handed to an idle client session.
 pub struct Job {
     pub spec: Arc<Spec>,
+    pub cmd: Cmd,
     pub reply: oneshot::Sender<Exec>,
 }
 
@@ -173,6 +174,9 @@ pub struct App {
     pub functions: Arc<crate::pgsql::names::Functions>,
     pub sched: Scheduler,
     pub refreshes: crate::prefetch::Queue,
+    /// What many results have in common.
+    pub ctxs: Same<Ctx>,
+    pub specs: Same<Spec>,
     /// Sessions that can run refreshes, by session state.
     pub sessions: DashMap<u128, HashMap<u64, Arc<Handle>>>,
     /// By the connection ids given to clients.
@@ -230,6 +234,8 @@ impl App {
             functions: Default::default(),
             sched: Default::default(),
             refreshes: crate::prefetch::Queue::new(&cfg.prefetch),
+            ctxs: Same::default(),
+            specs: Same::default(),
             sessions: DashMap::new(),
             conn_ids: DashMap::new(),
             state_answers: AtomicBool::new(true),

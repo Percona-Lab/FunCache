@@ -168,13 +168,17 @@ pub fn decode(b: &Bytes) -> Result<(Stored, String)> {
     let (h, body) = postcard::take_from_bytes::<Head>(b).context("a result that cannot be read")?;
     let mut s = h.s;
     s.wire = if h.lz4 { lz4_flex::decompress_size_prepended(body)?.into() } else { b.slice_ref(body) };
-    ensure!(s.status_at.iter().all(|&a| a as usize + 2 <= s.wire.len()), "a result that is too short");
+    ensure!(
+        s.status_at.len() < 256 && s.status_at.iter().all(|&a| a as usize + 2 <= s.wire.len()),
+        "a result that is too short"
+    );
     Ok((s, h.user))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::Times;
 
     #[tokio::test]
     async fn frames() {
@@ -205,11 +209,7 @@ mod tests {
         for (len, end) in [(10, 0u8), (5_000, 0), (5_000, 1)] {
             let wire: Vec<u8> = (0..len).map(|i: usize| if end == 0 { 1 } else { ((i * i * 31) >> 3) as u8 }).collect();
             let s = Stored {
-                created: 5,
-                expires: 9,
-                pos: 7,
-                runtime_us: 3,
-                client_run: 4,
+                times: Times { created: 5, expires: 9, pos: 7, runtime_us: 3, client_run: 4 },
                 status_at: vec![2],
                 load: 0.0,
                 wire: wire.clone().into(),

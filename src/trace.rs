@@ -325,7 +325,7 @@ pub fn stored(e: &Entry, refresh: bool) {
     e.spec.ctx.stats.trace.add(e.key, || Event::Stored {
         key: e.key,
         digest: e.spec.digest.clone(),
-        tables: e.spec.tables.clone(),
+        tables: e.spec.reads.tables.clone(),
         refresh,
         ttl_ms: e.s.expires.saturating_sub(e.s.created),
         min_ttl: e.spec.mins.least,

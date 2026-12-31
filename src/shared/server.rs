@@ -134,10 +134,10 @@ impl Mover {
             let look = move || {
                 let mut newest = version;
                 let mut away = vec![];
-                for (key, i) in me.store.since(version) {
+                for i in me.store.since(version) {
                     newest = newest.max(i.version);
-                    if let Some(r) = me.others.route(key, 0).filter(|r| r.owner.record.address != me.me) {
-                        away.push((key, i, r.owner));
+                    if let Some(r) = me.others.route(i.key, 0).filter(|r| r.owner.record.address != me.me) {
+                        away.push((i, r.owner));
                     }
                 }
                 (newest, away)
@@ -146,10 +146,10 @@ impl Mover {
             quiet = if away.is_empty() { quiet + 1 } else { 0 };
             version = newest;
             let all = away.len();
-            let put = async |(key, i, to): (Key, Arc<Item>, Arc<Peer>)| {
+            let put = async |(i, to): (Arc<Item>, Arc<Peer>)| {
                 let times = (i.created, i.expires);
-                let r = to.put(key, &i.owner.group, &i.owner.user, times, i.data.clone()).await;
-                r.is_ok().then_some((key, i.version))
+                let r = to.put(i.key, &i.owner.group, &i.owner.user, times, i.data.clone()).await;
+                r.is_ok().then_some((i.key, i.version))
             };
             let done: Vec<_> =
                 futures_util::stream::iter(away).map(put).buffer_unordered(64).filter_map(async |x| x).collect().await;

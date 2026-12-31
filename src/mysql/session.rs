@@ -453,7 +453,7 @@ impl Session {
                     if let Some(behind) = self.q.behind_ms().filter(|_| job.spec.ctx.id == self.q.ctx && idle) {
                         // On error the connection is in an unknown state, so the session ends.
                         self.back.limit_time(self.q.app.db_timeout(&self.q.seat.0)).await?;
-                        let mut x = rerun(&mut self.back, &job.spec, self.q.app.cfg.cache.max_result.0 as usize).await?;
+                        let mut x = rerun(&mut self.back, &job.spec, &job.cmd, self.q.app.cfg.cache.max_result.0 as usize).await?;
                         x.behind_ms = behind;
                         let _ = job.reply.send(x);
                     }
@@ -889,7 +889,7 @@ impl Protocol for Session {
     }
     fn about(&mut self) -> Arc<Ctx> {
         let new = || {
-            Arc::new(Ctx {
+            self.q.app.ctxs.get(Ctx {
                 id: self.q.ctx,
                 user: self.login.user.clone(),
                 db: self.q.db.clone(),

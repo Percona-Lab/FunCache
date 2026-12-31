@@ -3,7 +3,7 @@
 //! A result belongs to the user whose query produced it, also if others may use it.
 
 use crate::cache::fdb::Fdb;
-use crate::cache::{Entry, Key, Local};
+use crate::cache::{Entry, Local};
 use crate::config::{Config, Quota};
 use crate::dbload::{DEMAND, DbLimits};
 use crate::limiter::{Limiter, Rate};
@@ -69,7 +69,7 @@ pub struct Tenant {
     /// Request units.
     pub recent: Recent,
     /// What it has in the local tier, oldest first; may contain results that are gone. Only with a quota.
-    held: Mutex<VecDeque<(Key, u64)>>,
+    held: Mutex<VecDeque<(u64, u64)>>,
 }
 
 impl Tenant {
@@ -101,7 +101,7 @@ impl Tenant {
     pub fn trim(&self, local: &Local, new: &Entry) {
         let Some(max) = self.quota.load().local_size else { return };
         let mut held = self.held.lock();
-        held.push_back((new.key, new.s.created));
+        held.push_back((Local::hash(new), new.s.created));
         self.shrink(local, max.0, &mut held);
     }
     /// Is more than this part of its own limit in use?
@@ -109,21 +109,22 @@ impl Tenant {
         let max = self.quota.load().local_size;
         max.is_some_and(|m| self.usage().local_bytes as f64 > m.0 as f64 * part)
     }
-    fn shrink(&self, local: &Local, max: u64, held: &mut VecDeque<(Key, u64)>) {
+    fn shrink(&self, local: &Local, max: u64, held: &mut VecDeque<(u64, u64)>) {
         let mut now = self.usage();
         if held.len() as u64 > 2 * now.local_entries + 100 {
-            held.retain(|(k, c)| local.peek(k).is_some_and(|e| e.s.created == *c));
+            held.retain(|(k, c)| local.peek_hash(*k, |e| e.s.created == *c).is_some());
         }
         // Everyone gets one more chance if it was used since the last look.
         let mut chances = held.len();
         while now.local_bytes > max {
-            let Some((key, created)) = held.pop_front() else { break };
-            let Some(e) = local.peek(&key).filter(|e| e.s.created == created) else { continue };
+            let Some((hash, created)) = held.pop_front() else { break };
+            let Some(e) = local.peek_hash(hash, |e| e.s.created == created) else { continue };
             if chances > 0 && e.used_since_last_look() {
                 chances -= 1;
-                held.push_back((key, created));
+                held.push_back((hash, created));
                 continue;
             }
+            let key = e.key;
             drop(e);
             local.make_room(&key, created);
             now = self.usage();
@@ -140,7 +141,8 @@ impl Tenant {
         if old.local_size.is_none() {
             // Nobody kept a list until now.
             let mine = |e: &Arc<Entry>| std::ptr::eq(&*e.spec.ctx.tenant, self);
-            let mut all: Vec<_> = local.all().iter().filter(|e| mine(e)).map(|e| (e.key, e.s.created)).collect();
+            let mut all: Vec<_> =
+                local.all().iter().filter(|e| mine(e)).map(|e| (Local::hash(e), e.s.created)).collect();
             all.sort_by_key(|x| x.1);
             *held = all.into();
         }

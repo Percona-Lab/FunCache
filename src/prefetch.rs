@@ -1,7 +1,7 @@
 //! Refreshes popular results shortly before they expire, so nobody has to wait for them.
 
 use crate::app::{Acquired, App, Job, Msg};
-use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
+use crate::cache::{Cmd, Entry, Join, Key, Local, Outcome, Spec, Stored, Times};
 use crate::config::Compress;
 use crate::limiter::Work;
 use crate::mysql::backend::{BackConn, Exec, replay, rerun, reset};
@@ -20,18 +20,25 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct Scheduler(Mutex<BTreeSet<Item>>);
 
-/// (tick, when the result was created, key)
-type Item = (u64, u64, Key);
+/// 16 bytes for each result: the tick and the last bits of the time when the result was created, and the hash of its key.
+type Item = (u64, u64);
+const CREATED: u32 = 24;
+fn item(tick: u64, e: &Entry) -> Item {
+    (tick << CREATED | e.s.created & ((1 << CREATED) - 1), Local::hash(e))
+}
+fn find(local: &Local, i: &Item) -> Option<Arc<Entry>> {
+    local.peek_hash(i.1, |e| (e.s.created ^ i.0) & ((1 << CREATED) - 1) == 0)
+}
 
 const TICK_MS: u64 = 5;
 
 impl Scheduler {
     fn at(&self, when: u64, e: &Entry) {
-        self.0.lock().insert((when / TICK_MS + 1, e.s.created, e.key));
+        self.0.lock().insert(item(when / TICK_MS + 1, e));
     }
     fn due(&self, now: u64) -> BTreeSet<Item> {
         let mut m = self.0.lock();
-        let later = m.split_off(&(now / TICK_MS + 1, 0, 0));
+        let later = m.split_off(&((now / TICK_MS + 1) << CREATED, 0));
         std::mem::replace(&mut *m, later)
     }
     pub fn len(&self) -> usize {
@@ -39,12 +46,13 @@ impl Scheduler {
     }
     /// Forget results that were evicted. Without this, those with a long TTL would pile up here.
     fn clean(&self, keep: impl Fn(&Item) -> bool) {
-        // Not under the lock, which every new result needs.
+        // Not under the lock, which every new result needs. Made at once, the tree has no gaps.
         let old = std::mem::take(&mut *self.0.lock());
-        let old: Vec<Item> = old.into_iter().filter(keep).collect();
-        for part in old.chunks(1000) {
-            self.0.lock().extend(part);
-        }
+        let mut kept: BTreeSet<Item> = old.into_iter().filter(keep).collect();
+        let mut now = self.0.lock();
+        // Few came meanwhile.
+        kept.append(&mut now);
+        *now = kept;
     }
 }
 
@@ -150,8 +158,8 @@ impl Queue {
         let (us, last, best) = (x.us, before.s.runtime_us, before.best_us);
         self.took.add(us as f64 + NOISE, 32.0);
         self.best.add(best as f64 + NOISE, 32.0);
-        if x.load > 0.0 && before.s.load > 0.0 {
-            let more = (x.load as f64 / before.s.load as f64).ln();
+        if x.load > 0.0 && before.load > 0.0 {
+            let more = (x.load as f64 / before.load as f64).ln();
             let longer = ((us as f64 + NOISE) / (last as f64 + NOISE)).ln();
             self.more.add(more * more, 64.0);
             self.longer.add(more * longer, 64.0);
@@ -202,7 +210,7 @@ impl Queue {
 
 /// How long before expiry the refresh starts: enough for a few runs of the query, at most half the TTL.
 /// Not earlier when many are waiting: each result would be refreshed more often, and even more would wait.
-fn lead(s: &Stored) -> u64 {
+fn lead(s: &Times) -> u64 {
     let ttl = s.expires.saturating_sub(s.created);
     (ttl / 10).max(3 * s.runtime_us / 1000 + 10).min(ttl / 2)
 }
@@ -217,7 +225,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     let at = if want { (e.s.expires - lead(&e.s)).max(now) } else { e.s.expires };
     // If the data has changed by then, the result ends at the minimum TTL: refresh it for that.
     let at = if want { min_end(app, &e).map_or(at, |m| m.min(at).max(now)) } else { at };
-    e.wanted.store(want, Relaxed);
+    e.want(want);
     app.sched.at(at, &e);
     crate::trace::stored(&e, e.is_refresh());
     app.local().insert(&crate::pack::for_local(app, &e), app.cost_us(&e));
@@ -242,28 +250,30 @@ pub async fn run(app: Arc<App>) {
         if app.cfg.cache.compress == Compress::Auto {
             app.local().measure(app.cfg.cache.compress_when_full);
         }
-        if app.sched.len() > 2 * app.reg.stripes.totals().local_entries as usize + 1000 {
-            app.sched.clean(|(_, created, key)| app.local().peek(key).is_some_and(|e| e.s.created == *created));
+        if app.sched.len() > app.reg.stripes.totals().local_entries as usize * 5 / 4 + 1000 {
+            app.sched.clean(|i| find(&app.local(), i).is_some());
         }
-        for (_, created, key) in app.sched.due(now) {
+        for i in app.sched.due(now) {
             // Not found: evicted, so not popular enough. Different: already replaced by a newer result.
-            let Some(e) = app.local().peek(&key).filter(|e| e.s.created == created) else { continue };
+            let Some(e) = find(&app.local(), &i) else { continue };
+            let (key, created) = (e.key, e.s.created);
             if e.s.expires <= now {
                 app.local().remove(&key, created);
                 let t = app.reg.t();
                 inc(&t.expired);
                 // It was popular, and the next client has to wait.
-                if e.wanted.load(Relaxed) && e.hits.load(Relaxed) >= app.cfg.prefetch.min_hits {
+                if e.wanted() && e.hits() >= app.cfg.prefetch.min_hits {
                     inc(&t.refresh_missed);
                     inc(&e.spec.digest.c.refresh_missed);
                     add(&t.refresh_missed_us, e.s.runtime_us);
                     add(&e.spec.digest.c.refresh_missed_us, e.s.runtime_us);
                 }
-            } else if now + TICK_MS < e.s.expires - lead(&e.s) && !app.changes.any(&e.s, &e.spec.tables, &e.spec.mins) {
+            } else if now + TICK_MS < e.s.expires - lead(&e.s) && !app.changes.any(&e.s, e.spec.tables(), &e.spec.mins)
+            {
                 // Looked at for its minimum TTL, but nothing has changed.
                 app.sched.at(e.s.expires - lead(&e.s), &e);
             } else if app.cfg.prefetch.enabled
-                && e.hits.load(Relaxed) >= app.cfg.prefetch.min_hits
+                && e.hits() >= app.cfg.prefetch.min_hits
                 && now.saturating_sub(e.s.client_run) < app.cfg.prefetch.max_age.0
             {
                 // Its turn may never come.
@@ -339,11 +349,11 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
         return Next::LetExpire;
     };
     let good =
-        |s: &Stored| s.created > e.s.created && app.changes.check(s, &spec.ctx.user, &spec.tables, &spec.mins).is_ok();
+        |s: &Stored| s.created > e.s.created && app.changes.check(s, &spec.ctx.user, spec.tables(), &spec.mins).is_ok();
     let lease = match app.acquire(e.key, &spec.digest, good, grant.ttl_ms, None).await {
         Acquired::Hit(s) => {
             inc(&app.reg.t().refresh_shared);
-            let new = Entry::new(e.key, s, spec.clone());
+            let new = Entry::new(e.key, &s, spec.clone(), &e.cmd());
             insert(app, new.clone(), grant.prefetch);
             flight.finish(Outcome::Done(new));
             return Next::Done;
@@ -360,7 +370,8 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
         held.push(h);
     }
     let (created, seq) = (now_ms(), app.changes.position(0, 0));
-    let x = match execute(app, spec, e.s.runtime_us).await {
+    let cmd = e.cmd();
+    let x = match execute(app, spec, &cmd, e.s.runtime_us).await {
         Ok(Some(x)) => x,
         Ok(None) => {
             inc(&app.reg.t().refresh_no_connection);
@@ -385,8 +396,8 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
         inc(&app.reg.t().refresh_failed);
         return Next::LetExpire;
     };
-    let new = Entry::refreshed(e.key, stored, spec.clone(), best);
-    let (t, c, same) = (app.reg.t(), &spec.digest.c, (new.s.wire == e.plain()) as u64);
+    let new = Entry::refreshed(e.key, &stored, spec.clone(), &cmd, best);
+    let (t, c, same) = (app.reg.t(), &spec.digest.c, (stored.wire[..] == e.plain()[..]) as u64);
     app.reg.backend(&spec.digest, x.us, x.bytes, false);
     inc(&t.refresh);
     inc(&c.refresh);
@@ -398,7 +409,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
     add(&t.refresh_same, same);
     add(&c.refresh_same, same);
     if let Some(l) = lease {
-        l.store(new.s.clone(), spec.clone());
+        l.store(stored, spec.clone());
     }
     insert(app, new.clone(), grant.prefetch);
     flight.finish(Outcome::Done(new));
@@ -410,25 +421,23 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
 pub fn storable(x: &Exec, (created, pos): (u64, u64), ttl_ms: u64, client_run: u64) -> Option<Stored> {
     let wire = x.wire.clone()?;
     let changed = x.status.is_some_and(|s| s & status::SESSION_CHANGED != 0);
-    (x.error.is_none() && x.result_sets == 1 && x.warnings == 0 && !changed).then(|| Stored {
-        created,
-        expires: created + ttl_ms,
-        pos,
-        runtime_us: x.us,
-        client_run,
-        status_at: x.status_at.clone(),
-        load: x.load,
-        wire,
+    (x.error.is_none() && x.result_sets == 1 && x.warnings == 0 && !changed && x.status_at.len() < 256).then(|| {
+        Stored {
+            times: Times { created, expires: created + ttl_ms, pos, runtime_us: x.us, client_run },
+            status_at: x.status_at.clone(),
+            load: x.load,
+            wire,
+        }
     })
 }
 
 /// Find a connection for the query: the prefetch account, an idle pooled connection of the same user, or an
 /// idle client session of the same user in the same state. None = nothing free.
-async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Option<Exec>> {
+async fn execute(app: &Arc<App>, spec: &Arc<Spec>, cmd: &Cmd, last_us: u64) -> Result<Option<Exec>> {
     let max = app.cfg.cache.max_result.0 as usize;
     let limit = app.db_timeout(&spec.ctx.tenant);
     if app.postgresql() {
-        if let Some(x) = crate::pgsql::auth::refresh(app, spec, max, limit).await? {
+        if let Some(x) = crate::pgsql::auth::refresh(app, spec, cmd, max, limit).await? {
             return Ok(Some(x));
         }
     } else if spec.ctx.replayable {
@@ -445,7 +454,7 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
                 replay(&mut b, spec).await?;
             }
             b.limit_time(limit).await?;
-            let x = rerun(&mut b, spec, max).await?;
+            let x = rerun(&mut b, spec, cmd, max).await?;
             app.dedicated.put(spec.ctx.caps, b, spec.ctx.id);
             return Ok(Some(x));
         }
@@ -454,7 +463,7 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
         if let Some(mut b) = app.backend.take_for(user, spec.ctx.caps, current) {
             replay(&mut b, spec).await?;
             b.limit_time(limit).await?;
-            let x = rerun(&mut b, spec, max).await?;
+            let x = rerun(&mut b, spec, cmd, max).await?;
             app.backend.give_back(b).await;
             return Ok(Some(x));
         }
@@ -469,7 +478,7 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
     });
     let Some(h) = pick else { return Ok(None) };
     let (reply, rx) = tokio::sync::oneshot::channel();
-    if h.jobs.try_send(Msg::Refresh(Job { spec: spec.clone(), reply })).is_err() {
+    if h.jobs.try_send(Msg::Refresh(Job { spec: spec.clone(), cmd: cmd.clone(), reply })).is_err() {
         return Ok(None);
     }
     Ok(rx.await.ok())
@@ -482,14 +491,28 @@ mod tests {
     #[test]
     fn schedule() {
         let s = Scheduler::default();
-        for k in 0..5000u128 {
-            s.0.lock().insert((k as u64 / 10, 7, k));
+        for k in 0..5000 {
+            s.0.lock().insert(((k / 10) << CREATED | 7, k));
         }
-        s.clean(|i| i.2 % 5 == 0);
+        s.clean(|i| i.1 % 5 == 0);
         assert_eq!(s.len(), 1000);
         let due = s.due(99 * TICK_MS);
         assert_eq!((due.len(), s.len()), (200, 800));
-        assert!(due.iter().all(|i| i.0 <= 99));
+        assert!(due.iter().all(|i| i.0 >> CREATED <= 99));
+    }
+
+    /// Prints what the schedule takes for each result.
+    #[test]
+    #[ignore]
+    fn measure() {
+        let (s, before) = (Scheduler::default(), crate::memory::allocated().unwrap());
+        let each = |s: &Scheduler| (crate::memory::allocated().unwrap() - before) as f64 / s.len() as f64;
+        for k in 0..200_000 {
+            s.0.lock().insert(((k / 30) << CREATED, k.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        }
+        println!("{} bytes each", each(&s));
+        s.clean(|i| i.1 % 5 != 0);
+        println!("{} after cleaning", each(&s));
     }
 
     #[test]

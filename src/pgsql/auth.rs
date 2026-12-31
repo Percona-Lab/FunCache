@@ -4,7 +4,7 @@ use super::exchange::{ready, replay, rerun, rows, startup};
 use super::login::connect;
 use super::wire::{build, field, message};
 use crate::app::App;
-use crate::cache::Spec;
+use crate::cache::{Cmd, Spec};
 use crate::mysql::backend::{Backend, Exec};
 use crate::mysql::wire::Conn;
 use crate::topology::{Opened, Server};
@@ -126,7 +126,7 @@ async fn scram(c: &mut Conn, pw: &str) -> Result<()> {
 }
 
 /// Run a query again with the prefetch account. None = there is none, or it can't do this one.
-pub async fn refresh(app: &App, spec: &Spec, max: usize, limit: u64) -> Result<Option<Exec>> {
+pub async fn refresh(app: &App, spec: &Spec, cmd: &Cmd, max: usize, limit: u64) -> Result<Option<Exec>> {
     let (Some(user), Some(pw), true) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password, spec.ctx.replayable) else {
         return Ok(None);
     };
@@ -150,7 +150,7 @@ pub async fn refresh(app: &App, spec: &Spec, max: usize, limit: u64) -> Result<O
         rows(&mut own.c, &format!("set statement_timeout = {limit}")).await?;
         own.limit = limit;
     }
-    let x = rerun(&mut own.c, spec, max).await?;
+    let x = rerun(&mut own.c, cmd, max).await?;
     let mut all = app.pg_dedicated.lock();
     // Not one for each state of a session that there ever was.
     if all.len() >= app.cfg.prefetch.concurrency.max(1) {

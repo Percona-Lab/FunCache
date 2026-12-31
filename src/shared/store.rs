@@ -1,7 +1,8 @@
 //! The memory of a cache node: results, and who is producing which one at the moment. Nothing is written to disk.
 
 use super::wire::{Answer, NodeStats};
-use crate::cache::room::Room;
+use crate::cache::allocated;
+use crate::cache::room::{Keyed, Room, mix};
 use crate::stats::now_ms;
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -21,16 +22,28 @@ pub struct Owner {
 }
 
 pub struct Item {
+    pub key: Key,
     pub version: u64,
     pub created: u64,
     pub expires: u64,
     pub data: Bytes,
     pub owner: Arc<Owner>,
 }
+impl Keyed for Item {
+    fn key(&self) -> Key {
+        self.key
+    }
+    fn data(&self) -> &[u8] {
+        &self.data
+    }
+    fn move_data(&mut self) {
+        self.data = Bytes::copy_from_slice(&self.data);
+    }
+}
 impl Item {
-    /// The entry, the index by expiry and the allocator take about 300 bytes besides the result.
+    /// Measured: the entry, its places in the cache and the index by expiry take about 200 bytes besides the result.
     fn weight(&self) -> u64 {
-        self.data.len() as u64 + 300
+        allocated(self.data.len()) as u64 + 200
     }
 }
 impl Drop for Item {
@@ -66,8 +79,8 @@ pub struct Store {
     /// Valid results that had to make room.
     evicted: AtomicU64,
     flights: DashMap<Key, Flight>,
-    /// What to remove, by the second in which it expires.
-    due: Mutex<BTreeMap<u64, Vec<(Key, u64)>>>,
+    /// What to remove, by the second in which it expires: the hash of the key, and the version.
+    due: Mutex<BTreeMap<u64, Vec<(u64, u64)>>>,
     owners: DashMap<String, HashMap<String, Arc<Owner>>>,
     version: AtomicU64,
     size: u64,
@@ -110,6 +123,10 @@ impl Store {
         }
     }
 
+    pub fn compact(&self, sparse: impl Fn(&[*const u8]) -> Vec<bool>) -> usize {
+        self.map.compact(sparse)
+    }
+
     fn valid(&self, key: Key, not: u64) -> Option<Arc<Item>> {
         self.map.get(&key).filter(|i| i.version != not && i.expires > now_ms())
     }
@@ -143,7 +160,7 @@ impl Store {
     pub fn put(&self, key: Key, group: &str, user: &str, created: u64, expires: u64, data: Bytes) -> Answer {
         let owner = self.owner(group, user);
         let version = self.version.fetch_add(1, Relaxed) + 1;
-        let item = Item { version, created, expires, data, owner };
+        let item = Item { key, version, created, expires, data, owner };
         item.owner.bytes.fetch_add(item.weight(), Relaxed);
         let (size, item, now) = (item.weight(), Arc::new(item), now_ms());
         // What it took to produce it. Nothing else looks into the data.
@@ -154,9 +171,9 @@ impl Store {
             None if size > self.map.largest() => (Answer::TooLarge, None),
             None if expires <= now => (Answer::Stored { size: 0 }, None),
             None => {
-                let gone = self.map.insert(key, item.clone(), size, cost);
+                let gone = self.map.insert(item.clone(), size, cost);
                 self.evicted.fetch_add(gone.evicted.iter().filter(|i| i.expires > now).count() as u64, Relaxed);
-                self.due.lock().entry(expires / 1000 + 1).or_default().push((key, version));
+                self.due.lock().entry(expires / 1000 + 1).or_default().push((mix(key), version));
                 (Answer::Stored { size }, Some(item))
             }
         };
@@ -197,10 +214,10 @@ impl Store {
     }
 
     /// Everything that is still valid and came after this version.
-    pub fn since(&self, version: u64) -> Vec<(Key, Arc<Item>)> {
+    pub fn since(&self, version: u64) -> Vec<Arc<Item>> {
         let now = now_ms();
         let mut all = self.map.all();
-        all.retain(|(_, i)| i.version > version && i.expires > now);
+        all.retain(|i| i.version > version && i.expires > now);
         all
     }
 
@@ -213,8 +230,8 @@ impl Store {
             Some(first.remove())
         };
         while let Some(keys) = next() {
-            for (k, v) in keys {
-                self.map.remove_if(&k, |i| i.version == v);
+            for (h, v) in keys {
+                self.map.remove_hash(h, |i| i.version == v);
             }
         }
         // Users that have nothing any more. A result on its way holds a reference.
@@ -266,6 +283,20 @@ mod tests {
         assert!(matches!(put(&s, 1, 4, 60_000, 5), Answer::Newer));
         assert!(matches!(put(&s, 1, 6, 60_000, 5), Answer::Stored { .. }));
         assert!(s.flights.is_empty());
+    }
+
+    /// Prints what a result really takes. By hand: other tests use memory at the same time.
+    #[test]
+    #[ignore]
+    fn measure() {
+        let (s, before) = (Store::new(1 << 30, 1 << 20), crate::memory::allocated().unwrap());
+        (0..200_000u64).for_each(|i| {
+            s.put(mix(i as Key) as Key, "g", "u", 1, now_ms() + 60_000 + i, Bytes::copy_from_slice(&[1; 112]));
+        });
+        let each = |n: u64| n as f64 / 200_000.0;
+        println!("{} bytes each, counted {}", each(crate::memory::allocated().unwrap() - before), each(s.weight()));
+        (0..200_000u64).for_each(|i| assert!(matches!(s.get(mix(i as Key) as Key, 0, None), Got::Hit(_))));
+        println!("after use: {}", each(crate::memory::allocated().unwrap() - before));
     }
 
     #[test]

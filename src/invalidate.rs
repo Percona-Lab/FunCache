@@ -6,7 +6,7 @@
 
 use crate::app::App;
 use crate::binlog::{Batch, Changed, GtidSet, Position, Reader};
-use crate::cache::{Entry, Stored};
+use crate::cache::{Entry, Times};
 use crate::config::Config;
 use crate::mysql::backend::{BackConn, rows};
 use crate::mysql::wire::{frame, parse_error};
@@ -188,7 +188,7 @@ impl Changes {
     }
 
     /// Does a result still show the data as it is, or as old as is accepted?
-    pub fn check(&self, s: &Stored, user: &str, tables: &[String], mins: &Mins) -> Result<(), Old> {
+    pub fn check(&self, s: &Times, user: &str, tables: &[String], mins: &Mins) -> Result<(), Old> {
         if !self.on {
             return Ok(());
         }
@@ -220,7 +220,7 @@ impl Changes {
         self.confirmed(age, tables, mins)
     }
     /// Is there any change that will count sooner or later?
-    pub fn any(&self, s: &Stored, tables: &[String], mins: &Mins) -> bool {
+    pub fn any(&self, s: &Times, tables: &[String], mins: &Mins) -> bool {
         self.on && self.changed(s, u64::MAX, tables, mins).is_err()
     }
     /// Has the user kept all privileges since? Otherwise the server has to decide again.
@@ -256,10 +256,10 @@ impl Changes {
         if ok { Ok(()) } else { Err(Old::Unconfirmed) }
     }
     /// Has a client of this proxy written anything since the query started?
-    fn written_since(&self, s: &Stored) -> bool {
+    fn written_since(&self, s: &Times) -> bool {
         self.writes && self.written.load(Acquire) >= s.created
     }
-    fn changed(&self, s: &Stored, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
+    fn changed(&self, s: &Times, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
         let (pos, created) = (s.pos, s.created);
         if pos >= self.seq.load(Acquire) && !self.written_since(s) {
             return Ok(());
@@ -1085,17 +1085,8 @@ impl Catalog {
 mod tests {
     use super::*;
 
-    fn stored(created: u64, pos: u64) -> Stored {
-        Stored {
-            created,
-            expires: u64::MAX,
-            pos,
-            runtime_us: 0,
-            client_run: 0,
-            status_at: vec![],
-            load: 0.0,
-            wire: Default::default(),
-        }
+    fn stored(created: u64, pos: u64) -> Times {
+        Times { created, expires: u64::MAX, pos, ..Default::default() }
     }
     fn mins(each: &[u64], unknown: bool) -> Mins {
         Mins { each: each.into(), least: each.iter().copied().min().unwrap_or(0), unknown }
