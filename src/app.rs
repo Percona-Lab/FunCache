@@ -1,7 +1,7 @@
 //! State shared by all connections of one proxy process.
 
-use crate::cache::fdb::{Fdb, Got, Look};
-use crate::cache::{Entry, Key, Local, Spec, Stored};
+use crate::cache::fdb::Fdb;
+use crate::cache::{Key, Local, Spec, Stored};
 use crate::config::Config;
 use crate::config::Quota;
 use crate::dbload::DbLimits;
@@ -13,7 +13,9 @@ use crate::mysql::tls::{Acceptor, acceptor};
 use crate::policy::{Change, Policy, Rules};
 use crate::prefetch::Scheduler;
 use crate::report::History;
-use crate::sharing::{self, Costs, Lock};
+use crate::shared::wire::{self, Answer};
+use crate::shared::{Cluster, Peer};
+use crate::sharing;
 use crate::stats::{Digest, Registry, add, inc, now_ms};
 use crate::tenants::{Refused, Seat, Tenant, Tenants};
 use crate::topology::Server;
@@ -22,6 +24,7 @@ use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use dashmap::DashMap;
+use futures_util::future::{Either, OptionFuture, select};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -71,14 +74,13 @@ pub struct Common {
     pub node: String,
     pub started: u64,
     pub cfg: Config,
-    state: Option<Fdb>,
-    shared: Option<Fdb>,
+    pub state: Option<Arc<Fdb>>,
+    /// The nodes with the shared cache.
+    pub cluster: Option<Arc<Cluster>>,
     /// For groups without a part of their own.
     local: Arc<Local>,
     /// The parts of cache.local_size that groups have for themselves.
     parts: Mutex<HashMap<String, u64>>,
-    /// In the shared tier, all groups together.
-    shared_bytes: AtomicU64,
     pub rsa: Rsa,
     pub tls: Option<Acceptor>,
     /// The same for PostgreSQL.
@@ -96,21 +98,16 @@ impl Common {
         let mut b = [0u8; 8];
         aws_lc_rs::rand::fill(&mut b).ok().context("random numbers")?;
         let node = u64::from_be_bytes(b);
-        let open = |f: &str| Fdb::open(f, &cfg.fdb.prefix, node, cfg.fdb.timeout.0, cfg.fdb.read_age.get());
+        let open = |f: &str| Fdb::open(f, &cfg.fdb.prefix, node, cfg.fdb.timeout.0).map(Arc::new);
         let state = cfg.fdb.cluster_file.as_deref().map(open).transpose()?;
-        let shared = match (&state, &cfg.fdb.cache_cluster_file) {
-            (Some(_), Some(f)) if cfg.fdb.cache => Some(open(f)?),
-            (Some(s), None) if cfg.fdb.cache => Some(s.group("")),
-            _ => None,
-        };
+        let cluster = state.clone().map(|s| Cluster::new(s, cfg.shared.timeout.get()));
         Ok(Common {
             node: format!("{node:016x}"),
             started: now_ms(),
             state,
-            shared,
+            cluster,
             local: Arc::new(Local::new(cfg.cache.local_size.0, cfg.cache.max_result.0)),
             parts: Default::default(),
-            shared_bytes: AtomicU64::new(0),
             rsa: Rsa::generate()?,
             tls: acceptor(&cfg.tls, None)?,
             pg_tls: acceptor(&cfg.tls, Some("postgresql"))?,
@@ -194,7 +191,18 @@ pub const FIRST_CONN_ID: u32 = 0x8000_0000;
 impl App {
     pub fn new(common: &Arc<Common>, cfg: Config) -> Result<Self> {
         let state = common.state.as_ref().map(|s| Arc::new(s.group(&cfg.cluster)));
-        let shared = common.shared.as_ref().map(|s| Arc::new(s.group(&cfg.cluster)));
+        let shared = common.cluster.clone().map(|cluster| {
+            let mut space = [0; 16];
+            space.copy_from_slice(&blake3::hash(cfg.cluster.as_bytes()).as_bytes()[..16]);
+            Arc::new(Shared {
+                cluster,
+                group: cfg.cluster.clone(),
+                space: u128::from_be_bytes(space),
+                full: AtomicBool::new(false),
+                bytes: AtomicU64::new(0),
+                storing: Default::default(),
+            })
+        });
         let reg = Registry::new(cfg.stats.sample);
         let quota = cfg.quota.clone();
         let app = App {
@@ -212,16 +220,7 @@ impl App {
             ledger: Default::default(),
             history: cfg.stats.history.then(Default::default),
             reg,
-            shared: shared.map(|fdb| {
-                Arc::new(Shared {
-                    fdb,
-                    down: AtomicBool::new(false),
-                    full: AtomicBool::new(false),
-                    bytes: AtomicU64::new(0),
-                    storing: Default::default(),
-                    costs: Costs::default(),
-                })
-            }),
+            shared,
             state,
             backend: Arc::new(Backend::new(&cfg)?),
             dedicated: Default::default(),
@@ -291,7 +290,7 @@ impl App {
         [self.db.timeout(), tenant.db.timeout()].into_iter().flatten().min().unwrap_or(0)
     }
 
-    /// Is there room for another result in the shared tier? What this proxy stored since the last look at the real
+    /// Does the quota allow another result in the shared cache? (The nodes make room by themselves.) What this proxy stored since the last look at the real
     /// size is included, and also what it is storing now.
     fn room(&self, s: &Shared, tenant: &Tenant, bytes: u64) -> bool {
         let fits = |used: &AtomicU64, storing: &AtomicU64, max: Option<u64>| {
@@ -304,14 +303,13 @@ impl App {
         }
         let sums = [
             (&s.bytes, self.quota.load().shared_size.map(|q| q.0)),
-            (&self.common.shared_bytes, Some(self.cfg.fdb.max_size.0)),
             (&tenant.shared_bytes, tenant.quota.load().shared_size.map(|q| q.0)),
         ];
-        let ok = sums[..2].iter().all(|x| fits(x.0, &s.storing, x.1)) && fits(sums[2].0, &tenant.storing, sums[2].1);
-        if !ok && sums[..2].iter().any(|x| full(x.0, x.1)) {
+        let ok = fits(sums[0].0, &s.storing, sums[0].1) && fits(sums[1].0, &tenant.storing, sums[1].1);
+        if !ok && full(sums[0].0, sums[0].1) {
             s.set_full(&self.cfg.cluster, true);
         }
-        if !ok && full(sums[2].0, sums[2].1) {
+        if !ok && full(sums[1].0, sums[1].1) {
             tenant.shared_full.store(true, Relaxed);
         }
         ok
@@ -521,7 +519,7 @@ impl App {
         Ok(())
     }
 
-    /// Ask the shared tier for a result that is `good`, if that is worth the time. `wait_until` = how long to wait for
+    /// Ask the shared cache for a result that is `good`, if that is worth the time. `wait_until` = how long to wait for
     /// another proxy that runs the query now. None: nobody waits for this result, it is a refresh.
     pub async fn acquire(
         self: &Arc<Self>,
@@ -532,154 +530,174 @@ impl App {
         wait_until: Option<Instant>,
     ) -> Acquired {
         let Some(s) = self.shared.as_ref() else { return Acquired::Run(None) };
-        if ttl_ms < self.cfg.fdb.min_ttl.0 {
+        if ttl_ms < self.cfg.shared.min_ttl.0 {
             inc(&self.reg.t().shared_short_ttl);
             return Acquired::Run(None);
         }
-        let Some(lock) = sharing::plan(&self.cfg.fdb, &s.costs, d, key) else {
+        if !sharing::worth(&self.cfg.shared, s.cluster.look.get(), d, key) {
             inc(&self.reg.t().shared_not_worth);
             return Acquired::Run(None);
-        };
-        if s.down.load(Relaxed) {
-            return Acquired::Run(None);
         }
+        let start = Instant::now();
+        let us = || start.elapsed().as_micros() as u64;
+        let t = self.reg.t();
         // Whether waiting was for nothing says as much about the next time as whether a result was there.
         let found = |yes: bool| {
+            inc(if yes { &t.shared_found } else { &t.shared_missing });
+            if self.cfg.stats.timing {
+                if yes { &t.times.found } else { &t.times.missing }.record(us());
+            }
             if wait_until.is_some() {
                 d.found.add(yes as u8 as f64, 32.0);
             }
         };
-        let start = Instant::now();
-        let us = |t: Instant| t.elapsed().as_micros() as u64;
-        let missing = || {
-            let t = self.reg.t();
-            inc(&t.shared_missing);
-            if self.cfg.stats.timing {
-                t.times.missing.record(us(start));
-            }
-            found(false);
-        };
-        let hit = |e: Stored, start: Instant| {
-            let t = self.reg.t();
-            inc(&t.shared_found);
-            if self.cfg.stats.timing {
-                t.times.found.record(us(start));
-            }
-            found(true);
-            Acquired::Hit(e)
-        };
-        // Results that are probably there are read as of a moment ago, which is twice as fast. But that view can miss that
-        // another proxy has just started the query. Look again if it takes long enough to matter; `acquire` always does.
-        let likely = d.found.get().is_none_or(|f| f > 0.5);
-        let mut recent = likely || lock != Lock::Behind;
-        loop {
-            match s.fdb.look(key, likely, recent, &good).await {
-                Ok(Look::Hit(e)) => {
-                    s.costs.look.time(us(start));
-                    return hit(e, start);
+        let good = |r: &Stored| r.expires > now_ms() && good(r);
+        // Nodes know a result by this key only, and calculate places too.
+        let at = key ^ s.space;
+        // If the node is lost, the one that takes its place keeps the proxies from running the query all at once.
+        for _ in 0..2 {
+            let Some(route) = s.cluster.route(at, ttl_ms) else { break };
+            // Both at once, so that this costs no time.
+            let before = async {
+                match &route.before {
+                    Some(p) => self.look_before(s, at, p, &good).await,
+                    None => None,
                 }
-                Ok(Look::Missing { held: false }) if recent && lock == Lock::Behind => recent = false,
-                Ok(Look::Missing { held }) => {
-                    s.costs.look.time(us(start));
-                    if !held && lock != Lock::First {
-                        missing();
-                        if self.cfg.fdb.store_uses > 1 && wait_until.is_some() {
-                            return Acquired::Later;
-                        }
-                        return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key, lock)));
+            };
+            let before = std::pin::pin!(before);
+            let (asked, before) =
+                match select(std::pin::pin!(self.ask(s, at, &route.owner, &good, wait_until)), before).await {
+                    Either::Left((r, b)) => (r, Either::Left(b)),
+                    Either::Right((b, r)) => (r.await, Either::Right(std::future::ready(b))),
+                };
+            match asked {
+                Ok(Asked::Hit(e)) => {
+                    found(true);
+                    return Acquired::Hit(e);
+                }
+                Ok(Asked::Busy) => return Acquired::Busy,
+                Ok(Asked::Lease(lease)) => {
+                    if let Some((e, data, user)) = before.await {
+                        lease.pass_on(&e, data, user);
+                        found(true);
+                        return Acquired::Hit(e);
                     }
-                    break;
-                }
-                // The full version below repeats what can be repeated.
-                Err(_) => break,
-            }
-        }
-        loop {
-            let began = Instant::now();
-            match s.fdb.acquire(key, &good).await {
-                Ok(Got::Hit(e)) => return hit(e, began),
-                Ok(Got::Lease) => {
-                    s.costs.lock.time(us(began));
-                    missing();
-                    return Acquired::Run(Some(Lease::new(self.clone(), s.clone(), key, Lock::First)));
-                }
-                Ok(Got::Wait(w)) => {
-                    inc(&self.reg.t().shared_busy);
-                    let left = wait_until.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or_default();
-                    if left.is_zero() {
-                        return Acquired::Busy;
-                    }
-                    let _ = tokio::time::timeout(left.min(Duration::from_secs(1)), w).await;
+                    found(false);
+                    return Acquired::Run(Some(lease));
                 }
                 Err(e) => {
-                    self.shared_failed(s, &e);
-                    return Acquired::Run(None);
+                    inc(&t.shared_errors);
+                    tracing::debug!("cache node {}: {e:#}", route.owner.record.address);
+                    // Waited long enough.
+                    if start.elapsed() >= self.cfg.shared.timeout.get() {
+                        break;
+                    }
                 }
             }
-            if s.down.load(Relaxed) {
-                return Acquired::Run(None);
+        }
+        Acquired::Run(None)
+    }
+
+    /// The node to which the result belongs.
+    async fn ask(
+        self: &Arc<Self>,
+        s: &Arc<Shared>,
+        key: Key,
+        owner: &Arc<Peer>,
+        good: &impl Fn(&Stored) -> bool,
+        wait_until: Option<Instant>,
+    ) -> Result<Asked> {
+        let mut not = 0;
+        let mut waited = false;
+        // Each round has found a newer result that is of no use either.
+        for _ in 0..5 {
+            let start = Instant::now();
+            let left = wait_until.map(|t| t.saturating_duration_since(start)).unwrap_or_default();
+            let r = owner.get(key, not, Some(left)).await?;
+            // Before anything else can fail: this gives it back.
+            let lease = matches!(r.answer, Answer::Lease).then(|| Lease {
+                app: self.clone(),
+                shared: s.clone(),
+                key,
+                owner: Some(owner.clone()),
+            });
+            if r.waited && !std::mem::replace(&mut waited, true) {
+                inc(&self.reg.t().shared_busy);
             }
-        }
-    }
-
-    /// A result that this proxy has kept for itself so far was used again.
-    pub fn share(self: &Arc<Self>, e: &Entry) {
-        let Some(s) = self.shared.as_ref().filter(|s| !s.down.load(Relaxed)) else { return };
-        if e.s.expires < now_ms() + self.cfg.fdb.min_ttl.0 {
-            return;
-        }
-        let mut result = e.s.clone();
-        result.wire = e.plain();
-        Lease::new(self.clone(), s.clone(), e.key, Lock::No).store(result, e.spec.clone());
-    }
-
-    fn shared_failed(&self, s: &Arc<Shared>, e: &anyhow::Error) {
-        inc(&self.reg.t().shared_errors);
-        if s.down.swap(true, Relaxed) {
-            return;
-        }
-        tracing::warn!("shared cache unavailable, continuing with the local cache: {e:#}");
-        // Check in the background, so that no client has to wait to find out that it is back.
-        let s = s.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if s.fdb.size().await.is_ok() {
-                    break;
+            if !r.waited {
+                s.cluster.look.time(start.elapsed().as_micros() as u64);
+            }
+            match r.answer {
+                Answer::Hit { version } => {
+                    let (e, _) = wire::decode(&r.data)?;
+                    if good(&e) {
+                        return Ok(Asked::Hit(e));
+                    }
+                    not = version;
                 }
+                Answer::Lease => return lease.map(Asked::Lease).context("no lease"),
+                Answer::Busy => {
+                    if !r.waited {
+                        inc(&self.reg.t().shared_busy);
+                    }
+                    return Ok(Asked::Busy);
+                }
+                a => anyhow::bail!("unexpected answer {a:?}"),
             }
-            s.down.store(false, Relaxed);
-            tracing::info!("shared cache is back");
-        });
+        }
+        anyhow::bail!("only outdated results")
+    }
+
+    /// The node that had the key before.
+    async fn look_before(
+        &self,
+        s: &Shared,
+        key: Key,
+        p: &Peer,
+        good: &impl Fn(&Stored) -> bool,
+    ) -> Option<(Stored, Bytes, String)> {
+        let r = p.get(key, 0, None).await.ok()?;
+        let e = match r.answer {
+            Answer::Hit { .. } => wire::decode(&r.data).ok().filter(|(e, _)| good(e)),
+            _ => None,
+        };
+        add(&s.cluster.moved_results, e.is_some() as u64);
+        e.map(|(e, user)| (e, r.data, user))
     }
 }
 
+/// What a server group has in the shared cache.
 pub struct Shared {
-    pub fdb: Arc<Fdb>,
-    /// Set after an error, cleared by a background check.
-    pub down: AtomicBool,
+    pub cluster: Arc<Cluster>,
+    group: String,
+    /// Makes keys of different groups differ.
+    space: u128,
+    /// The quota of the group is used up.
     pub full: AtomicBool,
     pub bytes: AtomicU64,
     /// On their way there.
     storing: Arc<AtomicU64>,
-    pub costs: Costs,
 }
 
 impl Shared {
     fn set_full(&self, group: &str, full: bool) {
         if full != self.full.swap(full, Relaxed) {
-            let what = if full { "full, storing nothing new" } else { "accepting results again" };
-            tracing::warn!("{group}: shared cache is {what} ({} bytes)", self.bytes.load(Relaxed));
+            let what = if full { "used up, storing nothing new" } else { "free again" };
+            tracing::warn!("{group}: quota of the shared cache {what} ({} bytes)", self.bytes.load(Relaxed));
         }
     }
+}
+
+enum Asked {
+    Hit(Stored),
+    Lease(Lease),
+    Busy,
 }
 
 pub enum Acquired {
     Hit(Stored),
     /// Run the query. With a lease, other proxies wait for the result.
     Run(Option<Lease>),
-    /// Run the query, and share the result once it has been used often enough. See `App::share`.
-    Later,
     /// Another proxy is running it.
     Busy,
 }
@@ -700,20 +718,18 @@ impl Drop for Storing {
     }
 }
 
-/// The right to produce one result for all proxies, and to store it. Kept alive while the query runs. The lock and the
-/// result are written by one task, so that the lock cannot come after the result and stay.
+/// The right to produce one result for all proxies, and to store it. Without a result, dropping it lets another proxy try.
+/// The node takes the right back by itself if the connection ends.
 pub struct Lease {
     app: Arc<App>,
     shared: Arc<Shared>,
-    end: Option<oneshot::Sender<(Storing, Stored, Arc<Spec>)>>,
+    /// As the nodes know it.
+    key: Key,
+    /// None: done.
+    owner: Option<Arc<Peer>>,
 }
 
 impl Lease {
-    fn new(app: Arc<App>, shared: Arc<Shared>, key: Key, lock: Lock) -> Self {
-        let (tx, rx) = oneshot::channel();
-        tokio::spawn(hold(app.clone(), shared.clone(), key, lock, rx));
-        Lease { app, shared, end: Some(tx) }
-    }
     /// Publish the result in the background.
     pub fn store(mut self, s: Stored, spec: Arc<Spec>) {
         let tenant = &spec.ctx.tenant;
@@ -723,73 +739,72 @@ impl Lease {
             inc(&self.app.reg.t().shared_full);
             return;
         }
-        if let Some(e) = self.end.take() {
-            let sums = [self.shared.storing.clone(), tenant.storing.clone()];
-            let _ = e.send((Storing::new(sums, s.wire.len() as u64), s, spec));
-        }
+        let Some(leased) = self.owner.take() else { return };
+        let (app, shared, key) = (self.app.clone(), self.shared.clone(), self.key);
+        let storing = Storing::new([shared.storing.clone(), tenant.storing.clone()], s.wire.len() as u64);
+        tokio::spawn(async move {
+            // Counted until its real size is.
+            let _storing = storing;
+            let tenant = &spec.ctx.tenant;
+            // The nodes may have changed while the query ran.
+            let owner = shared.cluster.route(key, 0).map_or(leased.clone(), |r| r.owner);
+            let put = async {
+                let data = wire::encode(&s, &tenant.name, &spec.digest.shrink_shared)?;
+                owner.put(key, &shared.group, &tenant.name, (s.created, s.expires), data).await
+            };
+            let r = put.await;
+            // Storing a result ends the lease there.
+            if r.is_err() || !Arc::ptr_eq(&owner, &leased) {
+                leased.release(key).await;
+            }
+            match r {
+                Ok(Answer::Stored { size }) => {
+                    add(&shared.bytes, size);
+                    add(&tenant.shared_bytes, size);
+                    app.charge(tenant, 0, Work::Store.cost(s.wire.len() as u64));
+                    let t = app.reg.t();
+                    inc(&t.shared_stored);
+                    add(&t.shared_stored_bytes, s.wire.len() as u64);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    inc(&app.reg.t().shared_errors);
+                    tracing::debug!("cache node {}: {e:#}", owner.record.address);
+                }
+            }
+        });
+    }
+    /// The result was still where the key belonged before. From now on it is here.
+    fn pass_on(mut self, s: &Stored, data: Bytes, user: String) {
+        let Some(owner) = self.owner.take() else { return };
+        let (key, group, times) = (self.key, self.shared.group.clone(), (s.created, s.expires));
+        tokio::spawn(async move {
+            if owner.put(key, &group, &user, times, data).await.is_err() {
+                owner.release(key).await;
+            }
+        });
     }
 }
-
-async fn hold(
-    app: Arc<App>,
-    shared: Arc<Shared>,
-    key: Key,
-    lock: Lock,
-    mut end: oneshot::Receiver<(Storing, Stored, Arc<Spec>)>,
-) {
-    let mut ours = lock == Lock::First;
-    if lock == Lock::Behind {
-        let start = Instant::now();
-        match shared.fdb.take(key).await {
-            Ok(free) => {
-                shared.costs.lock.time(start.elapsed().as_micros() as u64);
-                ours = free;
-                add(&app.reg.t().shared_twice, !free as u64);
-            }
-            Err(e) => app.shared_failed(&shared, &e),
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else { return };
+        let key = self.key;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { owner.release(key).await });
         }
-    }
-    let result = loop {
-        tokio::select! {
-            r = &mut end => break r,
-            _ = tokio::time::sleep(Duration::from_secs(1)), if ours => { let _ = shared.fdb.renew(key).await; }
-        }
-    };
-    // Counted until its real size is.
-    if let Ok((_storing, s, spec)) = result {
-        let tenant = &spec.ctx.tenant;
-        match shared.fdb.put(key, &s, &tenant.name, &spec.digest.shrink_shared).await {
-            Ok(None) => return,
-            Ok(Some(size)) => {
-                for sum in [&shared.bytes, &app.common.shared_bytes, &tenant.shared_bytes] {
-                    add(sum, size);
-                }
-                app.charge(tenant, 0, Work::Store.cost(s.wire.len() as u64));
-                let t = app.reg.t();
-                inc(&t.shared_stored);
-                add(&t.shared_stored_bytes, s.wire.len() as u64);
-                return;
-            }
-            Err(e) => app.shared_failed(&shared, &e),
-        }
-    }
-    if ours {
-        let _ = shared.fdb.release(key).await;
     }
 }
 
 /// Measure what the shared cache costs now, also if no query uses it because it was slow.
-async fn probe(s: &Shared) -> Result<()> {
+async fn probe(c: &Cluster) -> Result<()> {
     let mut key = [0; 16];
     aws_lc_rs::rand::fill(&mut key).ok().context("random numbers")?;
     let key = u128::from_be_bytes(key);
+    let Some(r) = c.route(key, 0) else { return Ok(()) };
     let start = Instant::now();
-    s.fdb.look(key, true, true, |_| true).await?;
-    s.costs.look.time(start.elapsed().as_micros() as u64);
-    let start = Instant::now();
-    s.fdb.take(key).await?;
-    s.costs.lock.time(start.elapsed().as_micros() as u64);
-    s.fdb.release(key).await
+    r.owner.get(key, 0, None).await?;
+    c.look.time(start.elapsed().as_micros() as u64);
+    Ok(())
 }
 
 /// Background work: follow rule changes, sweep the shared tier, publish statistics.
@@ -886,29 +901,34 @@ pub fn start_tasks(app: &Arc<App>) {
     if let Some(s) = app.shared.clone() {
         let a = app.clone();
         tokio::spawn(async move {
+            if let Some(Err(e)) = OptionFuture::from(a.state.as_ref().map(|s| s.forget_results())).await {
+                tracing::debug!("removing results of older versions: {e:#}");
+            }
             let mut i = 0;
             let mut misses = u64::MAX;
             loop {
                 let now = a.reg.stripes.totals().miss;
-                if i % 2 == 0 && now != std::mem::replace(&mut misses, now) {
-                    let _ = probe(&s).await;
+                if i == 0 && now != std::mem::replace(&mut misses, now) {
+                    let _ = probe(&s.cluster).await;
                 }
-                if let (Ok(n), Ok(all)) = (s.fdb.size().await, s.fdb.size_of_all().await) {
-                    s.bytes.store(n, Relaxed);
-                    a.common.shared_bytes.store(all, Relaxed);
+                i = (i + 1) % 2;
+                let nodes = s.cluster.up();
+                let mut users: HashMap<String, u64> = HashMap::new();
+                let mut all = true;
+                for r in futures_util::future::join_all(nodes.iter().map(|n| n.ask_stats(&a.cfg.cluster))).await {
+                    match r {
+                        Ok(n) => n.users.into_iter().for_each(|(u, b)| *users.entry(u).or_default() += b),
+                        Err(_) => all = false,
+                    }
+                }
+                if all {
+                    let used = users.values().sum();
+                    s.bytes.store(used, Relaxed);
+                    a.tenants.set_shared(&users);
                     let was = s.full.load(Relaxed);
                     // Once full, wait until there is noticeable room.
-                    let over = |n: u64, max: u64| n > max || was && n > max / 20 * 19;
-                    let full =
-                        a.quota.load().shared_size.is_some_and(|q| over(n, q.0)) || over(all, a.cfg.fdb.max_size.0);
-                    s.set_full(&a.cfg.cluster, full);
-                }
-                if let Ok(sizes) = s.fdb.tenant_sizes().await {
-                    a.tenants.set_shared(&sizes);
-                }
-                i = (i + 1) % 4;
-                if i == 0 {
-                    while matches!(s.fdb.sweep().await, Ok(500..)) {}
+                    let max = a.quota.load().shared_size.map(|q| q.0);
+                    s.set_full(&a.cfg.cluster, max.is_some_and(|m| used > m || was && used > m / 20 * 19));
                 }
                 // Spread the work of several proxies.
                 let jitter = u64::from_str_radix(&a.node[..4], 16).unwrap_or(0) % 500;

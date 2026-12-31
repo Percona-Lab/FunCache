@@ -327,8 +327,8 @@ def problems(_):
 @quiet
 def several_proxies(_):
     if not FDB: return print("not run without FDB_CLUSTER_FILE: several_proxies")
-    c = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "{NAME}"\nshare = "always"\n'
-    P, Q = Proxy("a", more=c), Proxy("b", more=c)
+    c = f'[shared]\nshare = "always"\n[fdb]\ncluster_file = "{FDB}"\nprefix = "{NAME}"\n'
+    c += '[node]\nlisten = "127.0.0.1:0"\nsize = "32MB"\n'; P, Q = Proxy("a", more=c), Proxy("b", more=c)
     with admin() as a:
         a.execute("create table sp(a int); insert into sp values (1)"); time.sleep(1.5); w, v = Watch(P, "sp"), Watch(Q, "sp"); assert w.last == v.last
         a.execute("insert into sp values (2)"); w.ends(ROWS, "insert"); v.ends(ROWS, "insert")

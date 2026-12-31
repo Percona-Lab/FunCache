@@ -20,13 +20,13 @@ use std::time::{Duration, Instant};
 pub enum Work {
     /// Answered from local memory, or together with another client's query.
     Local,
-    /// Answered from FoundationDB.
+    /// Answered from the shared cache.
     Shared,
     /// Passed on to the database.
     Pass,
     /// The same, and the result was kept or could have been.
     Fill,
-    /// Written to FoundationDB, in addition.
+    /// Sent to the shared cache, in addition.
     Store,
 }
 impl Work {

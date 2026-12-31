@@ -75,7 +75,9 @@ try:
     for s in ("set session cte_max_recursion_depth = 100000", "create table t(id int primary key, c varchar(300))", "insert into t with recursive x(i) as (select 1 union all select i + 1 from x where i < 10000) select i, repeat(md5(i), 6) from x",
               f"create user app@'%' identified with mysql_native_password by '{PW}'", "grant select, replication client on *.* to app@'%'", "grant all on lat.* to app@'%'"): r.execute(s)
     B.targets["MySQL"] = DB; funcache("FunCache", "funcache")
-    if A.fdb: funcache("FunCache with a shared cache", "funcache-shared", f'[fdb]\ncluster_file = "{A.fdb}"\nprefix = "{ID}"\n')
+    if A.fdb:
+        B.started.append(subprocess.Popen([A.bin, "node", "-c", write("node.toml", f'[fdb]\ncluster_file = "{A.fdb}"\nprefix = "{ID}"\n[node]\nlisten = "127.0.0.1:0"\nsize = "128MB"\n')], stderr=subprocess.DEVNULL)); time.sleep(1)
+        funcache("FunCache with a shared cache", "funcache-shared", f'[fdb]\ncluster_file = "{A.fdb}"\nprefix = "{ID}"\n')
     for f in (proxysql, maxscale):
         if shutil.which(f.__name__): f()
     B.compare("select {} c, %llu from t where id = %d", "select {} id, c, %llu from t where id >= %d order by id limit 100",

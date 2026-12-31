@@ -224,7 +224,7 @@ const TOOLS: &[Tool] = &[
 "burst_request_units":{"type":["integer","null"],"minimum":0,"description":"The most per second while there are savings; default 4 times request_units"},
 "burst_seconds":{"type":["integer","null"],"minimum":0,"description":"Unused units are saved, up to what is earned in this time; default 900"},
 "local_size":{"type":["string","null"],"description":"Local memory in each proxy, for example 64MB. For a group it is set aside"},
-"shared_size":{"type":["string","null"],"description":"Size in FoundationDB, for example 2GB"},
+"shared_size":{"type":["string","null"],"description":"Size in the shared cache, for example 2GB"},
 "max_connections":{"type":["integer","null"],"minimum":0},
 "database_running":{"type":["integer","null"],"minimum":0,"description":"Queries on the database at the same time"},
 "database_queries":{"type":["integer","null"],"minimum":0,"description":"Queries on the database per second"},
@@ -530,14 +530,24 @@ async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> 
         o += &format!("  local cache: {} of {}\n", mb(&g["local_cache"]["bytes"]), mb(&g["local_cache"]["max_bytes"]));
         let c = &g["shared_cache"];
         if c.is_null() {
-            o += "  shared cache (FoundationDB): not configured\n";
+            o += "  shared cache: not configured\n";
         } else {
-            o += &format!("  shared cache (FoundationDB): {} of {}\n", mb(&c["bytes"]), mb(&c["max_bytes"]));
-            if c["available"] != true {
-                o += "  PROBLEM: the shared cache does not answer; the proxy works with local memory\n";
+            let nodes = || c["nodes"].as_array().into_iter().flatten();
+            o += &format!(
+                "  shared cache: {} of {} on {} cache nodes\n",
+                mb(&c["bytes"]),
+                mb(&c["max_bytes"]),
+                nodes().count()
+            );
+            if nodes().next().is_none() {
+                o += "  PROBLEM: there are no cache nodes; results are in local memory only (start `funcache node`)\n";
             }
-            if c["full"] == true {
-                o += "  PROBLEM: the shared cache is full; new results are kept in local memory only\n";
+            for n in nodes().filter(|n| n["available"] != true) {
+                let at = n["address"].as_str().unwrap_or("?");
+                o += &format!("  PROBLEM: cache node {at} does not answer; the others take its place\n");
+            }
+            if c["quota_used_up"] == true {
+                o += "  PROBLEM: the quota of the shared cache is used up; new results are in local memory only\n";
             }
         }
         if g["shared_state"] == "unavailable" {

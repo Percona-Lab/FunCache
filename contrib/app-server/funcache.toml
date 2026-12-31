@@ -13,8 +13,7 @@ local_size = "256MB"
 # Which ones are worth it, FunCache measures by itself. Without this section, each server caches alone.
 [fdb]
 cluster_file = "/etc/foundationdb/fdb.cluster"
-# For all results together.
-max_size = "8GB"
+# The results are on cache nodes: at least one is needed. See docs/shared-cache.md and contrib/cache-node
 
 [admin]
 listen = "127.0.0.1:3380"

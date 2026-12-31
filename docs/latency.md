@@ -9,9 +9,11 @@ Measured on 2026-12-31, one connection, a query for one row by primary key. The 
 |---|---|---|---|
 | without a proxy | 55 µs | | |
 | **FunCache** | **80 µs (+25)** | **87 µs (+32)** | **23 µs** |
-| FunCache with a shared cache | 80 µs (+25) | 86 µs (+32) | 23 µs |
+| FunCache with a [shared cache](shared-cache.md)* | 83 µs (+27) | 88 µs (+32) | 23 µs |
 | MaxScale 24.02 | 78 µs (+23) | 87 µs (+32) | 23 µs |
 | ProxySQL 3.0 | 112 µs (+57) | 117 µs (+62) | 25 µs |
+
+\* From a second run with a cache node, in which FunCache alone took 81, 87 and 23 µs. A query as fast as this one [does not ask the cache node](design.md#when-the-shared-cache-is-asked).
 
 | PostgreSQL 18 | Not cached | Miss, then stored | From the cache |
 |---|---|---|---|

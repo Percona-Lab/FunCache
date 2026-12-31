@@ -1,0 +1,27 @@
+[Unit]
+Description=FunCache cache node
+Documentation=https://github.com/Percona-Lab/FunCache/blob/main/docs/shared-cache.md
+After=network-online.target foundationdb.service
+Wants=network-online.target
+
+[Service]
+# As a user of its own: useradd --system funcache
+User=funcache
+Group=funcache
+ExecStart=/usr/local/bin/funcache node -c /etc/funcache/node.toml
+Restart=always
+RestartSec=200ms
+# Longer than leave_time.
+TimeoutStopSec=45s
+LimitNOFILE=65536
+# Above node.size.
+MemoryMax=10G
+NoNewPrivileges=true
+ProtectSystem=strict
+# FoundationDB updates its cluster file when its coordinators change.
+ReadWritePaths=-/etc/foundationdb
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -247,10 +247,7 @@ struct Shared {
     short_ttl: u64,
     /// Not asked, because that takes longer than it would save.
     not_worth: u64,
-    /// Queries that ran on two proxies at the same time, because they did not wait for the lock.
-    ran_twice: u64,
     average_lookup_ms: Option<f64>,
-    average_lock_ms: Option<f64>,
     errors: u64,
 }
 
@@ -375,8 +372,9 @@ fn rows_of(a: &App, s: &Slice) -> Vec<Row> {
 pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
     let s = slice(a, since_ms)?;
     let rows = rows_of(a, &s);
-    let max = a.quota.load().shared_size.map_or(a.cfg.fdb.max_size.0, |q| q.0.min(a.cfg.fdb.max_size.0));
-    let shared = a.shared.as_ref().map(|x| (!x.down.load(Relaxed), x.bytes.load(Relaxed), max));
+    let max = a.shared.as_ref().map_or(0, |s| s.cluster.size());
+    let max = a.quota.load().shared_size.map_or(max, |q| q.0.min(max));
+    let shared = a.shared.as_ref().map(|x| (x.cluster.any_up(), x.bytes.load(Relaxed), max));
     let t = a.reg.stripes.totals();
     let local = (t.local_entries as usize, t.local_bytes, a.local().capacity());
     let mut r = make(&s, rows, local, shared, a.cfg.prefetch.enabled);
@@ -384,8 +382,7 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
     r.node = a.node.clone();
     r.server_group = a.cfg.cluster.clone();
     if let (Some(r), Some(s)) = (&mut r.shared, &a.shared) {
-        let ms = |x: Option<f64>| x.map(|us| us / 1000.0);
-        (r.average_lookup_ms, r.average_lock_ms) = (ms(s.costs.look.get()), ms(s.costs.lock.get()));
+        r.average_lookup_ms = s.cluster.look.get().map(|us| us / 1000.0);
     }
     r.changes = a.changes.on.then(|| Changed {
         working: a.changes.working(),
@@ -500,7 +497,7 @@ fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<
     if shared.is_some() {
         if t.shared_full > 0 {
             advice.push(format!(
-                "The shared cache was full: {} results were not stored. Raise fdb.max_size or shorten TTLs.",
+                "The quota of the shared cache was used up: {} results were not stored. Raise quota.shared_size or shorten TTLs.",
                 n(t.shared_full)
             ));
         }
@@ -598,9 +595,7 @@ fn make(s: &Slice, mut rows: Vec<Row>, local: (usize, u64, u64), shared: Option<
             not_stored_full: t.shared_full,
             short_ttl: t.shared_short_ttl,
             not_worth: t.shared_not_worth,
-            ran_twice: t.shared_twice,
             average_lookup_ms: None,
-            average_lock_ms: None,
             errors: t.shared_errors,
         }),
         changes: None,
@@ -789,7 +784,7 @@ impl Report {
             )?;
             writeln!(o, "  {} results stored, {} before compression", n(s.stored), size(s.stored_bytes))?;
             if s.short_ttl > 0 {
-                writeln!(o, "  {} times it was not asked, because the TTL is below fdb.min_ttl", n(s.short_ttl))?;
+                writeln!(o, "  {} times it was not asked, because the TTL is below shared.min_ttl", n(s.short_ttl))?;
             }
             if s.not_worth > 0 {
                 writeln!(
@@ -798,9 +793,6 @@ impl Report {
                     n(s.not_worth),
                     od(s.average_lookup_ms)
                 )?;
-            }
-            if s.ran_twice > 0 {
-                writeln!(o, "  {} queries ran on two proxies at the same time", n(s.ran_twice))?;
             }
             if s.errors > 0 {
                 writeln!(o, "  {} errors", n(s.errors))?;

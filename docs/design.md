@@ -7,7 +7,7 @@ From their documentation, December 2026. "?" means the documentation does not sa
 | | ProxySQL | MaxScale 24.02 | ReadySet (shallow) | FunCache |
 |---|---|---|---|---|
 | Choose by | query rules, comment | rules on table, column, query, user | cache per query, hint, automatic | comment, query, user, table age |
-| Shared between proxies | no built-in option documented | Redis, Memcached | ? | FoundationDB |
+| Shared between proxies | no built-in option documented | Redis, Memcached | ? | its own cache nodes |
 | Many clients, one miss | ? | only at soft TTL | yes | yes, also across proxies |
 | Refresh before expiry | next client triggers it | next client triggers it | on a hit, or on a schedule | by the proxy, if the result is popular |
 | Prepared statements | yes, recent versions | no | ? | yes |
@@ -54,82 +54,49 @@ when it prepares or refreshes a statement. An ordinary comment is sent unchanged
    flags that change the response, the text without comments, and the parameters of a prepared statement.
 4. Local tier. A hit is the server's original response, sent as it is. Only the transaction flags are adapted.
 5. On a miss, one session becomes the leader for that key and the others wait.
-6. The leader asks FoundationDB, [if that is worth the time](#when-the-shared-cache-is-asked). If the result is there, done.
-   If another proxy holds the lease (the lock) for the key, it waits for that proxy. Otherwise it takes the lease, before or
-   while the query runs.
+6. The leader asks the cache node to which the key belongs, [if that is worth the time](#when-the-shared-cache-is-asked). If the result is there, done.
+   If another proxy holds the lease (the right to run the query), it waits for that proxy. Otherwise the answer is the lease.
 7. The leader runs the query on its own server connection. Rows go to its client as they arrive and are
    collected at the same time. A slow client does not hold up the others.
-8. The result goes to the waiting clients and the local tier, then in the background to FoundationDB, which also
-   releases the lease.
+8. The result goes to the waiting clients and the local tier, then in the background to the cache node, which also
+   ends the lease and passes the result to other proxies that wait.
 
-Every new result goes to FoundationDB at once, not only when it proves popular or leaves local memory. Other proxies that
-wait for the same result get it this way, and it survives a restart of the proxy. The price is one write for every
-result, wasted for queries that never repeat. Other choices, such as writing on the second use, have not been compared
-by measurement yet. `funcache report` shows how much was stored and how often something was found.
+Every new result that is shared goes to its node at once, not only when it proves popular or leaves local memory. Other proxies that
+wait for the same result get it this way, and it survives a restart of the proxy. The price is sending every
+result, wasted for queries that never repeat. `funcache report` shows how much was stored and how often something was found.
 
 If the result cannot be shared (too large, or with warnings), the waiting clients run the query themselves, at most
 `max_same_query` at a time, so that waiting does not turn into a stampede. After three such results in a row for a query
 pattern, clients no longer wait for each other but start at once, within the same limit, until a result of that pattern
 can be stored again.
 
-If the leader fails, one of the waiting clients takes over. If a whole proxy fails, its lease ends after 3 s. A proxy that
-only stood still and finishes later does not replace a newer result in FoundationDB with its older one. SQL
+If the leader fails, one of the waiting clients takes over. If a whole proxy fails, its leases end with its connections, or after 3 s of silence. A proxy that
+only stood still and finishes later does not replace a newer result with its older one. SQL
 errors are given to all waiting clients, but not stored.
 
 ## When the shared cache is asked
 
-A lookup in FoundationDB is a trip over the network, and a lock is a commit that has to reach the disk. A MySQL server on the same machine
-answers simple queries faster than that. On our test server, with everything on one machine, a lookup took 0.5 ms and the
-lock 1.5 to 2 ms; in a real network both take longer. So FunCache compares, for each pattern of queries, what it has measured lately:
+[Cache nodes](shared-cache.md) keep the results that proxies share. A lookup there is a trip over the network. A database on the same machine
+answers simple queries faster than that. So FunCache compares, for each pattern of queries, what it has measured lately:
 
 - **How long the query runs**, including the way to the database.
 - **How long a lookup takes** in this proxy. Without traffic to learn from, it measures one every few seconds.
 - **How often a lookup finds something.** With a single proxy that is rare: what has expired locally has expired there too.
 
-A pattern uses the shared cache if the time saved per lookup, `run time × part found`, is more than `fdb.share_gain` (2) times the time
+A pattern uses the shared cache if the time saved per lookup, `run time × part found`, is more than `shared.share_gain` (2) times the time
 of a lookup. All others stay local: neither asked nor stored. If the database gets slow, more patterns
 qualify by themselves.
 
-- **To notice when a pattern is found more often**, one in `fdb.share_sample` (64) of its results is shared all the same, the same ones in all
+- **To notice when a pattern is found more often**, one in `shared.share_sample` (64) of its results is shared all the same, the same ones in all
   proxies. Not for queries that are faster than a lookup, where it could not help.
-- **Very slow queries are always shared**: FunCache assumes that at least 1% is found (`fdb.share_min_found`), so with the defaults this
+- **Very slow queries are always shared**: FunCache assumes that at least 1% is found (`shared.share_min_found`), so with the defaults this
   is the case from 200 times the time of a lookup.
 - **A pattern that has not run yet** is asked for.
-- `fdb.share = "always"` asks for every result. Choose it if the shared cache should take work off the database rather than save time, or
-  should fill the local caches again after a restart.
+- `shared.share = "always"` asks for every result. Choose it if the shared cache should take work off the database rather than save time, or
+  should fill the local caches again after a restart. Each query that is not in the local cache then takes one round trip to the node longer.
 
-The same query runs only once **within a proxy**, always; that is a look into a table in memory. **Between proxies** it takes the lock,
-which has its price, so that depends on the query too:
-
-| Run time of the query | Lock | Can two proxies run it at the same time? |
-|---|---|---|
-| over 10 times that of taking the lock (`fdb.lock_first`), or not known | before the query starts | no |
-| less | taken while the query runs already | if both start within the few milliseconds until the lock is there |
-| less than taking the lock | none | yes, each proxy once |
-
-A lookup sees the locks of others, so a proxy that comes later waits in the second case as well. `fdb.lock_first = 0` always takes the lock first.
-What a miss costs, with MySQL on the same machine and FoundationDB behind a simulated network with a round trip of 1 ms (one client, one run, median):
-
-| Query without a cached result | Time |
-|---|---|
-| MySQL without FunCache | 0.27 ms |
-| only the local cache | 0.40 ms |
-| with the shared cache, `auto` | 0.39 ms |
-| with the shared cache, `always` | 3.48 ms |
-| before these rules: always, and with the lock first | 9.03 ms |
-
-**What a lookup costs.** Read exactly, it takes two round trips: FoundationDB first says which version is the latest, then reads it. For results that are probably there, and for
-all queries that take the lock anyway, FunCache reads as of a moment ago instead, at most `fdb.read_age` (100 ms), and saves the first trip. Such a view can miss a result that was stored in this time, but never shows one that must not be used: expiry, flushes and changes of
-tables are checked on every result that is found. Where missing the start of the same query elsewhere would matter, it looks again exactly. Measured with a simulated round trip of 0.5 ms (3,000 small results, medians, two runs each):
-
-| Clients | `read_age = 0` | `100ms` (default) |
-|---|---|---|
-| 1 | 1.76 ms | 0.77 ms |
-| 6 | 1.84 ms | 0.83 ms |
-| 32 | 2.13 ms | 1.3 ms |
-
-**What storing costs.** A result is stored as soon as it is there (`fdb.store_uses = 1`), in the background. If many results are asked for only once, `store_uses = 2` stores a result only
-when it is used again, which saves these writes; other proxies then find it later. Results of queries slow enough to take the lock first are always stored at once, since other proxies wait for them.
+The same query runs only once **within a proxy**, always; that is a look into a table in memory. **Between proxies** it runs once if it uses the shared cache: the lookup that finds nothing also brings
+the right to run the query, so this costs no further trip. Two proxies that do not ask can both run it.
 
 `funcache explain` tells for a query what applies now and the times behind it, `funcache report` how often the shared cache was left out.
 
@@ -190,8 +157,7 @@ memory set aside for each, which does not work with thousands of accounts.
 If groups share a port, the proxy greets the client before it knows the user. It offers only what the servers of all groups on the port can do,
 and picks the group and the server when it reads the login packet. The password is not needed for that: the server asks for it as always.
 
-In FoundationDB the index entry of a result says whose it is and how large, and a sum per user is changed in the same
-transaction that stores, replaces or removes it.
+A cache node knows for every result whose it is, and keeps a sum per user in each group.
 
 ### Request units
 
@@ -204,10 +170,12 @@ The weights (`Work` in `limiter.rs`) are the processor time of the proxy, measur
 | µs per query | 100 B | 10 KB | 100 KB | 1 MB |
 |---|---|---|---|---|
 | answered from local memory | 29 | 33 | 55 | 325 |
-| answered from FoundationDB | 190 | 217 | 465 | 1,700 |
+| answered from the shared cache* | 190 | 217 | 465 | 1,700 |
 | passed on | 69 | 77 | 155 | 600 |
 | not in the cache, stored locally | 82 | 112 | 300 | 1,350 |
-| the same, and stored in FoundationDB | 520 | 587 | 855 | 3,450 |
+| the same, and stored in the shared cache* | 520 | 587 | 855 | 3,450 |
+
+\* Measured when results were still kept in FoundationDB, and not again with cache nodes.
 
 One key per tenant has two buckets. The savings fill with what the tenant earns, and hold
 what it earns in `burst_seconds`. The other one fills with the burst rate and holds one second of it. Proxies take from both
@@ -218,12 +186,12 @@ get in each other's way.
 A query takes the price of an answer from memory when it starts, and the difference is settled at the end. Those who have to wait stand in line, in order of
 arrival.
 
-### Sizes in FoundationDB
+### Sizes in the shared cache
 
-A sum per user is exact; the size of a group is FoundationDB's estimate, which costs nothing to keep. Each proxy looks at both about once per second and adds what it
-stores itself until then. Without that, a limit of 5 MB ended at 15 MB when 3 MB of new results arrived per second.
+The proxies ask each node about once per second how much a group and its users have there, add this up, and add what they
+store themselves until then. Without that, a limit of 5 MB ended at 15 MB when 3 MB of new results arrived per second.
 
-Usage by hour is kept with atomic additions, so proxies never conflict there.
+Usage by hour is kept in FoundationDB with atomic additions, so proxies never conflict there.
 
 ## Following changes
 
@@ -272,16 +240,14 @@ The report, `funcache status` and the metrics show how much is saved.
 
 ## FoundationDB
 
-Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies, their statistics, connections, saved request units and usage records live under `s/`; a version key is watched, so changes
-reach all proxies at once. `s/i/` has the changes of tables, the position in the binary log and the lease of the proxy that reads it. Results live under `e/`, compressed with LZ4 and split into 90 kB values.
-`l/` holds leases and `x/` an index by expiry time that every proxy helps to sweep.
+It holds what all proxies must agree on, but no results. Everything of a server group is below `prefix/name/`. Rules, flush times, the list of proxies, their statistics, connections, saved request units and usage records live under `s/`; a version key is watched, so changes
+reach all proxies at once. `s/i/` has the changes of tables, the position in the binary log and the lease of the proxy that reads it. The list of cache nodes, for all groups, is below `prefix//m/`.
 
-FoundationDB does not evict by itself. When results exceed `fdb.max_size`, no new ones are stored until
-expired ones have been removed. Results do not need to be durable, so a separate cluster with the memory engine
-(`cache_cluster_file`) is a good choice; rules should be on a durable one.
+Until December 2026 the results were there too. They moved to [cache nodes](shared-cache.md) because a cache does not need what FoundationDB is good at, and paid for it: a lookup took two trips, a lock had to reach the disk,
+FoundationDB does not evict, and a cluster without copies stopped completely when one server was lost.
 
-If FoundationDB does not answer within `fdb.timeout`, the proxy continues with its local tier and checks in the
-background until it is back. Proxies that start during an outage fail, because they cannot know the rules.
+If FoundationDB does not answer within `fdb.timeout`, the proxy continues with what it knows and checks in the
+background until it is back. Proxies that start during an outage pass everything on, because they cannot know the rules.
 
 Times are compared between proxies, so their clocks must be synchronized. A difference shifts the age of shared
 results by the same amount.

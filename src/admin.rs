@@ -7,7 +7,7 @@ use crate::limiter::Limiter;
 use crate::mcp::{self, Access};
 use crate::policy::{Change, InTransaction, No, QueryRule, Reads, Source, TableRule, UserRule};
 use crate::report::{self, pct};
-use crate::sharing::{self, Lock};
+use crate::sharing;
 use crate::stats::{self, BUCKETS_US, Digest, HistCounts, Row, SOURCE_NAMES, now_ms};
 use crate::tenants::{Tenant, UsageCounts};
 use crate::topology::Server;
@@ -163,7 +163,7 @@ async fn trace_status(One(a): One) -> Out {
     let c = &a.cfg;
     let memory = std::fs::read_to_string("/proc/meminfo").ok();
     let memory = memory.and_then(|m| m.split_whitespace().nth(1)?.parse::<u64>().ok()).map(|k| k * 1024);
-    let latency = a.shared.as_ref().map(|s| s.costs.look.get());
+    let latency = a.shared.as_ref().map(|s| s.cluster.look.get());
     Ok(Json(json!({
         "trace": a.reg.stripes.trace.status(),
         "machine": { "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()), "memory_bytes": memory },
@@ -179,7 +179,7 @@ async fn trace_status(One(a): One) -> Out {
             "prefetch": { "enabled": c.prefetch.enabled, "min_hits": c.prefetch.min_hits, "max_age_ms": c.prefetch.max_age.0,
                 "concurrency": c.prefetch.concurrency, "max_slowdown": c.prefetch.max_slowdown, "max_saturation": c.prefetch.max_saturation, "borrow_max_ms": c.prefetch.borrow_max.0, "account": c.prefetch.user.is_some() },
             "invalidation": { "enabled": a.changes.on, "min_ttl_ms": c.invalidation.min_ttl.0, "fallback_ttl_ms": c.invalidation.fallback_ttl.0 },
-            "shared": a.shared.is_some().then(|| json!({ "share": format!("{:?}", c.fdb.share), "min_ttl_ms": c.fdb.min_ttl.0, "lookup_us": latency })),
+            "shared": a.shared.is_some().then(|| json!({ "share": format!("{:?}", c.shared.share), "min_ttl_ms": c.shared.min_ttl.0, "lookup_us": latency })),
             "pool": c.pool.enabled,
         },
     })))
@@ -198,30 +198,29 @@ struct AskExplain {
 /// Does this pattern use the shared cache at the moment, and why?
 fn shared_cache(a: &App, d: &Digest, ttl_ms: u64) -> Value {
     let Some(s) = &a.shared else { return json!("none is configured") };
-    let f = &a.cfg.fdb;
+    if s.cluster.all().is_empty() {
+        return json!({ "used": false, "why": "there are no cache nodes" });
+    }
+    let f = &a.cfg.shared;
     if ttl_ms < f.min_ttl.0 {
-        return json!({ "used": false, "why": "the TTL is below fdb.min_ttl" });
+        return json!({ "used": false, "why": "the TTL is below shared.min_ttl" });
     }
     // A key outside of the sample.
-    let plan = sharing::plan(f, &s.costs, d, 1);
+    let look = s.cluster.look.get();
+    let used = sharing::worth(f, look, d, 1);
     let ms = |x: Option<f64>| x.map(|us| (us / 10.0).round() / 100.0);
     json!({
-        "used": plan.is_some(),
-        "why": match (f.share, d.run_us.get(), plan) {
-            (Share::Always, ..) => "fdb.share = \"always\"",
+        "used": used,
+        "why": match (f.share, d.run_us.get(), used) {
+            (Share::Always, ..) => "shared.share = \"always\"",
             (_, None, _) => "it has not run yet, so nothing is known about its speed",
-            (.., Some(_)) => "it saves time",
-            (.., None) if f.share_sample > 0 => "asking would take longer than it saves; only a sample does",
-            (.., None) => "asking would take longer than it saves",
+            (.., true) => "it saves time",
+            (.., false) if f.share_sample > 0 => "asking would take longer than it saves; only a sample does",
+            (.., false) => "asking would take longer than it saves",
         },
         "query_ms": ms(d.run_us.get()),
-        "lookup_ms": ms(s.costs.look.get()),
+        "lookup_ms": ms(look),
         "found_pct": d.found.get().map(|x| (x * 100.0).round()),
-        "lock": plan.map(|l| match l {
-            Lock::First => "taken before the query starts",
-            Lock::Behind => "taken while the query runs",
-            Lock::No => "none: the query is faster",
-        }),
     })
 }
 
@@ -349,7 +348,7 @@ async fn groups(State(all): S, uri: Uri) -> Out {
             "evicted": t.evicted,
             "shared_bytes": a.shared.as_ref().map(|s| s.bytes.load(Relaxed)),
             "shared_quota_bytes": quota.shared_size.map(|s| s.0),
-            "shared_max_bytes": a.shared.as_ref().map(|_| a.cfg.fdb.max_size.0),
+            "shared_max_bytes": a.shared.as_ref().map(|s| s.cluster.size()),
             "connections": a.reg.open.load(Relaxed),
             "connections_active": a.reg.stripes.doing()[0],
             "connections_elsewhere": a.elsewhere.load(Relaxed),
@@ -599,9 +598,16 @@ async fn status_of(a: &App) -> Value {
             "compressed_entries": t.local_packed, "saved_bytes": t.local_saved,
             "own": a.own_local() },
         "shared_cache": a.shared.as_ref().map(|s| json!({
-            "available": !s.down.load(Relaxed), "bytes": s.bytes.load(Relaxed),
-            "max_bytes": a.cfg.fdb.max_size.0, "quota_bytes": a.quota.load().shared_size.map(|q| q.0),
-            "full": s.full.load(Relaxed) })),
+            "available": s.cluster.any_up(), "bytes": s.bytes.load(Relaxed),
+            "max_bytes": s.cluster.size(), "quota_bytes": a.quota.load().shared_size.map(|q| q.0),
+            "quota_used_up": s.full.load(Relaxed),
+            "lookup_ms": s.cluster.look.get().map(|us| us / 1000.0),
+            "found_at_previous_node": s.cluster.moved_results.load(Relaxed),
+            "nodes": s.cluster.all().iter().map(|n| {
+                let x = n.stats.load();
+                json!({ "address": n.record.address, "available": n.up(), "leaving": n.leaving.load(Relaxed), "since": n.since(),
+                    "bytes": x.bytes, "max_bytes": n.record.size, "entries": x.entries, "evicted": x.evicted })
+            }).collect::<Vec<_>>() })),
         "shared_state": state,
         "invalidation": changes_of(a),
         "running_queries_shared_by_clients": a.local().flights.len(),
@@ -1094,13 +1100,37 @@ fn metrics_of(a: &App, p: &mut Page) {
         &[("shared", t.early_shared as f64), ("database", t.early_miss as f64)],
     );
     if let Some(s) = &a.shared {
-        p.one("shared_cache_available", "gauge", "1 if the shared cache answers.", !s.down.load(Relaxed) as u8 as f64);
-        p.one("shared_cache_bytes", "gauge", "Size of the shared cache, compressed.", s.bytes.load(Relaxed) as f64);
+        p.one(
+            "shared_cache_available",
+            "gauge",
+            "1 if at least one cache node answers.",
+            s.cluster.any_up() as u8 as f64,
+        );
+        let nodes = s.cluster.all();
+        let mut each = |name: &str, kind: &str, help: &str, f: &dyn Fn(&crate::shared::Peer) -> f64| {
+            p.head(name, kind, help);
+            nodes.iter().for_each(|n| p.line(name, &[("cache_node", &n.record.address)], f(n)));
+        };
+        each("cache_node_available", "gauge", "1 if this cache node answers.", &|n| n.up() as u8 as f64);
+        each("cache_node_bytes", "gauge", "Memory used for results, of all server groups.", &|n| {
+            n.stats.load().bytes as f64
+        });
+        each("cache_node_max_bytes", "gauge", "node.size", &|n| n.record.size as f64);
+        each("cache_node_entries", "gauge", "Results.", &|n| n.stats.load().entries as f64);
+        each("cache_node_evicted_total", "counter", "Valid results that made room for others.", &|n| {
+            n.stats.load().evicted as f64
+        });
+        p.one(
+            "shared_cache_bytes",
+            "gauge",
+            "Results of this server group in the shared cache, compressed.",
+            s.bytes.load(Relaxed) as f64,
+        );
         p.one(
             "shared_cache_max_bytes",
             "gauge",
-            "fdb.max_size, for all server groups together.",
-            a.cfg.fdb.max_size.0 as f64,
+            "Memory of all cache nodes that answer, for all server groups together.",
+            s.cluster.size() as f64,
         );
         if let Some(q) = a.quota.load().shared_size {
             p.one("shared_cache_quota_bytes", "gauge", "quota.shared_size of this server group.", q.0 as f64);
@@ -1121,7 +1151,7 @@ fn metrics_of(a: &App, p: &mut Page) {
         p.split(
             "shared_not_stored_total",
             "reason",
-            "Results kept out of the shared cache: it is full, the TTL is below fdb.min_ttl, or asking takes longer \
+            "Results kept out of the shared cache: the quota is used up, the TTL is below shared.min_ttl, or asking takes longer \
              than it saves (not_worth: neither asked nor stored).",
             &[
                 ("full", t.shared_full as f64),

@@ -2,8 +2,8 @@
 
 A caching proxy for MySQL and MariaDB, written in Rust. Applications connect to it as if it were the server.
 [PostgreSQL](docs/postgresql.md) is experimental: caching, following changes, replicas and failover work, and are tested with versions 14 and 18.
-Results are kept in two tiers: local memory for the most requested ones, and FoundationDB for everything the
-proxies share. FoundationDB is optional.
+Results are kept in two tiers: local memory for the most requested ones, and [cache nodes](docs/shared-cache.md) for what the
+proxies share. If a node is lost, only its part of the results is. Rules and the list of nodes are in FoundationDB. One proxy needs neither.
 
 > **Status: early and experimental.** It was designed, written and tested with an AI assistant and has only been
 > spot-checked by a person. It may contain mistakes. Do not put it in front of a production database yet.
@@ -49,8 +49,8 @@ mysql -h 127.0.0.1 -P 3307 -u app -p
 
 Nothing is cached until a rule or a comment says so.
 
-**For several application servers**: a small FunCache on each, reached through a Unix socket, answers fast queries from its own memory. A FoundationDB cluster behind them shares the results of expensive queries, and each of those runs once for
-all servers. FunCache finds out by itself which ones are worth it. [How to set it up, and what to expect](docs/deployment.md). A query that is not in the cache takes about 0.03 ms longer: [measured beside other proxies](docs/latency.md).
+**For several application servers**: a small FunCache on each, reached through a Unix socket, answers fast queries from its own memory. Cache nodes behind them share the results of expensive queries, and each of those runs once for
+all servers. Nodes can be added, removed and lost [while everything runs](docs/shared-cache.md). FunCache finds out by itself which ones are worth it. [How to set it up, and what to expect](docs/deployment.md). A query that is not in the cache takes about 0.03 ms longer: [measured beside other proxies](docs/latency.md).
 
 ## Choosing what to cache
 
@@ -229,6 +229,6 @@ The [test suites of MySQL and MariaDB](tests/suites/README.md) also run through 
 
 The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
 
-More: [where to run it](docs/deployment.md), [what it adds to a query](docs/latency.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
+More: [where to run it](docs/deployment.md), [the shared cache](docs/shared-cache.md), [what it adds to a query](docs/latency.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
 
 Licensed under [Apache 2.0](LICENSE).

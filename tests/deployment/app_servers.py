@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""A small FunCache on each application server, reached through a Unix socket, and FoundationDB as the shared tier.
+"""A small FunCache on each application server, reached through a Unix socket, and a cache node as the shared tier.
 
   sudo app_servers.py FUNCACHE_BINARY [--servers 4] [--rtt 0.5] [--seconds 8] [--out]
 
-Linux, root, Docker, fdbserver and fdbcli, python3 with pymysql. Each application server, the database and FoundationDB is a
-network namespace of its own on a bridge without a way out; netem adds the delay of a network. Compares three set-ups with
-the same load, then takes FoundationDB away. Removes everything at the end."""
+Linux, root, Docker, fdbserver and fdbcli, python3 with pymysql. Each application server, the database and the machine with the
+cache node and FoundationDB is a network namespace of its own on a bridge without a way out; netem adds the delay of a network. Compares three set-ups with
+the same load, then takes FoundationDB away, then the cache node. Removes everything at the end."""
 import argparse, json, os, random, secrets, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 import pymysql
 
@@ -54,6 +54,11 @@ def clean():
 
 def fdb():
     p = inside(f"{ID}-fdb", shutil.which("fdbserver") or "/usr/sbin/fdbserver", "-p", "10.77.9.3:4500", "-C", f"{D}/fdb.cluster", "-d", f"{D}/fdb", "-L", f"{D}/fdb", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); started.append(p); return p
+
+
+def node(prefix):
+    f = f"{D}/node{prefix}"; open(f + ".toml", "w").write(f'[fdb]\ncluster_file = "{D}/fdb.cluster"\nprefix = "{prefix}"\n[node]\nlisten = "10.77.9.3:3390"\nsize = "256MB"\n')
+    p = inside(f"{ID}-fdb", A.bin, "node", "-c", f + ".toml", stderr=open(f + ".log", "a")); started.append(p); time.sleep(1); return p
 
 
 class App:
@@ -112,7 +117,8 @@ try:
     print(f"{'':32}{'fast queries: median, 99%, runs':>38}{'slow queries: median, 99%, runs':>40}  errors")
     shared = f'[fdb]\ncluster_file = "{D}/fdb.cluster"\n'
     def show(name, r, n): print(f"{name:32}" + "".join(f"{pct(r[k], .5):.2f} ms {pct(r[k], .99):8.2f} ms {f'{n[k]:,} of {len(r[k]):,}' if n else '':>16}".rjust(38 if k == 'fast' else 40) for k in ("fast", "slow")) + f"{r['errors']:8}", flush=True)
-    for name, more in (("no shared tier", ""), ("shared where worth it (default)", shared), ("everything shared", shared.replace("[fdb]", '[fdb]\nshare = "always"'))):
+    for name, more in (("no shared tier", ""), ("shared where worth it (default)", shared), ("everything shared", '[shared]\nshare = "always"\n' + shared)):
+        keeper = node(len(name)) if more else None
         apps = [App(i, more + f'prefix = "{len(name)}"\n' * bool(more), name.split()[0]) for i in range(A.servers)]
         load(apps, 5); b = ran(); r = load(apps, A.seconds); n = ran(); show(name, r, {k: n[k] - b[k] for k in n})
         if name.startswith("shared"):
@@ -122,9 +128,13 @@ try:
             t0 = time.time(); threading.Timer(2, lambda: server.kill()).start(); threading.Timer(8, lambda: globals().update(server=fdb())).start(); b = ran(); r = load(apps, 12); n = ran()
             for what, x, y in (("before", 0, 2), ("without FoundationDB", 2, 8), ("after its return", 9, 12)): show("  " + what, {k: [z for z in r[k] if x <= z[0] - t0 < y] for k in ("fast", "slow")} | {"errors": r["errors"]}, None)
             print(f"  runs in these 12 s: {n['fast'] - b['fast']} fast, {n['slow'] - b['slow']} slow", flush=True)
+            # Without the only cache node.
+            back = lambda: globals().update(keeper=node(len(name))); t0 = time.time(); threading.Timer(2, lambda: keeper.kill()).start(); threading.Timer(8, back).start(); r = load(apps, 12)
+            for what, x, y in (("before", 0, 2), ("without the cache node", 2, 8), ("after its return", 9, 12)): show("  " + what, {k: [z for z in r[k] if x <= z[0] - t0 < y] for k in ("fast", "slow")} | {"errors": r["errors"]}, None)
         if name.startswith("shared"):
             server.kill(); server.wait(); apps[0].stop(); t0 = time.time(); apps[0] = App(0, more + f'prefix = "{len(name)}"\n', "again")
             r = load(apps[:1], 3); print(f"  restarted without FoundationDB: listens after {r['fast'][0][0] - t0 if r['fast'] else -1:.1f} s, {len(r['fast'])} answers, {r['errors']} errors"); why = lambda: {k: v for k, v in apps[0].totals()["not_cached"].items() if v}
             print("    not cached:", why()); server = fdb(); time.sleep(4); b = apps[0].totals()["hit_local"]; load(apps[:1], 2); print(f"  FoundationDB is back: {apps[0].totals()['hit_local'] - b} answers from the cache")
         [x.stop() for x in apps]
+        if keeper: keeper.kill(); keeper.wait()
 finally: clean()

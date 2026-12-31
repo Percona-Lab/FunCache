@@ -145,7 +145,7 @@ change ended them: if most were younger than 1 s, the cache helps little for the
 their next query goes to the server, which decides. Other users keep their results. There is nothing to switch on.
 
 - **Roles**: when a role loses something, this counts for all its members, also through other roles.
-- **Refreshes** stop for results from before. The [account for refreshes](../README.md#prefetching) may see more than the user does.
+- **Refreshes** stop for results from before. The [account for refreshes](design.md#prefetching) may see more than the user does.
 - **Open sessions.** The server lets a session keep some privileges until it ends: MySQL reads the global ones only at login, and MariaDB leaves a role active that
   the session uses. Such a session still gets its answers, as it would without FunCache, but new sessions of the user do not get results from it.
 - **Users in a group** get each other's results without a question to the server. If one of them loses privileges, FunCache writes a warning to its log. Change the rule then.

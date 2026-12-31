@@ -115,6 +115,8 @@ section!(Config {
     prefetch: Prefetch = Prefetch::default(),
     pool: Pool = Pool::default(),
     fdb: Fdb = Fdb::default(),
+    shared: Shared = Shared::default(),
+    node: Node = Node::default(),
     policy: Policy = Policy::default(),
     admin: Admin = Admin::default(),
     stats: Stats = Stats::default(),
@@ -442,13 +444,13 @@ section!(Fdb {
     /// Set to enable FoundationDB for shared state (rules, flushes, statistics).
     cluster_file: Option<String> = None,
     prefix: String = "funcache".into(),
-    /// Also keep results there.
-    cache: bool = true,
-    /// Use a separate FoundationDB cluster for results.
-    cache_cluster_file: Option<String> = None,
-    max_size: Size = Size(1 << 30),
     /// How often the proxies tell each other how many connections and running queries their users have.
     exchange_interval: Ms = Ms(2_500),
+    /// Give up after this long.
+    timeout: Ms = Ms(500),
+});
+
+section!(Shared {
     /// Results with a shorter TTL stay local.
     min_ttl: Ms = Ms(1_000),
     /// Which queries use the shared cache.
@@ -459,16 +461,19 @@ section!(Fdb {
     share_sample: u64 = 64,
     /// auto: assume that at least this part of the results is found. Keeps very slow queries shared.
     share_min_found: f64 = 0.01,
-    /// Queries that take this many times as long as taking the lock on their result wait for the lock. Others start
-    /// at once. 0 = all wait.
-    lock_first: f64 = 10.0,
-    /// Store a result there when it is used for this many times: 1 = at once, 2 = when it has been useful once. Results of
-    /// slow queries, for which other proxies wait, are always stored at once.
-    store_uses: u32 = 1,
-    /// A lookup may miss what was stored in this time, which saves it one of two round trips. 0 = always up to date.
-    read_age: Ms = Ms(100),
-    /// Give up on the shared cache and ask the server after this long.
-    timeout: Ms = Ms(500),
+    /// A cache node that says nothing for this long is taken for lost: another one takes its place, or the server.
+    timeout: Ms = Ms(200),
+});
+
+section!(Node {
+    /// Set to keep results of all proxies here: address and port for the proxies.
+    listen: Option<String> = None,
+    /// How the proxies reach it, if not at that address.
+    address: Option<String> = None,
+    /// Memory for results.
+    size: Size = Size(1 << 30),
+    /// When it is stopped, it hands its results over to the other nodes, for at most this long.
+    leave_time: Ms = Ms(10_000),
 });
 
 section!(Policy {
@@ -508,10 +513,45 @@ section!(Stats {
     metrics_recent: Ms = Ms(600_000),
 });
 
+/// Settings that older versions had in another place, or for results in FoundationDB.
+/// Were there any?
+fn renamed(t: &mut toml::Table) -> bool {
+    let Some(fdb) = t.get_mut("fdb").and_then(|f| f.as_table_mut()) else { return false };
+    let before = fdb.len();
+    let mut moved = toml::Table::new();
+    for k in ["min_ttl", "share", "share_gain", "share_sample", "share_min_found"] {
+        if let Some(v) = fdb.remove(k) {
+            tracing::warn!("the setting fdb.{k} is now shared.{k}");
+            moved.insert(k.into(), v);
+        }
+    }
+    for k in ["cache", "cache_cluster_file", "max_size", "lock_first", "store_uses", "read_age"] {
+        if fdb.remove(k).is_some() {
+            tracing::warn!("fdb.{k} is not used any more: results are shared by cache nodes, see docs/shared-cache.md");
+        }
+    }
+    let any = fdb.len() < before;
+    let shared = t.entry("shared").or_insert_with(|| toml::Table::new().into());
+    if let Some(s) = shared.as_table_mut() {
+        for (k, v) in moved {
+            s.entry(k).or_insert(v);
+        }
+    }
+    any
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self> {
         let t = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-        let c: Config = toml::from_str(&t).map_err(|e| anyhow!("{path}: {e}"))?;
+        let c: Config = match toml::from_str(&t) {
+            Ok(c) => c,
+            Err(e) => {
+                let mut table = toml::from_str(&t).unwrap_or_default();
+                // Otherwise the first error says better where it is.
+                let r = if renamed(&mut table) { Config::deserialize(table) } else { Err(e) };
+                r.map_err(|e| anyhow!("{path}: {e}"))?
+            }
+        };
         c.check()?;
         Ok(c)
     }
@@ -606,8 +646,20 @@ impl Config {
         ensure!(part(self.cache.compress_when_full), "cache.compress_when_full: between 0 and 1");
         ensure!(self.stats.sample < 1 << 32, "stats.sample is too large");
         ensure!(self.tls.cert.is_some() == self.tls.key.is_some(), "tls: set both cert and key");
-        ensure!(self.cache.max_result.0 <= 8 << 20, "cache.max_result: at most 8MB (one FoundationDB transaction)");
+        ensure!(self.cache.max_result.0 <= 8 << 20, "cache.max_result: at most 8MB (largest message to a cache node)");
         ensure!(!self.fdb.prefix.is_empty() && !self.fdb.prefix.contains('/'), "fdb.prefix: not empty, no '/'");
+        let n = &self.node;
+        ensure!(
+            n.listen.is_none() || self.fdb.cluster_file.is_some(),
+            "node.listen needs fdb.cluster_file: the proxies find the node there"
+        );
+        let anywhere = |l: &String| l.starts_with("0.0.0.0:") || l.starts_with("[::]:") || l.starts_with(':');
+        ensure!(
+            !n.listen.as_ref().is_some_and(anywhere) || n.address.is_some(),
+            "node.address: under which address do the proxies reach this node?"
+        );
+        ensure!(n.size.0 >= 4 * self.cache.max_result.0, "node.size: at least 4 times cache.max_result");
+        ensure!(self.shared.timeout.0 >= 10, "shared.timeout: at least 10ms");
         let local = self.admin.listen.starts_with("127.")
             || self.admin.listen.starts_with("[::1]")
             || self.admin.listen.starts_with("localhost");
@@ -707,11 +759,10 @@ impl Config {
             "invalidation.databases is for protocol = \"postgresql\": the binary log has all databases"
         );
         ensure!(self.fdb.exchange_interval.0 >= 100, "fdb.exchange_interval: at least 100ms");
-        let f = &self.fdb;
-        ensure!(f.share_gain.is_finite() && f.share_gain >= 0.0, "fdb.share_gain: a number, not negative");
-        ensure!(f.lock_first.is_finite() && f.lock_first >= 0.0, "fdb.lock_first: a number, not negative");
+        let f = &self.shared;
+        ensure!(f.share_gain.is_finite() && f.share_gain >= 0.0, "shared.share_gain: a number, not negative");
         ensure!(self.stats.metrics_recent.0 >= 1_000, "stats.metrics_recent: at least 1s");
-        ensure!((0.0..=1.0).contains(&f.share_min_found), "fdb.share_min_found: from 0 to 1");
+        ensure!((0.0..=1.0).contains(&f.share_min_found), "shared.share_min_found: from 0 to 1");
         ensure!(i.min_ttl.0 <= crate::policy::MAX_TTL_MS, "invalidation.min_ttl: at most 24h");
         Ok(())
     }
@@ -725,6 +776,17 @@ mod tests {
         let c: Config = toml::from_str(include_str!("../funcache.example.toml")).unwrap();
         c.check().unwrap();
         assert_eq!(format!("{c:?}"), format!("{:?}", Config::default()));
+    }
+    #[test]
+    fn older_settings_still_work() {
+        let old = "[fdb]\ncluster_file = \"x\"\nshare = \"always\"\nmin_ttl = \"3s\"\nmax_size = \"2GB\"\n[shared]\nmin_ttl = \"2s\"\n";
+        let mut t = toml::from_str(old).unwrap();
+        assert!(renamed(&mut t) && !renamed(&mut t.clone()));
+        let c = Config::deserialize(t).unwrap();
+        assert_eq!(
+            (c.shared.share, c.shared.min_ttl.0, c.fdb.cluster_file.as_deref()),
+            (Share::Always, 2_000, Some("x"))
+        );
     }
     #[test]
     fn unsafe_settings_are_refused() {

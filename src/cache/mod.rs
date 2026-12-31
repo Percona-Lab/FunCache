@@ -112,8 +112,6 @@ pub struct Entry {
     pub checked: AtomicU64,
     /// To be refreshed before it expires, if popular.
     pub wanted: AtomicBool,
-    /// To be stored in the shared cache when it has been used more often.
-    pub later: AtomicBool,
     /// This proxy ran the query ahead of time: count how often the result was used.
     refreshed: AtomicBool,
     /// Counted as part of the group's memory.
@@ -198,7 +196,6 @@ impl Entry {
             seen: AtomicU32::new(0),
             spec,
             wanted: AtomicBool::new(false),
-            later: AtomicBool::new(false),
             refreshed: AtomicBool::new(refreshed.is_some()),
             kept: AtomicBool::new(false),
             replaced: AtomicBool::new(false),
@@ -217,8 +214,7 @@ impl Entry {
             best_us: self.best_us,
             checked: AtomicU64::new(self.checked.load(Relaxed)),
             wanted: AtomicBool::new(self.wanted.load(Relaxed)),
-            // Only one of them counts, and only one is stored.
-            later: AtomicBool::new(self.later.swap(false, Relaxed)),
+            // Only one of them counts.
             refreshed: AtomicBool::new(self.refreshed.swap(false, Relaxed)),
             kept: AtomicBool::new(false),
             replaced: AtomicBool::new(false),

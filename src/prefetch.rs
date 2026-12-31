@@ -350,7 +350,6 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
         }
         Acquired::Busy => return Next::Retry,
         Acquired::Run(l) => l,
-        Acquired::Later => None,
     };
     let mut held = vec![];
     for l in [&tenant.db, &app.db].into_iter().filter(|l| l.on()) {

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-description = "Caching proxy for MySQL with a local and a FoundationDB cache tier"
+description = "Caching proxy for MySQL and PostgreSQL with a local and a shared cache"
 repository = "https://github.com/Percona-Lab/FunCache"
 
 [features]

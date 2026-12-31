@@ -1,21 +1,20 @@
-//! FoundationDB: the shared cache tier and the shared state (rules, flushes, node list, statistics).
+//! FoundationDB: the state that proxies share (rules, flushes, changes, limits, list of proxies and cache nodes, statistics).
+//! Results are not here but in the cache nodes, see `shared`.
 //!
-//! Layout below `<prefix>/`:
-//!   e/<key16><chunk u16>   cached response; chunk 0 starts with a header
-//!   l/<key16>              lease: who is running this query at the moment
-//!   x/<bucket u64><key16>  expiry index, swept in the background
+//! Layout below `<prefix>/<server group>/`:
 //!   s/r/{u,t,q}/<name>     rules        s/f/{a,t/..,q/..}  flush times
 //!   s/v                    version, watched by all proxies
 //!   s/u/{g,u/<user>}       saved request units     s/t/<node>  its connections by user
 //!   s/h/<hour><user>       usage: sums; s/m/{s,c}/<hour><user>: highest shared size and connections
 //!   s/i/...                changes in the database, see `follow` and `announce`
 //!   s/n/<node>             proxies      s/q/<node>/<digest> their statistics
+//! For all groups, below `<prefix>//`: m/n/<address> cache nodes, m/v version of this list, m/k their secret.
+//! Versions up to 0.1 kept results in e/, l/, x/ and c/.
 
-use super::{Key, Stored};
 use crate::invalidate::News;
 use crate::limiter::{Rate, Savings};
-use crate::pack::Shrink;
 use crate::policy::{Change, Flushes, Rules};
+use crate::shared::Record;
 use crate::usage::{Hours, Used};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -23,24 +22,6 @@ use std::future::Future;
 use std::pin::Pin;
 
 pub type Changed = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-#[cfg_attr(not(feature = "fdb"), allow(dead_code))]
-pub enum Got {
-    Hit(Stored),
-    /// Nobody has the result; the caller now holds the lease to produce it.
-    Lease,
-    /// Another proxy is running the query. The future resolves when something changed.
-    Wait(Changed),
-}
-
-#[cfg_attr(not(feature = "fdb"), allow(dead_code))]
-pub enum Look {
-    Hit(Stored),
-    /// No result. Is another proxy producing it?
-    Missing {
-        held: bool,
-    },
-}
 
 #[cfg(not(feature = "fdb"))]
 pub use stub::Fdb;
@@ -50,40 +31,25 @@ mod stub {
     /// Built without FoundationDB: no value of this type exists.
     pub enum Fdb {}
     impl Fdb {
-        pub fn open(_: &str, _: &str, _: u64, _: u64, _: std::time::Duration) -> Result<Self> {
+        pub fn open(_: &str, _: &str, _: u64, _: u64) -> Result<Self> {
             anyhow::bail!("this binary was built without FoundationDB support")
-        }
-        pub async fn look(&self, _: Key, _: bool, _: bool, _: impl Fn(&Stored) -> bool) -> Result<Look> {
-            match *self {}
-        }
-        pub async fn acquire(&self, _: Key, _: impl Fn(&Stored) -> bool) -> Result<Got> {
-            match *self {}
-        }
-        pub async fn take(&self, _: Key) -> Result<bool> {
-            match *self {}
-        }
-        pub async fn renew(&self, _: Key) -> Result<()> {
-            match *self {}
-        }
-        pub async fn release(&self, _: Key) -> Result<()> {
-            match *self {}
-        }
-        pub async fn put(&self, _: Key, _: &Stored, _: &str, _: &Shrink) -> Result<Option<u64>> {
-            match *self {}
-        }
-        pub async fn size(&self) -> Result<u64> {
-            match *self {}
         }
         pub fn group(&self, _: &str) -> Self {
             match *self {}
         }
-        pub async fn size_of_all(&self) -> Result<u64> {
+        pub async fn node_secret(&self) -> Result<[u8; 32]> {
             match *self {}
         }
-        pub async fn sweep(&self) -> Result<usize> {
+        pub async fn set_node(&self, _: &Record, _: bool) -> Result<()> {
             match *self {}
         }
-        pub async fn tenant_sizes(&self) -> Result<std::collections::HashMap<String, u64>> {
+        pub async fn remove_node(&self, _: &Record) -> Result<()> {
+            match *self {}
+        }
+        pub async fn follow_nodes(&self) -> Result<(Vec<Record>, Changed)> {
+            match *self {}
+        }
+        pub async fn forget_results(&self) -> Result<()> {
             match *self {}
         }
         pub async fn load(&self) -> Result<(Rules, Flushes, u64, Changed)> {
@@ -149,33 +115,15 @@ mod real {
     use crate::policy::{MAX_TTL_MS, QueryRule, TableRule, UserRule};
     use crate::stats::now_ms;
     use anyhow::Context;
-    use bytes::Bytes;
     use foundationdb::options::{MutationType, TransactionOption as O};
     use foundationdb::{Database, FdbError, RangeOption, Transaction};
     use futures_util::TryStreamExt;
-    use parking_lot::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::{Arc, OnceLock};
-    use std::time::{Duration, Instant};
 
-    const CHUNK: usize = 90_000;
     const LEASE_MS: u64 = 3_000;
-    const BUCKET_MS: u64 = 5_000;
-
-    /// The latest version of the database that is known, for reads that may miss the last moment. Asking for one takes
-    /// as long as the read itself.
-    #[derive(Default)]
-    struct Recent {
-        /// When it was asked for, and the version.
-        last: Mutex<Option<(Instant, i64)>>,
-        asking: AtomicBool,
-    }
 
     pub struct Fdb {
         db: Arc<Database>,
-        recent: Arc<Recent>,
-        /// Use `recent` for this long.
-        read_age: Duration,
         /// Of the installation, and of the server group within it.
         root: String,
         prefix: String,
@@ -204,17 +152,8 @@ mod real {
         }};
     }
 
-    impl Recent {
-        fn learn(&self, asked: Instant, version: i64) {
-            let mut l = self.last.lock();
-            if l.is_none_or(|l| l.0 < asked) {
-                *l = Some((asked, version));
-            }
-        }
-    }
-
     impl Fdb {
-        pub fn open(cluster_file: &str, prefix: &str, node: u64, timeout_ms: u64, read_age: Duration) -> Result<Self> {
+        pub fn open(cluster_file: &str, prefix: &str, node: u64, timeout_ms: u64) -> Result<Self> {
             NETWORK.get_or_init(|| {
                 // Called once per process. The network thread runs until the process exits, so the
                 // guard is deliberately leaked; no transaction can outlive it.
@@ -224,8 +163,6 @@ mod real {
             let db = Database::from_path(cluster_file).with_context(|| format!("opening {cluster_file}"))?;
             Ok(Fdb {
                 db: Arc::new(db),
-                recent: Default::default(),
-                read_age,
                 root: prefix.into(),
                 prefix: prefix.into(),
                 node,
@@ -235,13 +172,7 @@ mod real {
 
         /// The part of one server group.
         pub fn group(&self, name: &str) -> Self {
-            Fdb {
-                db: self.db.clone(),
-                recent: self.recent.clone(),
-                prefix: format!("{}/{name}", self.root),
-                root: self.root.clone(),
-                ..*self
-            }
+            Fdb { db: self.db.clone(), prefix: format!("{}/{name}", self.root), root: self.root.clone(), ..*self }
         }
 
         fn trx(&self) -> R<Transaction> {
@@ -257,17 +188,6 @@ mod real {
             v.extend_from_slice(kind.as_bytes());
             v.extend_from_slice(rest);
             v
-        }
-        fn chunk(&self, key: Key, n: u16) -> Vec<u8> {
-            let mut r = key.to_be_bytes().to_vec();
-            r.extend_from_slice(&n.to_be_bytes());
-            self.k("e/", &r)
-        }
-        fn entry_range(&self, key: Key) -> (Vec<u8>, Vec<u8>) {
-            (self.chunk(key, 0), self.chunk(key, u16::MAX))
-        }
-        fn lease(&self, key: Key) -> Vec<u8> {
-            self.k("l/", &key.to_be_bytes())
         }
         fn lease_value(&self) -> [u8; 16] {
             let mut v = [0; 16];
@@ -287,220 +207,6 @@ mod real {
             o.limit = (limit > 0).then_some(limit);
             o.mode = foundationdb::options::StreamingMode::WantAll;
             tr.get_ranges_keyvalues(o, true).map_ok(|kv| (kv.key().to_vec(), kv.value().to_vec())).try_collect().await
-        }
-
-        /// Does another proxy hold this lease?
-        fn held(&self, v: Option<&[u8]>) -> bool {
-            v.is_some_and(|v| {
-                v.len() == 16
-                    && v[..8] != self.node.to_be_bytes()
-                    && u64::from_be_bytes(v[8..].try_into().unwrap()) > now_ms()
-            })
-        }
-
-        /// Read a version that is at most `read_age` old. Before it gets too old, the next one is fetched in the background.
-        async fn read_recent(&self, tr: &Transaction) -> R<()> {
-            let r = &self.recent;
-            let last = r.last.lock().filter(|l| l.0.elapsed() < self.read_age);
-            let Some((at, version)) = last else {
-                let start = Instant::now();
-                let v = tr.get_read_version().await?;
-                r.learn(start, v);
-                return Ok(());
-            };
-            tr.set_read_version(version);
-            if at.elapsed() > self.read_age / 2 && !r.asking.swap(true, Relaxed) {
-                let next = self.trx().inspect_err(|_| r.asking.store(false, Relaxed))?;
-                let r = r.clone();
-                tokio::spawn(async move {
-                    let start = Instant::now();
-                    if let (Ok(()), Ok(v)) = (next.set_option(O::CausalReadRisky), next.get_read_version().await) {
-                        r.learn(start, v);
-                    }
-                    r.asking.store(false, Relaxed);
-                });
-            }
-            Ok(())
-        }
-
-        /// Fetch the result with as little work as possible: most results fit into one value, and the lease does not
-        /// matter if there is one. May overlook a result stored in the last moment.
-        /// `likely` there: then read the lease only afterwards, if needed. `recent`: may miss the last moment, but takes only one
-        /// round trip.
-        pub async fn look(&self, key: Key, likely: bool, recent: bool, good: impl Fn(&Stored) -> bool) -> Result<Look> {
-            let tr = self.trx()?;
-            tr.set_option(O::CausalReadRisky)?;
-            if recent && !self.read_age.is_zero() {
-                self.read_recent(&tr).await?;
-            }
-            let (chunk, lease) = (self.chunk(key, 0), self.lease(key));
-            let (first, held) = if likely {
-                (tr.get(&chunk, true).await?, None)
-            } else {
-                let (a, b) = tokio::try_join!(tr.get(&chunk, true), tr.get(&lease, true))?;
-                (a, Some(b))
-            };
-            if let Some(s) = self.whole(&tr, key, first.as_deref()).await?.filter(|s| s.expires > now_ms() && good(s)) {
-                return Ok(Look::Hit(s));
-            }
-            let held = match held {
-                Some(h) => h,
-                None => tr.get(&lease, true).await?,
-            };
-            Ok(Look::Missing { held: self.held(held.as_deref()) })
-        }
-        async fn whole(&self, tr: &Transaction, key: Key, first: Option<&[u8]>) -> R<Option<Stored>> {
-            let Some(first) = first else { return Ok(None) };
-            let mut rows = vec![];
-            if first.len() == CHUNK {
-                rows = self.range(tr, self.chunk(key, 1), self.chunk(key, u16::MAX), 0).await?;
-            }
-            let all = std::iter::once(first.to_vec()).chain(rows.into_iter().map(|r| r.1));
-            Ok(decode(all))
-        }
-
-        /// Take the lease for a query that is running already. False: another proxy runs it as well.
-        pub async fn take(&self, key: Key) -> Result<bool> {
-            let lease = self.lease(key);
-            retry!(self, tr, {
-                tr.set_option(O::CausalReadRisky)?;
-                let free = !self.held(tr.get(&lease, false).await?.as_deref());
-                if free {
-                    tr.set(&lease, &self.lease_value());
-                }
-                Ok(free)
-            })
-        }
-
-        /// Fetch the result, or become the one who produces it. Results that are not `good` are ignored.
-        pub async fn acquire(&self, key: Key, good: impl Fn(&Stored) -> bool) -> Result<Got> {
-            let lease = self.lease(key);
-            enum Step {
-                Hit(Stored),
-                Taken,
-                Wait(Changed),
-            }
-            let step = retry!(self, tr, {
-                tr.set_option(O::CausalReadRisky)?;
-                let (b, e) = self.entry_range(key);
-                // The lease is read with conflict checking, so only one proxy can take it.
-                let (rows, held) = tokio::try_join!(self.range(&tr, b, e, 0), async { tr.get(&lease, false).await })?;
-                let now = now_ms();
-                match decode(rows.into_iter().map(|r| r.1)).filter(|s| s.expires > now && good(s)) {
-                    Some(s) => Ok(Step::Hit(s)),
-                    None => {
-                        if self.held(held.as_deref()) {
-                            let w = tr.watch(&lease);
-                            Ok(Step::Wait(Box::pin(async move {
-                                if w.await.is_err() {
-                                    // Do not let a failing watch turn the caller's loop into a busy loop.
-                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                                }
-                            })))
-                        } else {
-                            tr.set(&lease, &self.lease_value());
-                            Ok(Step::Taken)
-                        }
-                    }
-                }
-            })?;
-            Ok(match step {
-                Step::Hit(s) => Got::Hit(s),
-                Step::Taken => Got::Lease,
-                Step::Wait(w) => Got::Wait(w),
-            })
-        }
-
-        /// Only if it is still ours: after a pause of this process another proxy may have taken over.
-        pub async fn renew(&self, key: Key) -> Result<()> {
-            let l = self.lease(key);
-            retry!(self, tr, {
-                if tr.get(&l, false).await?.is_some_and(|v| v[..8.min(v.len())] == self.node.to_be_bytes()) {
-                    tr.set(&l, &self.lease_value());
-                }
-                Ok(())
-            })
-        }
-
-        /// Give up the lease without a result, so another proxy can try at once.
-        pub async fn release(&self, key: Key) -> Result<()> {
-            let l = self.lease(key);
-            retry!(self, tr, {
-                if tr.get(&l, false).await?.is_some_and(|v| v[..8.min(v.len())] == self.node.to_be_bytes()) {
-                    tr.clear(&l);
-                }
-                Ok(())
-            })
-        }
-
-        /// The index entry of a result, by expiry. Its value says how much space it takes, and whose.
-        fn due(&self, key: Key, expires: u64) -> Vec<u8> {
-            let mut x = (expires / BUCKET_MS + 1).to_be_bytes().to_vec();
-            x.extend_from_slice(&key.to_be_bytes());
-            self.k("x/", &x)
-        }
-        /// Keep the sum for the owner of a result, in the same transaction that adds or removes it.
-        fn account(&self, tr: &Transaction, owner: &[u8], add: bool) {
-            let Some((size, name)) = owner.split_first_chunk::<4>() else { return };
-            let size = u32::from_le_bytes(*size) as i64;
-            let k = self.k("c/", name);
-            tr.atomic_op(&k, &(if add { size } else { -size }).to_le_bytes(), MutationType::Add);
-            tr.atomic_op(&k, &0i64.to_le_bytes(), MutationType::CompareAndClear);
-        }
-        /// Bytes of the results of each user.
-        pub async fn tenant_sizes(&self) -> Result<std::collections::HashMap<String, u64>> {
-            let tr = self.trx()?;
-            let base = self.k("c/", b"");
-            let rows = self.range(&tr, base.clone(), self.k("c0", b""), 0).await?;
-            let size = |v: &[u8]| v.try_into().map_or(0, i64::from_le_bytes).max(0) as u64;
-            Ok(rows.iter().map(|(k, v)| (String::from_utf8_lossy(&k[base.len()..]).into_owned(), size(v))).collect())
-        }
-
-        /// Store a result and release the lease in one step. Returns its size there, None if a newer result is there already, which happens
-        /// if this process stood still for so long that another proxy took over.
-        /// `tenant`: whose space it takes.
-        pub async fn put(&self, key: Key, s: &Stored, tenant: &str, shrink: &Shrink) -> Result<Option<u64>> {
-            let head = postcard::to_stdvec(s)?;
-            // Space there and the way to it cost more than in the local cache: any saving is worth it, but not the attempt
-            // if the results of this query never get smaller.
-            let small = s.wire.len() < 1000;
-            let body =
-                if small || shrink.promising(0.05, 50) { lz4_flex::compress_prepend_size(&s.wire) } else { vec![] };
-            if !small && !body.is_empty() {
-                shrink.learn(s.wire.len(), body.len());
-            }
-            let lz = !body.is_empty() && body.len() < s.wire.len();
-            let mut v = Vec::with_capacity(head.len() + body.len() + 5);
-            v.push(3 + lz as u8);
-            v.extend_from_slice(&(head.len() as u16).to_be_bytes());
-            v.extend_from_slice(&head);
-            v.extend_from_slice(if lz { &body } else { &s.wire });
-            anyhow::ensure!(v.len() < 9 << 20, "result too large for one transaction");
-            let x = self.due(key, s.expires);
-            let owner = [&(v.len() as u32).to_le_bytes(), tenant.as_bytes()].concat();
-            let first = self.chunk(key, 0);
-            retry!(self, tr, {
-                let old = tr.get(&first, false).await?;
-                if let Some((o, ..)) = old.and_then(|v| header(&v)) {
-                    if o.created > s.created && o.expires > now_ms() {
-                        return Ok(None);
-                    }
-                    let due = self.due(key, o.expires);
-                    if let Some(owner) = tr.get(&due, false).await? {
-                        self.account(&tr, &owner, false);
-                        tr.clear(&due);
-                    }
-                }
-                let (b, e) = self.entry_range(key);
-                tr.clear_range(&b, &e);
-                for (i, c) in v.chunks(CHUNK).enumerate() {
-                    tr.set(&self.chunk(key, i as u16), c);
-                }
-                tr.set(&x, &owner);
-                self.account(&tr, &owner, true);
-                tr.clear(&self.lease(key));
-                Ok(Some(v.len() as u64))
-            })
         }
 
         /// Take up to `want` of a tenant's request units.
@@ -538,6 +244,69 @@ mod real {
                 }
             }
             Ok(all)
+        }
+
+        /// Known to all proxies and cache nodes, made by the first that asks for it.
+        pub async fn node_secret(&self) -> Result<[u8; 32]> {
+            let mut new = [0; 32];
+            aws_lc_rs::rand::fill(&mut new).ok().context("random numbers")?;
+            let k = self.group("").k("m/k", b"");
+            retry!(self, tr, {
+                let old = tr.get(&k, false).await?.and_then(|v| v[..].try_into().ok());
+                if old.is_none() {
+                    tr.set(&k, &new);
+                }
+                Ok(old.unwrap_or(new))
+            })
+        }
+        /// Add a cache node to the list, or say that it is still there. `news`: tell all proxies at once.
+        pub async fn set_node(&self, r: &Record, news: bool) -> Result<()> {
+            let all = self.group("");
+            let (k, v) = (all.k("m/n/", r.address.as_bytes()), serde_json::to_vec(r)?);
+            retry!(self, tr, {
+                let known = tr.get(&k, false).await?.is_some();
+                tr.set(&k, &v);
+                if news || !known {
+                    tr.atomic_op(&all.k("m/v", b""), &1u64.to_le_bytes(), MutationType::Add);
+                }
+                Ok(())
+            })
+        }
+        /// Unless another process has taken its place.
+        pub async fn remove_node(&self, r: &Record) -> Result<()> {
+            let all = self.group("");
+            let k = all.k("m/n/", r.address.as_bytes());
+            retry!(self, tr, {
+                let now = tr.get(&k, false).await?.and_then(|v| serde_json::from_slice::<Record>(&v).ok());
+                if now.is_some_and(|n| n.joined == r.joined) {
+                    tr.clear(&k);
+                    tr.atomic_op(&all.k("m/v", b""), &1u64.to_le_bytes(), MutationType::Add);
+                }
+                Ok(())
+            })
+        }
+        /// The cache nodes. The returned future resolves at the next change of the list.
+        pub async fn follow_nodes(&self) -> Result<(Vec<Record>, Changed)> {
+            let all = self.group("");
+            retry!(self, tr, {
+                let rows = self.range(&tr, all.k("m/n/", b""), all.k("m/n0", b""), 0).await?;
+                let w = tr.watch(&all.k("m/v", b""));
+                let w: Changed = Box::pin(async move {
+                    if w.await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                });
+                Ok((rows.iter().filter_map(|(_, v)| serde_json::from_slice(v).ok()).collect(), w))
+            })
+        }
+        /// Remove the results that older versions kept here.
+        pub async fn forget_results(&self) -> Result<()> {
+            retry!(self, tr, {
+                for kind in ["e", "l", "x", "c"] {
+                    tr.clear_range(&self.k(kind, b"/"), &self.k(kind, b"0"));
+                }
+                Ok(())
+            })
         }
 
         fn hour(&self, kind: &str, hour: u32, name: &str) -> Vec<u8> {
@@ -594,44 +363,6 @@ mod real {
                     tr.clear_range(&self.k(kind, b""), &self.hour(kind, before, ""));
                 }
                 Ok(())
-            })
-        }
-
-        /// Approximate bytes used by cached results.
-        pub async fn size(&self) -> Result<u64> {
-            let tr = self.trx()?;
-            Ok(tr.get_estimated_range_size_bytes(&self.k("e/", b""), &self.k("e0", b"")).await? as u64)
-        }
-
-        /// The same for all server groups together, with rules and statistics.
-        pub async fn size_of_all(&self) -> Result<u64> {
-            let tr = self.trx()?;
-            let (b, e) = (format!("{}/", self.root), format!("{}0", self.root));
-            Ok(tr.get_estimated_range_size_bytes(b.as_bytes(), e.as_bytes()).await? as u64)
-        }
-
-        /// Remove expired results. Returns the number of index entries handled.
-        pub async fn sweep(&self) -> Result<usize> {
-            let now = now_ms();
-            let (b, e) = (self.k("x/", b""), self.k("x/", &(now / BUCKET_MS).to_be_bytes()));
-            retry!(self, tr, {
-                let due = self.range(&tr, b.clone(), e.clone(), 500).await?;
-                let keys: Vec<Key> =
-                    due.iter().map(|(k, _)| Key::from_be_bytes(k[k.len() - 16..].try_into().unwrap())).collect();
-                let names: Vec<_> = keys.iter().map(|k| self.chunk(*k, 0)).collect();
-                // Read with conflict checking: a result stored meanwhile must not be removed.
-                let heads = futures_util::future::try_join_all(names.iter().map(|n| tr.get(n, false))).await?;
-                for (key, head) in keys.iter().zip(heads) {
-                    if head.is_some_and(|h| header(&h).is_none_or(|(s, _, _)| s.expires <= now)) {
-                        let (b, e) = self.entry_range(*key);
-                        tr.clear_range(&b, &e);
-                    }
-                }
-                for (k, owner) in &due {
-                    self.account(&tr, owner, false);
-                    tr.clear(k);
-                }
-                Ok(due.len())
             })
         }
 
@@ -859,26 +590,5 @@ mod real {
     const LOG: u64 = 5_000;
     fn number(v: &[u8]) -> u64 {
         v.try_into().map_or(0, u64::from_be_bytes)
-    }
-
-    /// (header, compressed, offset of the body)
-    fn header(v: &[u8]) -> Option<(Stored, bool, usize)> {
-        let lz = match v.first()? {
-            // 1 and 2 were used by versions without `Stored::pos`.
-            3 => false,
-            4 => true,
-            _ => return None,
-        };
-        let n = u16::from_be_bytes([*v.get(1)?, *v.get(2)?]) as usize;
-        Some((postcard::from_bytes(v.get(3..3 + n)?).ok()?, lz, 3 + n))
-    }
-
-    fn decode(mut it: impl Iterator<Item = Vec<u8>>) -> Option<Stored> {
-        let mut v = it.next()?;
-        it.for_each(|c| v.extend_from_slice(&c));
-        let (mut s, lz, at) = header(&v)?;
-        s.wire =
-            if lz { lz4_flex::decompress_size_prepended(&v[at..]).ok()?.into() } else { Bytes::from(v).slice(at..) };
-        s.status_at.iter().all(|&a| a as usize + 2 <= s.wire.len()).then_some(s)
     }
 }

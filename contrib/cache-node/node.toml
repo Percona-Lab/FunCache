@@ -1,0 +1,11 @@
+# A cache node: memory for results that all proxies share. See docs/shared-cache.md
+[fdb]
+# The same as for the proxies.
+cluster_file = "/etc/foundationdb/fdb.cluster"
+
+[node]
+# An address of this machine that all proxies can reach, and no one else.
+listen = "10.0.0.5:3390"
+size = "8GB"
+# When stopped, it hands its results over to the other nodes. TimeoutStopSec of the service must be longer.
+leave_time = "30s"

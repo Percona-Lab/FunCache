@@ -464,8 +464,11 @@ FDB = os.environ.get("FDB_CLUSTER_FILE")
 @test
 def shared_tier(X):
     if not FDB: return print("not run without FDB_CLUSTER_FILE: shared_tier")
-    c = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "{NAME}"\nshare = "always"\n'
-    A, B = Proxy("a", c), Proxy("b", c)
+    c = f'[shared]\nshare = "always"\n[fdb]\ncluster_file = "{FDB}"\nprefix = "{NAME}"\n'
+    # A proxy can be a cache node too.
+    A, B = Proxy("a", c + '[node]\nlisten = "127.0.0.1:0"\nsize = "32MB"\n'), Proxy("b", c)
+    nodes = lambda x: sum(n["available"] for n in x.http("GET", "/v1/status")["shared_cache"]["nodes"]); end = time.time() + 10
+    while (nodes(A), nodes(B)) != (1, 1): assert time.time() < end, "no cache node"; time.sleep(0.05)
     v = table("sh"); w = table("sh2", rows=1, slow=0.6); h = "/* sqlcache: ttl=60s, prefetch=off */ select u from "
     with A.connect() as a, B.connect() as b, B.connect("other") as o:
         for how in (False, True):

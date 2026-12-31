@@ -144,7 +144,7 @@ address = "blog-db:3306"
 ```
 
 `listen`, `backend`, `reads`, `policy`, `quota`, `user_quota` and `user_quotas` are set per group; `monitor` and `prefetch` can be. The name is part of
-the key of every shared result, so proxies with the same `fdb.prefix` share results between groups of the same name.
+the key of every shared result, so proxies with the same `fdb.prefix` share results and cache nodes between groups of the same name.
 Changing a name starts with an empty cache and no rules.
 
 Commands for one group take `--server-group shop` (`-g`), or the environment variable `FUNCACHE_SERVER_GROUP`.
@@ -198,7 +198,7 @@ request_units = 5000
 | | Group | User |
 |---|---|---|
 | `local_size` | a part of `cache.local_size` for this group alone, in each proxy. It cannot push out results of others, nor they its own | a limit in each proxy, with no memory set aside. The user's own oldest results that nobody used lately make room for new ones |
-| `shared_size` | when the results in FoundationDB reach it, no new ones are stored until some expire. They are still kept in local memory | the same |
+| `shared_size` | when the results in the shared cache reach it, no new ones are stored until some expire. They are still kept in local memory | the same |
 | `max_connections` | further clients get error 1040, "Too many connections" | error 1203, after the server has checked the password: failed logins of strangers cannot use up the limit |
 | `request_units` | queries wait when the units are used up, see below | the same |
 | `database_*` | queries to the database wait, and fail after `database_wait`, see [below](#limits-of-the-database) | the same |
@@ -211,14 +211,13 @@ request_units = 5000
 | | All | One group | One user |
 |---|---|---|---|
 | Local memory, per proxy | `cache.local_size` (256 MB, at least 1 MB) | `quota.local_size`, reserved | `local_size`, a limit |
-| FoundationDB | `fdb.max_size` (1 GB) | `shared_size` | `shared_size` |
+| Shared cache | `node.size` (1 GB) of all [cache nodes](shared-cache.md) together | `shared_size` | `shared_size` |
 
 - Groups without a part of their own share what is left of `cache.local_size`. The results used most stay, whoever they belong to.
   The parts of all groups must fit, and leave 1 MB.
 - Limits of users may add up to more than there is.
 - With `cache.compress`, the compressed size counts, so [more results fit](design.md#compressed-results).
-- Sizes in FoundationDB are those of the compressed results. FoundationDB keeps several copies of them and an index, so it needs more disk space or memory than that,
-  depending on its redundancy mode.
+- Sizes in the shared cache are those of the compressed results, and 200 bytes for each. When a node is full, it removes the results used least, whoever they belong to.
 - The proxies look at the sizes about once per second and add what they store in between. A limit can be exceeded by what the other proxies
   store in that second. When it has been reached, storing starts again below 95%.
 
@@ -232,10 +231,10 @@ One unit is a small answer from local memory. The rest is in proportion to the p
 | | Units | and for each 100 KB of the result |
 |---|---|---|
 | answer from local memory, or from another client's running query | 1 | 1 |
-| answer from FoundationDB | 7 | 5 |
+| answer from the shared cache | 7 | 5 |
 | query passed to the database, result not kept | 2 | 2 |
 | query passed to the database that fills the cache, or a refresh | 3 | 4 |
-| storing a result in FoundationDB, in addition | 15 | 10 |
+| storing a result in the shared cache, in addition | 15 | 10 |
 
 In our measurements one processor core did 35,000 to 50,000 units per second. `funcache groups` and `funcache users` show what is used now,
 which is the best start for choosing a limit. How long queries run on the database does not matter here, and the work of the FoundationDB servers is

@@ -215,13 +215,11 @@ counters!(
         shared_errors: AtomicU64,
         shared_stored: AtomicU64,
         shared_stored_bytes: AtomicU64,
-        /// Not stored there: no space, TTL below `fdb.min_ttl`.
+        /// Not stored there: quota used up, TTL below `shared.min_ttl`.
         shared_full: AtomicU64,
         shared_short_ttl: AtomicU64,
         /// Left alone, because asking takes longer than it saves.
         shared_not_worth: AtomicU64,
-        /// The query was already running when another proxy turned out to run it too.
-        shared_twice: AtomicU64,
         pool_reused: AtomicU64,
     }
 );

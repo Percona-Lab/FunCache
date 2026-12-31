@@ -20,6 +20,7 @@ mod policy;
 mod prefetch;
 mod query;
 mod report;
+mod shared;
 mod sharing;
 mod sql;
 mod stats;
@@ -61,6 +62,11 @@ enum Cmd {
     Serve {
         #[arg(short, long)]
         config: Option<String>,
+    },
+    /// Run only a cache node: keep results in memory for the proxies ([node] and [fdb] in the configuration)
+    Node {
+        #[arg(short, long)]
+        config: String,
     },
     /// Show the state of a proxy
     Status,
@@ -317,7 +323,12 @@ struct Flush {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Cmd::Serve { config } = &cli.cmd {
+    let run = match &cli.cmd {
+        Cmd::Serve { config } => Some((config.as_ref(), false)),
+        Cmd::Node { config } => Some((Some(config), true)),
+        _ => None,
+    };
+    if let Some((config, only_node)) = run {
         let filter = tracing_subscriber::EnvFilter::try_from_env("FUNCACHE_LOG").unwrap_or_else(|_| "info".into());
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
         let cfg = match config {
@@ -336,7 +347,8 @@ fn main() -> Result<()> {
         if cfg.threads > 0 {
             b.worker_threads(cfg.threads);
         }
-        return b.enable_all().build()?.block_on(serve(cfg));
+        let rt = b.enable_all().build()?;
+        return rt.block_on(async { if only_node { node(cfg).await } else { serve(cfg).await } });
     }
     ctl(&cli)
 }
@@ -354,8 +366,41 @@ fn raise_file_limit() -> u64 {
     }
 }
 
+async fn stopped() -> Result<()> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = term.recv() => Ok(()),
+        r = tokio::signal::ctrl_c() => Ok(r?),
+    }
+}
+
+/// Leave the list of nodes. A second signal ends it at once.
+async fn leave(n: shared::server::Node) {
+    tokio::select! {
+        _ = n.leave() => {}
+        _ = stopped() => {}
+    }
+}
+
+async fn node(cfg: config::Config) -> Result<()> {
+    let common = app::Common::new(cfg)?;
+    let state = common.state.as_ref().context("fdb.cluster_file is needed: the proxies find the node there")?;
+    let n = shared::server::start(&common.cfg, state).await?.context("node.listen is needed")?;
+    stopped().await?;
+    leave(n).await;
+    Ok(())
+}
+
 async fn serve(cfg: config::Config) -> Result<()> {
     let common = Arc::new(app::Common::new(cfg)?);
+    if let Some(c) = &common.cluster {
+        c.start().await;
+        if c.all().is_empty() && common.cfg.node.listen.is_none() {
+            tracing::warn!(
+                "there are no cache nodes, so results are not shared: start `funcache node` somewhere (docs/shared-cache.md)"
+            );
+        }
+    }
     let mut groups = vec![];
     let mut ports = vec![];
     for g in common.cfg.groups() {
@@ -403,12 +448,15 @@ async fn serve(cfg: config::Config) -> Result<()> {
     }
     let r = admin::router(groups.clone());
     tokio::spawn(async move { axum::serve(adm, r).await });
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
+    let node = match &common.state {
+        Some(s) => shared::server::start(&common.cfg, s).await?,
+        None => None,
+    };
+    stopped().await?;
     tracing::info!("stopping");
+    if let Some(n) = node {
+        leave(n).await;
+    }
     for app in &groups {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), app.account()).await;
         if let Some(s) = &app.state {
@@ -468,7 +516,7 @@ fn ctl(cli: &Cli) -> Result<()> {
     };
     let done = |v: Result<Value>| v.map(|_| println!("ok"));
     match &cli.cmd {
-        Cmd::Serve { .. } => unreachable!(),
+        Cmd::Serve { .. } | Cmd::Node { .. } => unreachable!(),
         Cmd::Status => show(call("GET", "/v1/status", None)?),
         Cmd::Groups { json } | Cmd::Users { json } | Cmd::Servers { json } | Cmd::Changes { json } => {
             let (path, users) = match cli.cmd {

@@ -29,7 +29,7 @@ Refreshes count as a cost. The result can be negative, which means the cache mak
 arrival of the query to the end of its answer:
 
 - *local cache*: the memory of this proxy
-- *shared cache*: FoundationDB, put there by another proxy or before a restart, or no longer in local memory
+- *shared cache*: a [cache node](shared-cache.md), put there by another proxy or before a restart, or no longer in local memory
 - *shared a running query*: another client had just sent the same query, so FunCache waited for its answer and gave it to both. It ran once
 - *database, not in cache*: may be cached, but was not there
 - *database, not cacheable*: no rule, or a reason listed at the end of the report
@@ -38,7 +38,7 @@ arrival of the query to the end of its answer:
 it was still valid. If there are many, a larger `cache.local_size` helps, or [compressing results](design.md#compressed-results). The proxy remembers only some of the removed
 results, so the number is a lower limit.
 
-**Shared cache.** A lookup that finds nothing can take longer, because the proxy then also takes the lock for running the query.
+**Shared cache.** A lookup that finds nothing also brings the right to run the query, so it takes about as long.
 For queries where asking takes longer than it saves, FunCache [leaves the shared cache out](design.md#when-the-shared-cache-is-asked); the report says how often.
 `funcache explain` shows the measured times for one query.
 
@@ -110,6 +110,8 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_evicted_too_early_total{found}` | asked again; found in `shared`, or had to ask the `database` |
 | `funcache_shared_lookups_total{result}` | `found`, `missing`, `busy` |
 | `funcache_shared_lookup_seconds{found}` | histogram |
+| `funcache_cache_node_available{cache_node}` | 1 if this proxy can reach it |
+| `funcache_cache_node_bytes`, `funcache_cache_node_max_bytes`, `funcache_cache_node_entries`, `funcache_cache_node_evicted_total` | the memory of each cache node. The same in all proxies, so use `max by (cache_node)` |
 | `funcache_refreshed_results_total{used}`, `funcache_refreshed_results_seconds_total{used}` | were refreshes useful, and their database time |
 | `funcache_refresh_queue{state}` | refreshes now: `running`, `waiting`, and how many are `allowed` at once, which follows the speed of the database |
 | `funcache_refresh_saturation`, `funcache_refresh_slowdown` | why: do queries take longer the more of them run (0 to 1), and how much longer than their best run do refreshes take |
@@ -140,7 +142,7 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 
 Query texts contain no values: these are replaced by `?`.
 
-Alerts that are usually worth having: `funcache_shared_cache_available == 0`, and with a monitoring user
+Alerts that are usually worth having: `funcache_shared_cache_available == 0`, `funcache_cache_node_available == 0`, and with a monitoring user
 `sum by (instance, db_cluster) (funcache_server_primary) == 0` and `funcache_server_up == 0`.
 When following changes also `funcache_changes_followed == 0`.
 
@@ -154,7 +156,7 @@ about 4%.
 |---|---|---|---|
 | answered from local memory | 16.3 µs | 16.3 µs | 16.1 µs |
 | not cached | 30.9 µs | 31.1 µs | 30.8 µs |
-| answered from FoundationDB (8 runs) | 49.8 µs | 50.6 µs | not measured |
+| answered from the shared cache (8 runs, with results in FoundationDB) | 49.8 µs | 50.6 µs | not measured |
 
 The counters themselves are always on. The other parts can be switched off:
 

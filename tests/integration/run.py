@@ -1324,17 +1324,6 @@ def shared_cache(A, B):
     a = q(A.connect(), s); time.sleep(0.5); eq(q(B.connect(), s), a)
 
 
-@test("second1", "second2")
-def shared_on_second_use(A, B):
-    v = table("sh2"); s = lambda i: f"/* sqlcache: ttl=20s, prefetch=off */ select u from {v} where id={i}"
-    a, b = A.connect(), B.connect()
-    # Slow queries are stored at once. This pattern is known to be fast after a few.
-    for i in range(1, 3): one(a, s(i)); one(b, s(i))
-    x = {i: one(a, s(i)) for i in (3, 4)}
-    eq(one(a, s(3)), x[3], "from local memory"); time.sleep(0.4)
-    eq(one(b, s(3)), x[3], "used twice: shared"); ne(one(b, s(4)), x[4], "used once: not shared")
-
-
 @test("fdb1", "fdb2")
 def shared_coalescing(A, B):
     v = table("shc", rows=1, slow=1.5)
@@ -1408,7 +1397,7 @@ def shared_prefetch(A, B):
 # ----------------------------------------------------------------
 
 NOFDB = f"{TMP}/nobody.cluster"; open(NOFDB, "w").write("a:b@127.0.0.1:1")
-FD = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "fctest-{RUN}"\nshare = "always"\n'
+FD = f'[shared]\nshare = "always"\n[fdb]\ncluster_file = "{FDB}"\nprefix = "fctest-{RUN}"\n'
 AUTO = FD.replace('"always"', '"auto"')
 PLAIN = '[backend]\ntls = "disabled"\n'
 def group_proxy(name):
@@ -1482,7 +1471,7 @@ def server_groups(_):
     eq((g["b"]["connections_refused"], g["b"]["connections"], g["b"]["connections_quota"]), (1, 1, 3))
     b2.close()
     assert g["a"]["sent_bytes"] > 80 * 250000 and g["a"]["database_ms"] > 0
-    full = lambda n: json.loads(P.ctl("-g", n, "status"))["shared_cache"]["full"]
+    full = lambda n: json.loads(P.ctl("-g", n, "status"))["shared_cache"]["quota_used_up"]
     t = time.time()
     while not full("a"):
         assert time.time() - t < 20, "the quota of the shared cache has no effect"
@@ -2268,14 +2257,62 @@ CONFIGS = {
     "invpre": PLAIN + INV + '[prefetch]\nuser = "prefetcher"\npassword = "prefetcher-pw"\n',
     "invbad": PLAIN + INV.replace("binlog", "nobinlog") + 'fallback_ttl = "1s"\n',
     # It compares the results of both, so only one may run a query.
-    **{k: 'cluster = "inv12"\n' + PLAIN + FD + 'lock_first = 0.0\n' + INV for k in ("inv1", "inv2")},
+    **{k: 'cluster = "inv12"\n' + PLAIN + FD + INV for k in ("inv1", "inv2")},
     **{k: 'cluster = "inv34"\n' + PLAIN + FD + INV + '[backend]\ncompression = ["zlib"]\n' for k in ("inv3", "inv4")},
     # Local databases make both tiers fast; a high gain makes clear what is worth it.
-    **{k: 'cluster = "auto"\n' + PLAIN + AUTO + "share_gain = 20.0\n" for k in ("auto1", "auto2")},
-    **{k: 'cluster = "behind"\n' + PLAIN + FD + "lock_first = 1000000.0\n" for k in ("behind1", "behind2")},
-    **{k: 'cluster = "second"\n' + PLAIN + FD + "lock_first = 1000000.0\nstore_uses = 2\n" for k in ("second1", "second2")},
+    **{k: 'cluster = "auto"\n' + PLAIN + AUTO + "[shared]\nshare_gain = 20.0\n" for k in ("auto1", "auto2")},
+    **{k: 'cluster = "one"\n' + PLAIN + FD for k in ("one1", "one2")},
+    **{k: 'cluster = "many"\n' + PLAIN + FD.replace("fctest-", "fcmany-") + '[shared]\ntimeout = "150ms"\n' for k in ("many1", "many2")},
     "fdbgone": PLAIN + f'[fdb]\ncluster_file = "{NOFDB}"\nprefix = "x"\n', "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
+
+
+class Node:
+    """A cache node. The proxies with this prefix find it by themselves."""
+    all = []
+    def __init__(self, prefix, name, size="64MB", leave="2s", port=None):
+        self.name, self.port = name, port or free_port(); self.log = f"{TMP}/{name}.log"; self.conf = f"{TMP}/{name}.toml"
+        open(self.conf, "w").write(f'[fdb]\ncluster_file = "{FDB}"\nprefix = "{prefix}-{RUN}"\n[node]\nlisten = "127.0.0.1:{self.port}"\nsize = "{size}"\nleave_time = "{leave}"\n')
+        Node.all.append(self); self.start()
+    def start(self):
+        at = os.path.getsize(self.log) if os.path.exists(self.log) else 0
+        self.p = subprocess.Popen([BIN, "node", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
+        until(lambda: "MB for results" in open(self.log).read()[at:], f"{self.name} started", 15)
+
+
+@test("many1", "many2")
+def cache_nodes_come_and_go(A, B):
+    """Each result is at one node. Lost: only its part is gone. Added or stopped properly: nothing is."""
+    v = table("lost", rows=1); s = lambda i: f"/* sqlcache: ttl=10m, prefetch=off */ select u, {i} from {v} where id=1"
+    a, b = A.connect(), B.connect(); N = 90; n = [0]
+    def fresh(): n[0] += N; [q(a, s(i)) for i in range(n[0] - N, n[0])]; time.sleep(0.4); return range(n[0] - N, n[0])
+    def found(X, c, r): t = X.totals()["hit_shared"]; [q(c, s(i)) for i in r]; return X.totals()["hit_shared"] - t
+    nodes = lambda X: {m["address"]: m for m in json.loads(X.ctl("status"))["shared_cache"]["nodes"]}
+    up = lambda X: sum(m["available"] and not m["leaving"] for m in nodes(X).values())
+    both = lambda k, what: until(lambda: up(A) == up(B) == k, what, 15)
+    both(0, "no nodes yet"); eq(found(B, b, fresh()), 0, "works without nodes")
+    x, y, z = [Node("fcmany", f"many-{k}") for k in "xyz"]; both(3, "found without being told")
+    eq(found(B, b, fresh()), N, "all found by the other proxy")
+    until(lambda: all(m["entries"] > 10 for m in nodes(A).values()), "each has a part", 10)
+    r = fresh(); y.p.send_signal(signal.SIGSTOP)  # As if the machine had no power: connections stay open.
+    try:
+        both(2, "noticed without a query"); k = found(B, b, r); assert N * 0.45 < k < N * 0.87, f"{k} of {N} are left"
+        eq(found(B, b, fresh()), N, "new results are shared by those that are left")
+    finally: y.p.send_signal(signal.SIGCONT)
+    both(3, "it goes on"); eq(found(B, b, fresh()), N)
+    r = fresh(); w = Node("fcmany", "many-w"); both(4, "one more")
+    eq(found(B, b, r), N, "nothing is lost when a node is added"); eq(found(B, b, fresh()), N)
+    assert nodes(A)[f"127.0.0.1:{w.port}"]["entries"] > 5
+    r = fresh(); x.p.terminate(); both(3, "one leaves"); eq(found(B, b, r), N, "nothing is lost when a node leaves"); x.p.wait(10)
+    until(lambda: len(nodes(A)) == len(nodes(B)) == 3, "gone from the list", 5); eq(found(B, b, fresh()), N)
+    r = fresh(); z.p.kill(); z.p.wait(); both(2, "killed"); k = found(B, b, r); assert N * 0.4 < k < N * 0.9, k
+    z.start(); both(3, "started again at the same address"); eq(found(B, b, fresh()), N)
+    page = urllib.request.urlopen(f"http://127.0.0.1:{A.admin}/metrics").read().decode()
+    eq([l.rsplit(" ", 1)[1] for l in page.splitlines() if l.startswith("funcache_cache_node_available{")], ["1"] * 3)
+    # Who does not know the secret, or speaks something else, gets nowhere and does no harm.
+    for bad in (b"\0" * 100, b"GET / HTTP/1.1\r\n\r\n"):
+        c = socket.create_connection(("127.0.0.1", w.port)); c.sendall(bad); c.settimeout(8); c.recv(100); c.close()
+    eq(found(B, b, fresh()), N)
 
 
 @test("auto1", "auto2")
@@ -2307,28 +2344,17 @@ def start_without_foundationdb(P):
     assert "rules_unknown" in P.ctl("explain", "--user", "app", "--database", DB, s) or "rules could not be read" in P.ctl("explain", "--user", "app", "--database", DB, s)
 
 
-@test("behind1", "behind2")
-def lock_follows_the_query(A, B):
-    v = table("behind", rows=1, slow=0.6)
-    s = lambda i: f"/* sqlcache: ttl=60s, prefetch=off */ select u, {i} from {v}"
-    a, b = A.connect(), B.connect()
-    q(a, s(0)); q(b, s(1))   # now both know how long it takes
-    until(lambda: json.loads(A.ctl("explain", "--user", "app", "--database", DB, s(0)))["shared_cache"]["lock"] == "taken while the query runs", "lock behind", 5)
-    def second(i, wait):
-        time.sleep(wait); return q(b, s(i))
-    for i in range(2, 5):
-        with cf.ThreadPoolExecutor(1) as ex:
-            f = ex.submit(second, i, 0.2); r = q(a, s(i)); eq(f.result(), r, "the second proxy waits for the first")
-    # At the same moment: both may run it, and afterwards there is one result.
-    before = A.totals()["shared_twice"] + B.totals()["shared_twice"]
-    for i in range(10, 13):
-        with cf.ThreadPoolExecutor(1) as ex:
-            f = ex.submit(second, i, 0); r = q(a, s(i)); f.result()
-    assert A.totals()["shared_twice"] + B.totals()["shared_twice"] - before <= 3
-    # A query that ends without a result gives its lock back.
-    c = A.connect(); c._execute_command(3, s(20)); time.sleep(0.2)
-    q(direct(), f"kill query {one(direct(), 'select id from information_schema.processlist where info like %s and info not like %s limit 1', ('%, 20 from%behind%', '%processlist%'))}")
+@test("one1", "one2")
+def one_proxy_runs_the_query(A, B):
+    v = table("oneq", rows=1, slow=0.6); s = lambda i: f"/* sqlcache: ttl=60s, prefetch=off */ select u, {i} from {v}"
+    ca, cb = [A.connect() for _ in range(5)], [B.connect() for _ in range(5)]
+    for i in range(3):
+        eq(len(set(str(x) for x in parallel(10, lambda k: q((ca + cb)[k], s(i))))), 1, "at the same moment, one result")
+    # A query that ends without a result gives its right back, and so does a client that is gone.
+    a, b = ca[0], cb[0]; a._execute_command(3, s(20)); time.sleep(0.2)
+    q(direct(), f"kill query {one(direct(), 'select id from information_schema.processlist where info like %s and info not like %s limit 1', ('%, 20 from%oneq%', '%processlist%'))}")
     time.sleep(0.2); t = time.time(); q(b, s(20)); assert time.time() - t < 1.5, time.time() - t
+    c = A.connect(); c._execute_command(3, s(21)); time.sleep(0.2); c._sock.close(); t = time.time(); q(b, s(21)); assert time.time() - t < 2, time.time() - t
 
 
 MARIADB = "MariaDB" in one(direct(), "select version()")
@@ -2567,7 +2593,7 @@ def revoked_privileges(P, A, B):
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "auto", "behind", "second")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "auto", "one", "many")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):
@@ -2579,6 +2605,7 @@ def main():
     q(r, f"grant select, show view, replication slave, {'binlog monitor' if MARIADB else 'replication client'} on *.* to binlog@'%'")
     q(r, "revoke all privileges, grant option from nobinlog@'%'")
     need = {n for _, ns in todo for n in ns}
+    if any("cluster_file" in CONFIGS.get(n, "") for n in need): Node("fctest", "node-a"); Node("fctest", "node-b", size="32MB")
     list(cf.ThreadPoolExecutor(4).map(lambda n: Proxy(n, CONFIGS[n]), need))
     bad = []
 
@@ -2603,6 +2630,7 @@ def main():
         p.p.wait()
         if "panicked" in open(p.log).read():
             bad.append(f"panic in {p.name}")
+    bad += [f"panic in {n.name}" for n in Node.all if "panicked" in open(n.log).read()]
     print(f"{len(todo) - len(bad)} of {len(todo)} passed" + (f"; failed: {bad}; logs in {TMP}" if bad else ""))
     if not bad:
         shutil.rmtree(TMP)
@@ -2617,3 +2645,5 @@ if __name__ == "__main__":
         for p in procs.values():
             if p.p.poll() is None:
                 p.p.kill()
+        for n in Node.all:
+            n.p.kill()

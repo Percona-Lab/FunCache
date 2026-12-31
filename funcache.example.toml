@@ -185,13 +185,13 @@ idle_timeout = "1m"
 # Not set by default: rules live in the policy file and results only in local memory.
 # cluster_file = "/etc/foundationdb/fdb.cluster"
 prefix = "funcache"
-# false: use FoundationDB for rules and statistics only.
-cache = true
-# A separate cluster for results, for example one with the memory storage engine.
-# cache_cluster_file = "/etc/foundationdb/cache.cluster"
-max_size = "1GB"
 # How often the proxies tell each other how many connections and running queries their users have, for the limits.
 exchange_interval = "2500ms"
+timeout = "500ms"
+
+# The shared cache: results in the memory of cache nodes, for all proxies with the same FoundationDB cluster and prefix. They find
+# the nodes in FoundationDB; add or stop nodes at any time. See docs/shared-cache.md.
+[shared]
 # Results with a shorter TTL stay local.
 min_ttl = "1s"
 # auto: ask the shared cache only for queries where that saves time, by what was measured. always: for all.
@@ -202,15 +202,17 @@ share_gain = 2.0
 share_sample = 64
 # auto: assume that at least this part of the lookups finds something, so that very slow queries stay shared.
 share_min_found = 0.01
-# Queries that take this many times as long as the lock on their result wait for it, so that only one proxy runs them.
-# Faster ones start at once. 0 = all wait.
-lock_first = 10.0
-# Store a result there when it is used for this many times: 1 = at once, 2 = when it has been useful once. More saves writes if many
-# results are asked for only once, but other proxies find a result later. Those of slow queries (see lock_first) are always stored at once.
-store_uses = 1
-# A lookup may miss what was stored in this time. This saves one of two round trips. 0 = always up to date.
-read_age = "100ms"
-timeout = "500ms"
+# A cache node that says nothing for this long is taken for lost: another one takes its place, or the server.
+timeout = "200ms"
+
+# Keep results for the proxies here. `funcache node` runs only this; `funcache serve` does it beside the proxy.
+[node]
+# listen = "10.0.0.5:3390"
+# How the proxies reach it, if not at that address.
+# address = "cache1.example.com:3390"
+size = "1GB"
+# When it is stopped, it hands its results over to the other nodes, for at most this long.
+leave_time = "10s"
 
 [policy]
 # Without FoundationDB: where rules are kept; the admin commands update it.
