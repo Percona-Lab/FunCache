@@ -96,3 +96,4 @@ jobs:
       - run: cargo build --locked --no-default-features
       - run: tests/integration/postgresql.py postgres:${{ matrix.version }}
       - run: tests/integration/pgcache.py postgres:${{ matrix.version }}
+      - run: tests/integration/pgchanges.py postgres:${{ matrix.version }}

@@ -38,7 +38,7 @@ does not start with unknown ones.
 | `cache.local_size` | As much as the results in use need, plus about 1 KB for each. `report` says if results had to be removed too early |
 | Replicas | List all servers in `backend.address`, give `[monitor]` an account, and set `[reads] listen` for a port that reads from replicas |
 | Several databases | One `[[group]]` each, with its own port. Rules, results and figures are separate |
-| End results when data changes? | `[invalidation]`: needs `binlog_format = ROW` and an account that can read the binary log, and so all data. Off by default |
+| End results when data changes? | `[invalidation]`: needs `binlog_format = ROW` and an account that can read the binary log, and so all data. PostgreSQL: `wal_level = logical` and a role with `REPLICATION`. Off by default |
 | Limits | None by default. Look at `funcache usage --since 7d` first; then `funcache set quota --user '*' --max-connections 100` |
 
 FunCache follows the primary. It never promotes a server: something else must do the failover. Clients connect again after it.

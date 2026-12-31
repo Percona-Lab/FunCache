@@ -148,7 +148,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "changes",
         title: "Changes in the database",
-        about: "For server groups that follow the binary log, so that results end when their data changes: is it \
+        about: "For server groups that follow the binary log (PostgreSQL: the WAL), so that results end when their data changes: is it \
                 working, and which tables change so often that results are asked for again. `younger than 10s: 80%` \
                 means that a min_ttl of 10s would have saved 80% of these queries.",
         changes: None,

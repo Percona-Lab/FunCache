@@ -113,6 +113,11 @@ impl Functions {
             self.put_table(db, n, t);
         }
     }
+    /// Definitions have changed.
+    pub fn forget(&self) {
+        self.forget_tables();
+        self.all.clear();
+    }
     /// After changes of tables or schemas.
     pub fn forget_tables(&self) {
         self.schemas.clear();

@@ -5,7 +5,7 @@ result as soon as one of its tables has changed. The TTL is then only the upper 
 
 For data that changes all the time, a *minimum TTL* says how long a result may be used although its data has changed.
 
-It is off by default, and is switched on per server group.
+It is off by default, and is switched on per server group. This page is about MySQL and MariaDB; PostgreSQL has [its own setup](postgresql.md#following-changes), and the rest is the same.
 
 - [Turn it on](#turn-it-on)
 - [What to check first](#what-to-check-first), before a real project depends on it

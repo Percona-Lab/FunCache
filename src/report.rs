@@ -1171,9 +1171,18 @@ pub fn changes_text(v: &Value) -> String {
         }
         if !s("read_from").is_empty() {
             o += &format!("  Read from {} by proxy {}\n", s("read_from"), s("read_by_proxy"));
-            o += &format!("  {} transactions, {} of binary log\n", n(num("transactions")), size(num("bytes")));
+            o += &format!("  {} transactions, {} of log\n", n(num("transactions")), size(num("bytes")));
         }
-        if num("views_of_unknown_content") > 0 {
+        for (db, why) in g["databases_not_followed"].as_object().into_iter().flatten() {
+            let why = why.as_str().unwrap_or("");
+            o += &format!("  NOT FOLLOWED: database {db}, its results are used for a short time only: {why}\n");
+        }
+        if num("views_of_unknown_content") > 0 && !g["databases_followed"].is_null() {
+            o += &format!(
+                "  {} views or tables run functions that may read any table, so every change counts for them\n",
+                n(num("views_of_unknown_content"))
+            );
+        } else if num("views_of_unknown_content") > 0 {
             o += &format!(
                 "  {} views: the account may not see their definition, so every change counts for them. GRANT SHOW VIEW ON *.*\n",
                 n(num("views_of_unknown_content"))

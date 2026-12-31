@@ -117,7 +117,7 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_changes_up_to_date_seconds` | the time since the last proof that no change is missing, normally about 1 |
 | `funcache_changed_total`, `funcache_changed_younger_total{than}` | queries asked again because their data had changed, and how old the results were |
 | `funcache_unconfirmed_total` | queries asked again because it was not known whether the data had changed |
-| `funcache_changes_transactions_total`, `funcache_changes_bytes_total` | what was read from the binary log |
+| `funcache_changes_transactions_total`, `funcache_changes_bytes_total` | what was read from the binary log or WAL |
 | `funcache_server_primary{server}`, `funcache_server_readable{server}` | the role of each database server |
 | `funcache_server_up{server}`, `funcache_server_lag_seconds{server}`, `funcache_server_sessions{server}` | with a monitoring user |
 | `funcache_local_cache_bytes`, `funcache_local_cache_max_bytes{cache}` | groups with the same `cache` use the same space, so add up the limit with `sum(max by (instance, cache) (...))` |

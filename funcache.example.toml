@@ -141,6 +141,7 @@ in_transaction = "never"
 # Needs binlog_format=ROW, and an account:
 #   MySQL:   GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, REPLICATION CLIENT ON *.*
 #   MariaDB: GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, BINLOG MONITOR ON *.*
+# PostgreSQL needs wal_level = logical, and a role with LOGIN REPLICATION. See docs/postgresql.md.
 enabled = false
 # Without user: the account in [monitor].
 # user = "funcache_log"
@@ -149,6 +150,8 @@ enabled = false
 min_ttl = "0s"
 # When it is not known whether data has changed, because the log cannot be read: use results up to this age.
 fallback_ttl = "10s"
+# PostgreSQL: follow these databases. Empty: all that the account may connect to, the busiest first. Each needs a replication slot.
+databases = []
 
 [prefetch]
 enabled = true

@@ -210,7 +210,7 @@ section!(Monitor {
 });
 
 section!(Invalidation {
-    /// Follow the binary log of the server, and stop using results whose tables have changed.
+    /// Follow the binary log of the server, or the WAL of PostgreSQL, and stop using results whose tables have changed.
     enabled: bool = false,
     /// An account that may read the log. Without: the one of the monitor.
     user: Option<String> = None,
@@ -219,6 +219,8 @@ section!(Invalidation {
     min_ttl: Ms = Ms(0),
     /// Results are used up to this age while it is not known what changes.
     fallback_ttl: Ms = Ms(10_000),
+    /// PostgreSQL: follow these databases. Empty: all that the account may connect to, the busiest first.
+    databases: Vec<String> = vec![],
 });
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -657,7 +659,6 @@ impl Config {
             (!b.compression.is_empty(), "backend.compression"),
             (self.monitor.user.is_some(), "monitor.user"),
             (!self.reads.listen.0.is_empty(), "reads.listen"),
-            (self.invalidation.enabled, "invalidation"),
         ] {
             ensure!(!set, "not possible with protocol = \"postgresql\" so far: {what}");
         }
@@ -693,6 +694,10 @@ impl Config {
         ensure!(
             !i.enabled || i.user.is_some() || self.monitor.user.is_some(),
             "invalidation needs an account that may read the binary log: set invalidation.user or monitor.user"
+        );
+        ensure!(
+            i.databases.is_empty() || self.protocol == Protocol::Postgresql,
+            "invalidation.databases is for protocol = \"postgresql\": the binary log has all databases"
         );
         ensure!(self.fdb.exchange_interval.0 >= 100, "fdb.exchange_interval: at least 100ms");
         let f = &self.fdb;
@@ -741,7 +746,9 @@ mod tests {
         assert_eq!(ok("").unwrap().groups().len(), 1);
         let pg = "protocol = \"postgresql\"\n";
         assert!(ok(pg).is_ok());
-        assert!(ok(&format!("{pg}[invalidation]\nenabled = true\nuser = \"x\"")).unwrap_err().contains("so far"));
+        assert!(ok(&format!("{pg}[invalidation]\nenabled = true\nuser = \"x\"")).is_ok());
+        assert!(ok("[invalidation]\ndatabases = [\"x\"]").unwrap_err().contains("postgresql"));
+        assert!(ok(&format!("{pg}monitor.user = \"x\"")).unwrap_err().contains("so far"));
         assert!(ok(&format!("{pg}quota.request_units = 5")).is_ok());
         assert!(ok(&format!("{pg}user_quota.max_connections = 5")).is_ok());
         // One port for several groups: the user decides.

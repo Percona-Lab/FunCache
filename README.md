@@ -1,7 +1,7 @@
 # FunCache
 
 A caching proxy for MySQL and MariaDB, written in Rust. Applications connect to it as if it were the server.
-[PostgreSQL](docs/postgresql.md) is experimental: caching works, following its changes, replicas and failover are being added.
+[PostgreSQL](docs/postgresql.md) is experimental: caching works, also with following its changes; replicas and failover are being added.
 Results are kept in two tiers: local memory for the most requested ones, and FoundationDB for everything the
 proxies share. FoundationDB is optional.
 
@@ -201,7 +201,7 @@ implemented.
 
 ## Not there yet
 
-PostgreSQL: following changes, replicas, failover; keeping client connections through a failover; multiplexing; invalidation by row instead of by table;
+PostgreSQL: replicas, failover; keeping client connections through a failover; multiplexing; invalidation by row instead of by table;
 query attributes in the client protocol.
 
 ## Tests
@@ -214,6 +214,7 @@ MYSQL=127.0.0.1:3306 MYSQL_ROOT=root:pw FDB_CLUSTER_FILE=/etc/foundationdb/fdb.c
 tests/integration/topology.py classic
 tests/integration/postgresql.py   # PostgreSQL: connections
 tests/integration/pgcache.py      # PostgreSQL: caching
+tests/integration/pgchanges.py    # PostgreSQL: following changes
 tests/integration/logins.py mysql      # or percona, mariadb: every login method, with and without TLS on each side
 # Caching hints in frameworks, in Docker; the variables are explained in the file
 tests/frameworks/run.sh python node ruby php go java dotnet

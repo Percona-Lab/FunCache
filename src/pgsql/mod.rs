@@ -1,6 +1,7 @@
 //! PostgreSQL: messages, logins, sessions, and what its SQL means.
 
 pub mod auth;
+pub mod changes;
 pub mod exchange;
 mod login;
 pub mod names;

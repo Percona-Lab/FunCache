@@ -15,10 +15,11 @@ use crate::sql;
 use crate::stats::{Stripes, now_ms};
 use crate::topology::Server;
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use arc_swap::ArcSwapOption;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
@@ -27,11 +28,11 @@ use tokio::sync::Notify;
 /// In place of a table: everything.
 pub const ALL: &str = "*";
 /// Without a sign that all changes are known for this long, results are trusted for `fallback_ttl` only.
-const LATE: Duration = Duration::from_secs(5);
+pub const LATE: Duration = Duration::from_secs(5);
 /// So long can a change be in the log before others see it. Then look at everything again.
-const VISIBLE: Duration = Duration::from_secs(30);
+pub const VISIBLE: Duration = Duration::from_secs(30);
 /// More tables than this are not listed one by one.
-const MAX_LIST: usize = 500;
+pub const MAX_LIST: usize = 500;
 const MAX_TABLES: usize = 100_000;
 
 /// The reader tells this about once per second, and also what is wrong.
@@ -46,6 +47,12 @@ pub struct Beat {
     pub problem: Option<String>,
     /// Views whose definition the account may not see: any change of data counts as a change of them.
     pub unknown_views: u64,
+    /// PostgreSQL: the databases whose changes are known, in lower case. None = all.
+    pub databases: Option<Vec<String>>,
+    /// The others, and why.
+    pub missing: BTreeMap<String, String>,
+    /// PostgreSQL: increases when tables, functions and the like were defined anew.
+    pub definitions: u64,
     pub transactions: u64,
     pub bytes: u64,
 }
@@ -103,6 +110,8 @@ pub struct Changes {
     /// When `beat.n` changed last.
     confirmed: Mutex<Option<Instant>>,
     beat: Mutex<Beat>,
+    /// `beat.databases`, each with a dot at the end.
+    databases: ArcSwapOption<Vec<String>>,
 }
 
 impl Changes {
@@ -120,6 +129,7 @@ impl Changes {
             working: AtomicBool::new(false),
             confirmed: Default::default(),
             beat: Default::default(),
+            databases: Default::default(),
         }
     }
 
@@ -143,7 +153,7 @@ impl Changes {
         }
         let age = now_ms().saturating_sub(s.created);
         self.changed(s.pos, age, tables, mins)?;
-        self.confirmed(age, mins)
+        self.confirmed(age, tables, mins)
     }
     /// The same for a result in local memory, which remembers what has been checked.
     pub fn check_entry(&self, e: &Entry, tables: &[String], mins: &Mins) -> Result<(), Old> {
@@ -152,7 +162,7 @@ impl Changes {
         }
         let seq = self.seq.load(Acquire);
         let done = e.checked.load(Relaxed) >= seq;
-        if done && self.working.load(Relaxed) {
+        if done && self.follows(tables, mins) {
             return Ok(());
         }
         let age = now_ms().saturating_sub(e.s.created);
@@ -163,15 +173,23 @@ impl Changes {
                 e.checked.store(seq, Relaxed);
             }
         }
-        self.confirmed(age, mins)
+        self.confirmed(age, tables, mins)
     }
     /// Is there any change that will count sooner or later?
     pub fn any(&self, s: &Stored, tables: &[String], mins: &Mins) -> bool {
         self.on && self.changed(s.pos, u64::MAX, tables, mins).is_err()
     }
 
-    fn confirmed(&self, age: u64, mins: &Mins) -> Result<(), Old> {
-        let ok = self.working.load(Relaxed) || age < self.fallback.max(mins.least);
+    /// Are all changes of these tables known? They are all in the same database, unless it is MySQL.
+    fn follows(&self, tables: &[String], mins: &Mins) -> bool {
+        self.working.load(Relaxed)
+            && self.databases.load().as_ref().is_none_or(|d| match tables.first() {
+                Some(t) => d.iter().any(|d| t.starts_with(d.as_str())),
+                None => !mins.unknown,
+            })
+    }
+    fn confirmed(&self, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
+        let ok = self.follows(tables, mins) || age < self.fallback.max(mins.least);
         if ok { Ok(()) } else { Err(Old::Unconfirmed) }
     }
     fn changed(&self, pos: u64, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
@@ -229,6 +247,10 @@ impl Changes {
             if b.node == old.node && b.n != old.n {
                 *self.confirmed.lock() = Some(Instant::now());
             }
+            if b.databases != old.databases {
+                let dots = |d: &Vec<String>| Arc::new(d.iter().map(|d| format!("{d}.")).collect());
+                self.databases.store(b.databases.as_ref().map(dots));
+            }
             *old = b;
         }
     }
@@ -274,10 +296,21 @@ impl Changes {
 
 /// Up to where all changes have been announced. The next reader continues here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Place {
+pub struct Place {
     /// Identifies the server.
     server: String,
     pos: Position,
+}
+
+/// Take in what is new.
+fn learn(app: &App, news: News) {
+    let b = news.beat.as_ref().and_then(|b| serde_json::from_slice::<Beat>(b).ok());
+    let old = app.changes.beat();
+    // Before the numbers count: queries from then on must not use old knowledge.
+    if b.is_some_and(|b| (&b.node, b.definitions) != (&old.node, old.definitions)) {
+        app.functions.forget();
+    }
+    app.changes.apply(news);
 }
 
 /// Follow the changes, and be the one who reads the log if nobody else does.
@@ -292,7 +325,7 @@ pub fn start(app: &Arc<App>) {
             match &a.state {
                 Some(s) => match s.follow(a.changes.seq()).await {
                     Ok((news, w)) => {
-                        a.changes.apply(news);
+                        learn(&a, news);
                         a.changes.tick(&name);
                         let _ = tokio::time::timeout(Duration::from_secs(1), w).await;
                     }
@@ -324,7 +357,7 @@ pub fn start(app: &Arc<App>) {
     });
 }
 
-struct Abort<T>(tokio::task::JoinHandle<T>);
+pub struct Abort<T>(pub tokio::task::JoinHandle<T>);
 impl<T> Drop for Abort<T> {
     fn drop(&mut self) {
         self.0.abort();
@@ -332,11 +365,11 @@ impl<T> Drop for Abort<T> {
 }
 
 /// The one proxy that reads the log and tells the others.
-struct Announcer {
-    app: Arc<App>,
-    beat: Beat,
+pub struct Announcer {
+    pub app: Arc<App>,
+    pub beat: Beat,
     /// None = unknown: what is cached can't be trusted.
-    place: Option<Place>,
+    pub place: Option<Place>,
     _renew: Option<Abort<()>>,
 }
 
@@ -350,7 +383,7 @@ impl std::error::Error for Lost {}
 impl std::error::Error for Reset {}
 impl std::fmt::Display for Lost {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("another proxy reads the binary log now")
+        f.write_str("another proxy follows the changes now")
     }
 }
 impl std::fmt::Display for Reset {
@@ -391,7 +424,7 @@ impl Announcer {
             }
             let why = format!("{e:#}");
             if self.beat.problem.as_ref() != Some(&why) {
-                tracing::warn!("{}: reading the binary log: {why}", self.app.cfg.cluster);
+                tracing::warn!("{}: following changes: {why}", self.app.cfg.cluster);
             }
             self.beat.problem = Some(why);
             if self.announce(vec![]).await.is_err_and(|e| e.is::<Lost>()) {
@@ -404,7 +437,7 @@ impl Announcer {
     }
 
     /// Tell all proxies which tables changed, that we are alive, and how far we are.
-    async fn announce(&self, tables: Vec<String>) -> Result<()> {
+    pub async fn announce(&self, tables: Vec<String>) -> Result<()> {
         let tables = if tables.len() > MAX_LIST { vec![ALL.to_string()] } else { tables };
         let beat = serde_json::to_vec(&self.beat)?;
         if let Some(s) = &self.app.state {
@@ -423,7 +456,7 @@ impl Announcer {
         }
         let c = &self.app.changes;
         let seq = c.seq() + !tables.is_empty() as u64;
-        c.apply(News { seq, marks: vec![(seq, tables)], beat: Some(beat) });
+        learn(&self.app, News { seq, marks: vec![(seq, tables)], beat: Some(beat) });
         c.tick(&self.app.cfg.cluster);
         Ok(())
     }
@@ -431,6 +464,9 @@ impl Announcer {
     /// Follow the log of the primary until something goes wrong.
     async fn read(&mut self) -> Result<std::convert::Infallible> {
         let app = self.app.clone();
+        if app.postgresql() {
+            return crate::pgsql::changes::read(self).await;
+        }
         let mut servers = app.backend.servers.view.subscribe();
         let server = app.backend.servers.primary(Duration::from_secs(5)).await?;
         let (user, pw) = app.cfg.invalidation_account(&server.address);
@@ -756,11 +792,11 @@ impl Kind {
 
 /// How changes reach further than the table that is named in the log.
 #[derive(Default)]
-struct Catalog {
+pub struct Catalog {
     /// Table or view -> views that read it.
-    views: HashMap<String, Vec<String>>,
+    pub views: HashMap<String, Vec<String>>,
     /// Views of unknown content.
-    blind: Vec<String>,
+    pub blind: Vec<String>,
     /// Table -> tables whose rows change with its rows through foreign keys. The log does not show them.
     children: HashMap<String, Vec<String>>,
 }
@@ -794,7 +830,7 @@ impl Catalog {
         }
     }
     /// All names under which the changes can be seen.
-    fn expand(&self, c: &Changed) -> BTreeSet<String> {
+    pub fn expand(&self, c: &Changed) -> BTreeSet<String> {
         if c.all {
             return [ALL.to_string()].into();
         }

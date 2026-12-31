@@ -1,7 +1,7 @@
 # PostgreSQL
 
-> **Experimental.** Caching works: comments, rules, both protocols, refreshes, the shared tier, users, groups and limits. FunCache does not [follow changes](#following-changes) of PostgreSQL yet, so results live as long as their TTL,
-> and a group has one server: no replicas or failover yet. Written with an AI assistant; tested with versions 14 and 18.
+> **Experimental.** Caching works: comments, rules, both protocols, refreshes, the shared tier, users, groups and limits, and [following changes](#following-changes).
+> A group has one server: no replicas or failover yet. Written with an AI assistant; tested with versions 14 and 18.
 
 The aim is the same as for MySQL: a transparent proxy that does not change what an application sees, knows no passwords, and caches only what it has been told to.
 A server group gets `protocol = "postgresql"`:
@@ -65,14 +65,56 @@ Otherwise the client gets an error that says this. An option to log in with stor
 
 ## Following changes
 
-Not built yet. The plan: a temporary replication slot with `test_decoding`, which needs `wal_level = logical` and an account with `REPLICATION`.
+Without this, a result lives until its TTL ends. With it, a result ends when its tables change, and the TTL can be long. Off by default.
+[The page for MySQL](invalidation.md) explains minimum TTLs, what to check first and how to look at it (`funcache changes`); this is what differs.
 
-- Not `pgoutput`: it needs a publication, and one for all tables makes `UPDATE` and `DELETE` *fail* on tables without a primary key. A cache must not do that.
-- The slot is temporary, so a proxy that is gone never makes the server keep WAL until its disk is full. After a lost connection all results count as changed.
-- A commit is in the WAL a moment before others see it. As with MySQL, a change is announced only when it is visible.
-- `ALTER`, `DROP` and the like are not in the stream; `TRUNCATE` is. FunCache compares the catalog.
-- Foreign tables and unlogged tables do not appear at all. Results that read them follow a TTL only.
-- Views, inheritance and partitions are resolved from the catalog.
+**1. The server** needs `wal_level = logical` (a restart; on managed servers a parameter such as `rds.logical_replication`). Each database that is followed takes one replication slot, one WAL sender and one more connection.
+
+**2. An account.** It can read all data, so give it a password of its own:
+
+```sql
+CREATE ROLE funcache_log LOGIN REPLICATION PASSWORD '...';
+```
+
+**3. The configuration:**
+
+```toml
+[invalidation]
+enabled = true
+user = "funcache_log"
+password = "..."
+# databases = ["shop"]       # default: all that the account may connect to
+```
+
+By default the busiest databases come first, and two slots and WAL senders stay free for others. `funcache changes` names databases that are not followed, and why. Their results are used for at most `fallback_ttl` (10 s).
+
+**How it works.** One proxy reads the changes with a *temporary* slot and `test_decoding`, which is part of PostgreSQL, and tells the others.
+
+- It creates nothing in your databases. There is no publication: one for all tables would make `UPDATE` and `DELETE` *fail* on tables without a primary key.
+- The slot ends with its connection, so a proxy that is gone does not make the server keep WAL until its disk is full. After a lost connection all results count as changed.
+- A change is announced when other sessions can see it, not when it is in the WAL.
+- Views, partitions, inheritance and tables read by row-level security policies are resolved from the catalog. Cascades and what triggers write are in the stream anyway.
+- `ALTER`, `DROP`, `CREATE OR REPLACE`, `GRANT`, policies, `REFRESH MATERIALIZED VIEW` and the like are not in the stream. FunCache then compares the catalog. This takes a moment, at most about 1 s in a small database.
+
+**What can still be out of date**
+
+| | |
+|---|---|
+| Every change, for a moment | about 10 ms in our tests; with `synchronous_commit = off` up to a second, since the WAL is written later |
+| Unlogged and foreign tables, and views on them | their changes are not in the WAL: results end after `fallback_ttl` at the latest |
+| Materialized views | change when they are refreshed, not when their tables do. This is what PostgreSQL does |
+| Sequences read as a table, system catalogs | not followed: they have their TTL only |
+| Views or policies with functions of yours that are not `IMMUTABLE` | the function may read any table, so every change ends these results |
+
+**What it does to the server**
+
+- **CPU**: each followed database makes the server decode *all* WAL once more. With small transactions (`pgbench -N`, 4,000 per second) this was 0.14 ms of CPU per transaction for one database and 0.25 ms for three, where the
+  transaction itself took 0.56 ms. If only some databases matter, list them.
+- **Network**: the stream has the content of all changed rows. FunCache reads the name of the table and drops the rest.
+- **Large transactions** are decoded after their commit. Two million rows, inserted in 4 s, took about 15 s more. Meanwhile the results of this database are used for `fallback_ttl` only.
+- **`DROP DATABASE`** and `CREATE DATABASE ... TEMPLATE` fail while someone is connected to the database, and FunCache is. Stop it or leave that database out.
+- **At the start**, PostgreSQL waits for all transactions that have written something. One that is open for hours delays this, and `funcache changes` says so.
+- **Synchronous replication** with `synchronous_standby_names = '*'` would count FunCache as a replica that has confirmed a commit. So it refuses to follow then. Name the replicas instead.
 
 ## Also needed
 
@@ -86,3 +128,5 @@ Not built: replicas and failover, the PROXY protocol, compression towards the se
 - All 235 regression tests and 130 isolation tests of PostgreSQL 18 pass through FunCache as they do directly ([how](../tests/suites/README.md#postgresql)). With every possible query cached for an hour, all pass but one: it counts what
   a *login* has written, which is a change by another session.
 - `tests/integration/pgcache.py` compares every byte of answers from the cache with those of the server, for some 30 sequences of messages, and tests what is described above, on versions 14 and 18, also with psycopg and asyncpg.
+- `tests/integration/pgchanges.py` makes changes of every kind behind the back of FunCache, on versions 14 and 18: does each result end, and do others stay? Also while six clients read and one writes all the time, after a lost connection, a restart
+  of the server, and the loss of the proxy that reads.

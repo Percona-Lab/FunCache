@@ -521,6 +521,8 @@ fn changes_of(a: &App) -> Value {
         "transactions": b.transactions,
         "bytes": b.bytes,
         "views_of_unknown_content": b.unknown_views,
+        "databases_followed": b.databases,
+        "databases_not_followed": b.missing,
         "min_ttl_ms": c.min_ttl,
         // Queries that went to the database because of changes, and how many of the results were younger than this.
         "asked_again": t.changed,
@@ -1031,8 +1033,8 @@ fn metrics_of(a: &App, p: &mut Page) {
         }
         if b.node == a.node {
             // From one proxy only, so that sums are right.
-            p.count("changes_transactions_total", "Transactions read from the binary log.", b.transactions);
-            p.count("changes_bytes_total", "Bytes read from the binary log.", b.bytes);
+            p.count("changes_transactions_total", "Transactions read from the binary log or WAL.", b.transactions);
+            p.count("changes_bytes_total", "Bytes read from the binary log or WAL.", b.bytes);
         }
         p.count(
             "changed_total",
