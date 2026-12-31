@@ -1,15 +1,14 @@
 //! The memory of a cache node: results, and who is producing which one at the moment. Nothing is written to disk.
 
 use super::wire::{Answer, NodeStats};
+use crate::cache::room::Room;
 use crate::stats::now_ms;
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use quick_cache::OptionsBuilder;
-use quick_cache::sync::Cache;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::sync::oneshot;
 
 type Key = u128;
@@ -27,47 +26,16 @@ pub struct Item {
     pub expires: u64,
     pub data: Bytes,
     pub owner: Arc<Owner>,
-    /// By a newer result, so it does not end for lack of room.
-    replaced: AtomicBool,
 }
 impl Item {
-    /// The entry, the index by expiry and the allocator take about 200 bytes besides the result.
+    /// The entry, the index by expiry and the allocator take about 300 bytes besides the result.
     fn weight(&self) -> u64 {
-        self.data.len() as u64 + 200
+        self.data.len() as u64 + 300
     }
 }
 impl Drop for Item {
     fn drop(&mut self) {
         self.owner.bytes.fetch_sub(self.weight(), Relaxed);
-    }
-}
-
-#[derive(Clone)]
-struct Weigh;
-impl quick_cache::Weighter<Key, Arc<Item>> for Weigh {
-    fn weight(&self, _: &Key, i: &Arc<Item>) -> u64 {
-        i.weight()
-    }
-}
-
-/// Counts valid results that had to make room. A result that a newer one replaces ends here too, and does not count.
-#[derive(Clone, Default)]
-struct Evicted {
-    n: Arc<AtomicU64>,
-}
-impl quick_cache::Lifecycle<Key, Arc<Item>> for Evicted {
-    /// Freed after the lock is released.
-    type RequestState = Vec<(Key, Arc<Item>)>;
-    fn begin_request(&self) -> Self::RequestState {
-        vec![]
-    }
-    fn on_evict(&self, s: &mut Self::RequestState, k: Key, i: Arc<Item>) {
-        s.push((k, i));
-    }
-    fn end_request(&self, s: Self::RequestState) {
-        let now = now_ms();
-        self.n
-            .fetch_add(s.iter().filter(|(_, i)| i.expires > now && !i.replaced.load(Relaxed)).count() as u64, Relaxed);
     }
 }
 
@@ -94,8 +62,9 @@ pub enum Got {
 }
 
 pub struct Store {
-    map: Cache<Key, Arc<Item>, Weigh, quick_cache::DefaultHashBuilder, Evicted>,
-    evicted: Evicted,
+    map: Room<Item>,
+    /// Valid results that had to make room.
+    evicted: AtomicU64,
     flights: DashMap<Key, Flight>,
     /// What to remove, by the second in which it expires.
     due: Mutex<BTreeMap<u64, Vec<(Key, u64)>>>,
@@ -111,16 +80,9 @@ impl Store {
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
         // Each part has a lock of its own, and must have room for several of the largest results.
         let parts = (size / (4 * max_result)).clamp(1, 8 * cpus).ilog2();
-        let opt = OptionsBuilder::new()
-            .estimated_items_capacity((size / 2000).clamp(1000, 50_000_000) as usize)
-            .weight_capacity(size)
-            .shards(1 << parts)
-            .build()
-            .expect("all required options are set");
-        let evicted = Evicted::default();
         Store {
-            map: Cache::with_options(opt, Weigh, Default::default(), evicted.clone()),
-            evicted,
+            map: Room::new(size, 1 << parts),
+            evicted: AtomicU64::new(0),
             flights: DashMap::new(),
             due: Default::default(),
             owners: DashMap::new(),
@@ -128,6 +90,23 @@ impl Store {
             version: AtomicU64::new(now_ms() << 20),
             size,
             settled: AtomicU64::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.size
+    }
+    pub fn weight(&self) -> u64 {
+        self.map.weight()
+    }
+    /// Use only this part of the memory for results.
+    pub fn set_part(&self, part: f64) {
+        let size = (self.size as f64 * part) as u64;
+        let parts = self.map.parts() as u64;
+        if self.map.capacity() / parts != size / parts {
+            let now = now_ms();
+            let gone = self.map.set_capacity(size);
+            self.evicted.fetch_add(gone.iter().filter(|i| i.expires > now).count() as u64, Relaxed);
         }
     }
 
@@ -164,20 +143,19 @@ impl Store {
     pub fn put(&self, key: Key, group: &str, user: &str, created: u64, expires: u64, data: Bytes) -> Answer {
         let owner = self.owner(group, user);
         let version = self.version.fetch_add(1, Relaxed) + 1;
-        let item = Item { version, created, expires, data, owner, replaced: AtomicBool::new(false) };
+        let item = Item { version, created, expires, data, owner };
         item.owner.bytes.fetch_add(item.weight(), Relaxed);
         let (size, item, now) = (item.weight(), Arc::new(item), now_ms());
-        let there = self.map.peek(&key);
-        let old = there.clone().filter(|o| o.created > created && o.expires > now);
+        // What it took to produce it. Nothing else looks into the data.
+        let cost = super::wire::run_us(&item.data).unwrap_or(0);
+        let old = self.map.peek(&key).filter(|o| o.created > created && o.expires > now);
         let (answer, result) = match old {
             Some(o) => (Answer::Newer, Some(o)),
-            None if size > self.map.shard_capacity() => (Answer::TooLarge, None),
+            None if size > self.map.largest() => (Answer::TooLarge, None),
             None if expires <= now => (Answer::Stored { size: 0 }, None),
             None => {
-                if let Some(o) = there {
-                    o.replaced.store(true, Relaxed);
-                }
-                self.map.insert(key, item.clone());
+                let gone = self.map.insert(key, item.clone(), size, cost);
+                self.evicted.fetch_add(gone.evicted.iter().filter(|i| i.expires > now).count() as u64, Relaxed);
                 self.due.lock().entry(expires / 1000 + 1).or_default().push((key, version));
                 (Answer::Stored { size }, Some(item))
             }
@@ -221,7 +199,9 @@ impl Store {
     /// Everything that is still valid and came after this version.
     pub fn since(&self, version: u64) -> Vec<(Key, Arc<Item>)> {
         let now = now_ms();
-        self.map.iter().filter(|(_, i)| i.version > version && i.expires > now).collect()
+        let mut all = self.map.all();
+        all.retain(|(_, i)| i.version > version && i.expires > now);
+        all
     }
 
     /// Remove what has expired. Called about once per second.
@@ -247,7 +227,7 @@ impl Store {
             settled: self.settled.load(Relaxed),
             bytes: self.map.weight(),
             entries: self.map.len() as u64,
-            evicted: self.evicted.n.load(Relaxed),
+            evicted: self.evicted.load(Relaxed),
             users: self
                 .owners
                 .get(group)

@@ -1,16 +1,17 @@
 //! Local cache tier and request coalescing.
 
 pub mod fdb;
+pub mod room;
 
 use crate::policy::{Mins, Policy, Reads};
-use crate::sql::Directive;
+use crate::sql::Hints;
 use crate::stats::{Digest, Stripes, add, inc, now_ms};
 use crate::tenants::Tenant;
 use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use quick_cache::OptionsBuilder;
 use quick_cache::sync::Cache;
+use room::Room;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -44,7 +45,7 @@ pub struct Spec {
     /// The full names of its tables.
     pub tables: Arc<[String]>,
     pub reads: Reads,
-    pub directive: Option<Directive>,
+    pub hints: Hints,
     /// When changes of the tables matter.
     pub mins: Mins,
 }
@@ -272,9 +273,9 @@ impl Entry {
         self.seen.swap(h, Relaxed) != h
     }
     pub fn weight(&self) -> u64 {
-        // Measured: the entry, its spec, the refresh list and the allocator take about 1000 bytes besides the payload.
+        // Measured: the entry, its spec, the refresh list and the allocator take about 1100 bytes besides the payload.
         self.s.wire.len() as u64
-            + 1000
+            + 1100
             + match &self.spec.cmd {
                 Cmd::Query(q) => q.len() as u64,
                 Cmd::Stmt { sql, exec } => (sql.len() + exec.len()) as u64,
@@ -301,14 +302,6 @@ impl Entry {
             b[at as usize..at as usize + 2].copy_from_slice(&v.to_le_bytes());
         }
         b.freeze()
-    }
-}
-
-#[derive(Clone)]
-pub struct Weigh;
-impl quick_cache::Weighter<Key, Arc<Entry>> for Weigh {
-    fn weight(&self, _: &Key, e: &Arc<Entry>) -> u64 {
-        e.weight()
     }
 }
 
@@ -349,24 +342,11 @@ impl Evictions {
     }
 }
 
-impl quick_cache::Lifecycle<Key, Arc<Entry>> for Evictions {
-    // Handled after the lock is released.
-    type RequestState = Vec<Arc<Entry>>;
-    fn begin_request(&self) -> Self::RequestState {
-        Vec::new()
-    }
-    fn on_evict(&self, state: &mut Self::RequestState, _: Key, e: Arc<Entry>) {
-        state.push(e);
-    }
-    fn end_request(&self, state: Self::RequestState) {
-        state.iter().for_each(|e| self.note(e));
-    }
-}
-
-type Map = Cache<Key, Arc<Entry>, Weigh, quick_cache::DefaultHashBuilder, Evictions>;
-
 pub struct Local {
-    map: ArcSwap<Map>,
+    map: ArcSwap<Room<Entry>>,
+    /// Memory set aside for it, and the part of this for results (bits of a f64): the rest is overhead of the process.
+    size: AtomicU64,
+    part: AtomicU64,
     /// The largest result that will be stored.
     max_result: u64,
     /// Nearly full.
@@ -381,7 +361,9 @@ impl Local {
     pub fn new(size: u64, max_result: u64) -> Self {
         let evictions = Evictions::new(size);
         Local {
-            map: ArcSwap::from_pointee(Self::make(size, max_result, &evictions)),
+            map: ArcSwap::from_pointee(Room::new(size, Self::parts(size, max_result))),
+            size: AtomicU64::new(size),
+            part: AtomicU64::new(1f64.to_bits()),
             max_result,
             tight: AtomicBool::new(false),
             evictions,
@@ -392,30 +374,25 @@ impl Local {
     /// The cache is divided into parts with their own locks. A result must fit into one part, together with others.
     fn parts(size: u64, max_result: u64) -> u32 {
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
-        (size / (4 * max_result.max(1))).clamp(1, 4 * cpus).ilog2()
-    }
-    fn make(size: u64, max_result: u64, evictions: &Evictions) -> Map {
-        let opt = OptionsBuilder::new()
-            .estimated_items_capacity((size / 2000).clamp(1000, 50_000_000) as usize)
-            .weight_capacity(size)
-            .shards(1 << Self::parts(size, max_result))
-            .build()
-            .expect("all required options are set");
-        Cache::with_options(opt, Weigh, Default::default(), evictions.clone())
+        1 << (size / (4 * max_result.max(1))).clamp(1, 4 * cpus).ilog2()
     }
     /// Another size, while in use.
     pub fn resize(&self, size: u64) {
+        self.size.store(size, Relaxed);
+        let parts = Self::parts(size, self.max_result);
+        let size = (size as f64 * f64::from_bits(self.part.load(Relaxed))) as u64;
         let old = self.map.load_full();
-        if old.capacity() == size {
-            return;
+        if old.parts() == parts {
+            if old.capacity() / parts as u64 == size / parts as u64 {
+                return;
+            }
+            return old.set_capacity(size).iter().for_each(|e| self.evictions.note(e));
         }
-        if Self::parts(old.capacity(), self.max_result) == Self::parts(size, self.max_result) {
-            return old.set_capacity(size);
-        }
-        let new = Arc::new(Self::make(size, self.max_result, &self.evictions));
+        let new = Arc::new(Room::new(size, parts));
         self.map.store(new.clone());
-        for (k, e) in old.iter().filter(|(k, _)| new.peek(k).is_none()) {
-            new.insert(k, e);
+        for (k, e) in old.all().into_iter().filter(|(k, _)| new.peek(k).is_none()) {
+            let (weight, cost) = (e.weight(), e.s.runtime_us);
+            new.insert(k, e, weight, cost).evicted.iter().for_each(|e| self.evictions.note(e));
         }
     }
     pub fn get(&self, key: &Key) -> Option<Arc<Entry>> {
@@ -425,13 +402,13 @@ impl Local {
         self.map.load().peek(key)
     }
     pub fn all(&self) -> Vec<Arc<Entry>> {
-        self.map.load().iter().map(|(_, e)| e).collect()
+        self.map.load().all().into_iter().map(|(_, e)| e).collect()
     }
     pub fn retain(&self, f: impl Fn(&Entry) -> bool) {
-        self.map.load().retain(|_, e| f(e));
+        self.map.load().retain(f);
     }
     pub fn remove(&self, key: &Key, created: u64) -> Option<Arc<Entry>> {
-        self.map.load().remove_if(key, |x| x.s.created == created).map(|x| x.1)
+        self.map.load().remove_if(key, |x| x.s.created == created)
     }
     /// See whether more than this part is in use.
     pub fn measure(&self, part: f64) {
@@ -439,15 +416,24 @@ impl Local {
         self.tight.store(m.weight() as f64 > m.capacity() as f64 * part, Relaxed);
     }
     pub fn capacity(&self) -> u64 {
-        self.map.load().capacity()
+        self.size.load(Relaxed)
     }
-    pub fn insert(&self, e: &Arc<Entry>) {
+    pub fn weight(&self) -> u64 {
+        self.map.load().weight()
+    }
+    /// Use only this part of the memory for results.
+    pub fn set_part(&self, part: f64) {
+        self.part.store(part.to_bits(), Relaxed);
+        self.resize(self.capacity());
+    }
+    /// `cost`: what it takes to get it again, in microseconds.
+    pub fn insert(&self, e: &Arc<Entry>, cost: u64) {
         e.keep();
-        // The cache calls on_evict for replaced results too.
-        if let Some(old) = self.peek(&e.key) {
+        let gone = self.map.load().insert(e.key, e.clone(), e.weight(), cost);
+        if let Some(old) = gone.replaced {
             old.replaced.store(true, Relaxed);
         }
-        self.map.load().insert(e.key, e.clone());
+        gone.evicted.iter().for_each(|e| self.evictions.note(e));
         e.spec.ctx.tenant.trim(self, e);
     }
     /// Remove a result before its time.
@@ -549,11 +535,11 @@ mod tests {
     fn largest_results_fit() {
         for (size, max) in [(64 << 20, 4 << 20), (256 << 20, 4 << 20), (256 << 20, 8 << 20), (4 << 30, 8 << 20)] {
             let l = Local::new(size, max);
-            assert!(l.map.load().shard_capacity() >= 4 * max, "{size} {max}");
+            assert!(l.map.load().largest() >= 4 * max, "{size} {max}");
             assert!(l.capacity() >= size);
         }
         // Smaller than one result: still works.
-        assert_eq!(Local::new(1 << 20, 4 << 20).map.load().num_shards(), 1);
+        assert_eq!(Local::new(1 << 20, 4 << 20).map.load().parts(), 1);
     }
 
     #[test]
@@ -579,7 +565,7 @@ mod tests {
             digest,
             tables: vec![].into(),
             reads: Default::default(),
-            directive: None,
+            hints: Hints::default(),
             mins: Mins { each: Arc::new([]), least: 0, unknown: false },
         });
         let l = Local::new(1 << 20, 100 << 10);
@@ -594,7 +580,7 @@ mod tests {
                 status_at: vec![],
                 load: 0.0,
             };
-            l.insert(&Entry::new(k, s, spec.clone()));
+            l.insert(&Entry::new(k, s, spec.clone()), 1);
         };
         // A newer result in place of an older one is no lack of space.
         (0..5).for_each(|_| put(1));
@@ -608,10 +594,15 @@ mod tests {
         // Another size, with more or fewer parts: what fits stays.
         let before = t.local_entries;
         l.resize(64 << 20);
-        assert!(l.map.load().num_shards() > 1 && l.all().len() as u64 == before);
+        assert!(l.map.load().parts() > 1 && l.all().len() as u64 == before);
         assert_eq!((stats.totals().local_entries, l.capacity()), (before, 64 << 20));
         (300..600).for_each(put);
         assert_eq!(stats.totals().local_entries, before + 300);
+        // Half of it is overhead. A new size keeps that part.
+        l.set_part(0.5);
+        l.resize(128 << 20);
+        assert_eq!((l.capacity(), l.map.load().capacity()), (128 << 20, 64 << 20));
+        l.set_part(1.0);
         l.resize(1 << 20);
         let t = stats.totals();
         assert_eq!((t.local_entries, t.local_bytes), (l.map.load().len() as u64, l.map.load().weight()));

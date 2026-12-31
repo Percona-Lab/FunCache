@@ -213,11 +213,11 @@ request_units = 5000
 | Local memory, per proxy | `cache.local_size` (256 MB, at least 1 MB) | `quota.local_size`, reserved | `local_size`, a limit |
 | Shared cache | `node.size` (1 GB) of all [cache nodes](shared-cache.md) together | `shared_size` | `shared_size` |
 
-- Groups without a part of their own share what is left of `cache.local_size`. The results used most stay, whoever they belong to.
+- Groups without a part of their own share what is left of `cache.local_size`. The results that [save the most time](design.md#what-leaves-when-memory-is-full) stay, whoever they belong to.
   The parts of all groups must fit, and leave 1 MB.
 - Limits of users may add up to more than there is.
 - With `cache.compress`, the compressed size counts, so [more results fit](design.md#compressed-results).
-- Sizes in the shared cache are those of the compressed results, and 200 bytes for each. When a node is full, it removes the results used least, whoever they belong to.
+- Sizes in the shared cache are those of the compressed results, and 300 bytes for each. When a node is full, it removes the results that [save the least time](design.md#what-leaves-when-memory-is-full), whoever they belong to.
 - The proxies look at the sizes about once per second and add what they store in between. A limit can be exceeded by what the other proxies
   store in that second. When it has been reached, storing starts again below 95%.
 

@@ -99,6 +99,9 @@ mod stub {
         pub async fn announce(&self, _: &[String], _: Option<&[u8]>, _: &[u8]) -> Result<bool> {
             match *self {}
         }
+        pub async fn announce_writes(&self, _: &[String]) -> Result<()> {
+            match *self {}
+        }
         pub async fn follow(&self, _: u64) -> Result<(News, Changed)> {
             match *self {}
         }
@@ -474,42 +477,14 @@ mod real {
         /// Keys: `s/i/v` number of the last batch, `s/i/l/<number>` its tables, `s/i/t/<table>` number of the last
         /// change, `s/i/u/<user>` the same for a user who lost privileges, and when, `s/i/p` position in the binary log, `s/i/b` sign of life.
         pub async fn announce(&self, tables: &[String], place: Option<&[u8]>, beat: &[u8]) -> Result<bool> {
-            let (vkey, lead) = (self.k("s/i/v", b""), self.k("s/i/lead", b""));
+            let lead = self.k("s/i/lead", b"");
             let list = postcard::to_stdvec(tables)?;
             retry!(self, tr, {
                 if !tr.get(&lead, false).await?.is_some_and(|v| v[..8.min(v.len())] == self.node.to_be_bytes()) {
                     return Ok(false);
                 }
                 if !tables.is_empty() {
-                    // Never a number that was used before, even if all keys have been removed.
-                    let seq = tr.get(&vkey, false).await?.map_or(now_ms(), |v| number(&v)) + 1;
-                    if tables.iter().any(|t| t == crate::invalidate::ALL) {
-                        tr.clear_range(&self.k("s/i/t/", b""), &self.k("s/i/t0", b""));
-                        tr.clear_range(&self.k("s/i/u/", b""), &self.k("s/i/u0", b""));
-                    }
-                    let now = now_ms();
-                    let mut users = false;
-                    for t in tables {
-                        if let Some(u) = t.strip_prefix(USER) {
-                            users = true;
-                            let v = [seq.to_be_bytes(), now.to_be_bytes()].concat();
-                            tr.set(&self.k("s/i/u/", u.as_bytes()), &v);
-                        } else {
-                            tr.set(&self.k("s/i/t/", t.as_bytes()), &seq.to_be_bytes());
-                        }
-                    }
-                    // Many accounts exist for an hour only.
-                    if users && seq.is_multiple_of(16) {
-                        for (k, v) in self.range(&tr, self.k("s/i/u/", b""), self.k("s/i/u0", b""), 0).await? {
-                            if v.get(8..).map_or(0, number) + MAX_TTL_MS < now {
-                                tr.clear(&k);
-                            }
-                        }
-                    }
-                    tr.set(&self.k("s/i/l/", &seq.to_be_bytes()), &list);
-                    let old = (seq - LOG.min(seq)).to_be_bytes();
-                    tr.clear_range(&self.k("s/i/l/", b""), &self.k("s/i/l/", &old));
-                    tr.set(&vkey, &seq.to_be_bytes());
+                    self.mark(&tr, tables, &list).await?;
                 }
                 if let Some(p) = place {
                     tr.set(&self.k("s/i/p", b""), p);
@@ -517,6 +492,45 @@ mod real {
                 tr.set(&self.k("s/i/b", b""), beat);
                 Ok(true)
             })
+        }
+        /// Tables that clients of this proxy have written to. For groups where nobody reads the log.
+        pub async fn announce_writes(&self, tables: &[String]) -> Result<()> {
+            let list = postcard::to_stdvec(tables)?;
+            retry!(self, tr, self.mark(&tr, tables, &list).await)
+        }
+        /// The next number, for a batch of changes.
+        async fn mark(&self, tr: &Transaction, tables: &[String], list: &[u8]) -> R<()> {
+            let vkey = self.k("s/i/v", b"");
+            // Never a number that was used before, even if all keys have been removed.
+            let seq = tr.get(&vkey, false).await?.map_or(now_ms(), |v| number(&v)) + 1;
+            if tables.iter().any(|t| t == crate::invalidate::ALL) {
+                tr.clear_range(&self.k("s/i/t/", b""), &self.k("s/i/t0", b""));
+                tr.clear_range(&self.k("s/i/u/", b""), &self.k("s/i/u0", b""));
+            }
+            let now = now_ms();
+            let mut users = false;
+            for t in tables {
+                if let Some(u) = t.strip_prefix(USER) {
+                    users = true;
+                    let v = [seq.to_be_bytes(), now.to_be_bytes()].concat();
+                    tr.set(&self.k("s/i/u/", u.as_bytes()), &v);
+                } else {
+                    tr.set(&self.k("s/i/t/", t.as_bytes()), &seq.to_be_bytes());
+                }
+            }
+            // Many accounts exist for an hour only.
+            if users && seq.is_multiple_of(16) {
+                for (k, v) in self.range(tr, self.k("s/i/u/", b""), self.k("s/i/u0", b""), 0).await? {
+                    if v.get(8..).map_or(0, number) + MAX_TTL_MS < now {
+                        tr.clear(&k);
+                    }
+                }
+            }
+            tr.set(&self.k("s/i/l/", &seq.to_be_bytes()), list);
+            let old = (seq - LOG.min(seq)).to_be_bytes();
+            tr.clear_range(&self.k("s/i/l/", b""), &self.k("s/i/l/", &old));
+            tr.set(&vkey, &seq.to_be_bytes());
+            Ok(())
         }
         /// The changes after this number. The returned future resolves when there are more.
         pub async fn follow(&self, since: u64) -> Result<(News, Changed)> {
@@ -554,11 +568,13 @@ mod real {
             })
         }
 
+        /// An empty row removes that pattern.
         pub async fn publish(&self, node: &str, info: Vec<u8>, stats: Vec<(String, Vec<u8>)>) -> Result<()> {
             retry!(self, tr, {
                 tr.set(&self.k("s/n/", node.as_bytes()), &info);
                 for (id, row) in &stats {
-                    tr.set(&self.k("s/q/", format!("{node}/{id}").as_bytes()), row);
+                    let k = self.k("s/q/", format!("{node}/{id}").as_bytes());
+                    if row.is_empty() { tr.clear(&k) } else { tr.set(&k, row) }
                 }
                 Ok(())
             })

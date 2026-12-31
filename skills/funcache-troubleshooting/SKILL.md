@@ -21,13 +21,14 @@ look at `overview` (MCP) or `funcache status` and `funcache servers`; lines with
 | `no_rule` | Neither a comment nor a rule allows it. The result may also depend on the user: give the right one |
 | `nondeterministic` | `NOW()`, `RAND()` and similar are not cached by table or user rules. Use a comment or a rule for the pattern |
 | `rule_off`, `comment_off`, `table_limit` | A rule or comment with TTL 0 forbids it |
+| `session_off` | The connection has set `@sqlcache` (PostgreSQL: `sqlcache.hint`) to `off`. Set it to `''`, or give the query a comment |
 | `in_transaction` | In a transaction or with autocommit off. See the skill `funcache-in-code` for each framework |
 | `session_state` | The connection has temporary tables, locks, or ran `CALL`. A new or reset connection helps |
 | `session_variable`, `session_function` | Uses `@x`, `LAST_INSERT_ID()` or similar, so the result belongs to the connection |
 | `locking_read`, `select_into`, `not_select`, `multi_statement` | Always goes to the database |
 | `tables_unknown`, `unparsed` | FunCache could not analyse it, so table rules do not apply. Use a rule for the pattern |
 
-`explain` looks at the statement, not at the connection: it cannot see `in_transaction` or `session_state`. If it says `cached: true` and there are still
+`explain` looks at the statement, not at the connection: it cannot see `in_transaction` or `session_state`. For a session with a setting, give it too: `--session 'ttl=30s'`. If it says `cached: true` and there are still
 no hits, look at `not_cached` in `list_queries` for that pattern, and check:
 
 - Is the application really connected to the proxy? The pattern must appear in `list_queries` with growing `calls`.
@@ -36,6 +37,7 @@ no hits, look at `not_cached` in `list_queries` for that pattern, and check:
 - Do connections differ? Results are separate for each user, default schema, character set, time zone, SQL mode and other session settings, and for text and
   prepared statements.
 - Is the result larger than `cache.max_result`, or does the query give warnings? Neither is stored.
+- Is the setting of the session written in a way that FunCache can read? `SET @sqlcache = ?` or `CONCAT(...)` counts as none.
 - Is the TTL shorter than the time between two calls?
 
 ## A result is too old
@@ -46,6 +48,7 @@ no hits, look at `not_cached` in `list_queries` for that pattern, and check:
    `/* sqlcache: off */` after the write, or shorten the TTL.
 3. Writes by triggers, and through a view to its base tables, are not recognized as the connection's own.
    With changes followed, look whether the table is in the list of `changes`. Not there: written with `sql_log_bin = 0`, on another server, or read by a stored function.
+   With `[invalidation] writes = true`, only writes through FunCache are seen, and in MySQL and MariaDB no triggers, cascades or views.
 4. On the port for replicas, results also depend on the lag: `funcache servers`.
 5. As a first aid, `flush` the table or query. If the result is still old, it does not come from FunCache: check caches in the application
    and the lag of the replica.
@@ -54,6 +57,11 @@ no hits, look at `not_cached` in `list_queries` for that pattern, and check:
 
 If changes are followed, every write to a table ends all results of that table. `changes` shows which tables do this most. A `min_ttl` helps if results may be
 that old: ask first. If nothing is cached longer than 10 s, look for a `PROBLEM` in `changes`.
+
+## It uses too much memory
+
+`status` shows `memory`: `process`, `in_use` and `overhead`. The process should stay near `cache.local_size` plus 10 MB and 14 KB per connection; overhead reduces the space for results. More for a
+short time is normal while large results are on their way. Builds until December 2026 could use several times `local_size` when results of very different sizes passed through: update.
 
 ## It is slow
 

@@ -205,7 +205,7 @@ impl App {
                 storing: Default::default(),
             })
         });
-        let reg = Registry::new(cfg.stats.sample);
+        let reg = Registry::with_room(cfg.stats.sample, (cfg.cache.local_size.0 / 16).clamp(2 << 20, 64 << 20));
         let quota = cfg.quota.clone();
         let app = App {
             common: common.clone(),
@@ -278,6 +278,20 @@ impl App {
     }
     pub fn suspended(&self, user: &str) -> bool {
         self.quota.load().suspended == Some(true) || self.tenants.suspended(user)
+    }
+
+    /// What it takes to get a result again that is not in local memory any more: the time of the query, or less if the
+    /// shared cache usually has it.
+    pub fn cost_us(&self, e: &crate::cache::Entry) -> u64 {
+        let (run, d) = (e.s.runtime_us.min(e.best_us) as f64, &e.spec.digest);
+        let look = self.shared.as_ref().and_then(|s| s.cluster.look.get());
+        let cost = match (look, d.found.get()) {
+            (Some(look), Some(found)) if sharing::worth(&self.cfg.shared, Some(look), d, e.key) => {
+                run.min(look + (1.0 - found) * run)
+            }
+            _ => run,
+        };
+        cost as u64
     }
 
     /// Count work for a user. `guess` was taken from the limits before.
@@ -986,6 +1000,14 @@ async fn publish(a: &App, s: &Fdb, last: &mut HashMap<String, u64>) -> Result<()
         s.publish(&a.node, info.clone(), kv).await?;
         last.extend(part.iter().map(|r| (r.id.clone(), seen(r))));
     }
+    // Patterns that were forgotten to make room.
+    let known: std::collections::HashSet<String> = a.reg.digests.iter().map(|d| d.id_text.clone()).collect();
+    let gone: Vec<String> = last.keys().filter(|id| !known.contains(*id)).cloned().collect();
+    for part in gone.chunks(1000) {
+        s.publish(&a.node, info.clone(), part.iter().map(|id| (id.clone(), vec![])).collect()).await?;
+    }
+    last.retain(|id, _| known.contains(id));
+    last.shrink_to(2 * known.len());
     for n in s.nodes().await? {
         if let Ok(n) = serde_json::from_slice::<NodeInfo>(&n) {
             if n.seen + 3_600_000 < now_ms() {

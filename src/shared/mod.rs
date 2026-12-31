@@ -4,7 +4,7 @@
 //! the others hand over what has another place now. The list of nodes is in FoundationDB. `route` is what makes adding and removing nodes cheap.
 
 pub mod server;
-mod store;
+pub mod store;
 pub mod wire;
 
 mod client;

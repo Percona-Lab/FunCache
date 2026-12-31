@@ -107,6 +107,7 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_database_seconds_total{by}` | `clients`, `refreshes` |
 | `funcache_database_saved_seconds_total` | what the answers from the cache would have taken |
 | `funcache_local_cache_removed_total{reason}` | `expired`, `evicted` |
+| `funcache_memory_bytes{kind}` | memory of the whole proxy: `process`, as the system counts it; `in_use` by the program; `overhead`, which is [taken from the space for results](design.md#memory). The same for all server groups |
 | `funcache_evicted_too_early_total{found}` | asked again; found in `shared`, or had to ask the `database` |
 | `funcache_shared_lookups_total{result}` | `found`, `missing`, `busy` |
 | `funcache_shared_lookup_seconds{found}` | histogram |
@@ -119,7 +120,7 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_refresh_saturation`, `funcache_refresh_slowdown` | why: do queries take longer the more of them run (0 to 1), and how much longer than their best run do refreshes take |
 | `funcache_refresh_missed_seconds_total` | query time of popular results that expired without a refresh |
 | `funcache_not_cached_total{reason}` | why queries could not use the cache |
-| `funcache_changes_followed` | 1 if the binary log is being followed and up to date |
+| `funcache_changes_followed` | 1 if the binary log is being followed and up to date. Not there with `writes = true`, which follows no log |
 | `funcache_changes_up_to_date_seconds` | the time since the last proof that no change is missing, normally about 1 |
 | `funcache_changed_total`, `funcache_changed_younger_total{than}` | queries asked again because their data had changed, and how old the results were |
 | `funcache_unconfirmed_total` | queries asked again because it was not known whether the data had changed |

@@ -96,7 +96,7 @@ pub fn used(app: &App, e: Arc<Entry>) -> Arc<Entry> {
     }
     let new = e.with(e.plain(), 0);
     inc(&e.spec.ctx.stats.mine().unpacked_for_good);
-    app.local().insert(&new);
+    app.local().insert(&new, app.cost_us(&new));
     new
 }
 

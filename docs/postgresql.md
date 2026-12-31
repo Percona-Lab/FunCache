@@ -15,6 +15,9 @@ address = "db1:5432"
 
 Comments (`/* sqlcache: ttl=30s */ select ...`), rules, quotas, limits, reports, metrics and the MCP server are the same as for MySQL. Settings that would have no effect yet are refused at start.
 
+**For a whole session** the setting is `sqlcache.hint`, with the words of the comment: `SET sqlcache.hint = 'ttl=30s'`, `SET LOCAL` for one transaction, `RESET sqlcache.hint`, or when connecting:
+`postgresql://app@proxy:6432/shop?options=-csqlcache.hint%3Dttl%3D30s`. A value set on the server, with `ALTER ROLE ... SET`, is not seen by FunCache.
+
 **Names of tables** in rules have three parts, all in lower case: `database.schema.table`, `database.schema.*`, `database.*` or `*`.
 
 ```sh
@@ -107,6 +110,9 @@ By default the busiest databases come first, and two slots and WAL senders stay 
 | `REVOKE` on a table or view | ends the results that use it |
 | Membership of a role taken away, or a role that loses `SUPERUSER` or `BYPASSRLS` | ends the results of that role and its members. If this was done while connected to a database that is not followed, it is noticed within `fallback_ttl` |
 | Views or policies with functions of yours that are not `IMMUTABLE` | the function may read any table, so every change ends these results |
+
+**Without the WAL**: `writes = true` instead of `enabled = true` ends results when a write [passes through FunCache](invalidation.md#without-the-log-writes-through-funcache). It needs no account and no `wal_level`.
+Views, partitions, cascades and triggers are taken into account as for the session's own changes; writes on direct connections are not seen.
 
 **What it does to the server**
 

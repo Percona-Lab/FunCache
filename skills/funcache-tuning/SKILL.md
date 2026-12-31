@@ -39,6 +39,7 @@ Use the MCP tools of FunCache if they are there, otherwise the command line (`FU
    - A query rule changes one pattern. Start with these.
    - A table rule caches every query that reads only tables with rules. Good for tables that hardly change, such as countries or settings.
    - A user rule caches everything that a user reads. Good for reporting accounts. Bad for the main account of an application.
+   - `SET @sqlcache = 'ttl=30s'` (PostgreSQL: `SET sqlcache.hint = ...`) in the application covers one connection, such as a report.
    - Comments in the code count more than rules. They are better if the developers own the decision, since they stay with the query.
 6. **Note what was there before.** The MCP tools return it as `Before`. With the command line, run `funcache rules` first.
 7. **Check after a few minutes** with `report` and a short `since`: did "database time saved" go up, is the query answered from the

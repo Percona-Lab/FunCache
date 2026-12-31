@@ -543,13 +543,9 @@ impl Session {
         let many = effects.len() > 1;
         let mut changed = false;
         for e in effects {
-            if let Effect::Write(t) = e {
+            if let Effect::Write(_) = e {
                 // Also after errors: part of the work may have been done.
-                let ts: Vec<Option<String>> = match t {
-                    Some(v) => v.into_iter().map(|t| Some(qualify(&t, &self.q.db))).collect(),
-                    None => vec![None],
-                };
-                ts.into_iter().for_each(|t| self.q.wrote(t));
+                self.tables_of(&e).into_iter().for_each(|t| self.q.wrote(t));
                 continue;
             }
             if e == Effect::None {
@@ -564,7 +560,10 @@ impl Session {
                 continue;
             }
             match e {
-                Effect::Set { vars, opaque } => {
+                Effect::Set { vars, opaque, hint } => {
+                    if let Some(h) = hint {
+                        self.q.set_hint(h);
+                    }
                     self.q.opaque |= opaque;
                     if opaque
                         || vars
@@ -783,13 +782,26 @@ impl Session {
                 return Ok(());
             }
         }
-        let x = self.pass(f, answer(f)).await?;
+        let plain = !fx.is_empty() && fx.iter().all(|e| matches!(e, Effect::Write(_)));
+        let tables = fx.iter().flat_map(|e| self.tables_of(e)).collect();
+        let done = self.q.writes(tables, plain);
+        let finished = done.as_ref().map(|f| f as &(dyn Fn() + Send + Sync));
+        let x = self.pass_with(f, answer(f), Want { finished, ..Default::default() }).await?;
         if let Some(d) = d {
             let fault = self.fault(&x);
             self.q.ran(&d, &x, fault);
         }
         self.apply(fx, &x);
+        self.q.written();
         Ok(())
+    }
+    /// Which tables this writes to; None = any.
+    fn tables_of(&self, e: &Effect) -> Vec<Option<String>> {
+        match e {
+            Effect::Write(Some(v)) => v.iter().map(|t| Some(qualify(t, &self.q.db))).collect(),
+            Effect::Write(None) | Effect::Opaque => vec![None],
+            _ => vec![],
+        }
     }
 
     async fn prepare(&mut self, f: &Bytes, p: Bytes) -> Result<()> {

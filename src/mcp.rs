@@ -129,7 +129,8 @@ const TOOLS: &[Tool] = &[
         changes: None,
         args: r#""sql":{"type":"string"},
 "user":{"type":"string","description":"The MySQL user of the application: rules can depend on it"},
-"database":{"type":"string","description":"The default schema of the connection, for tables named without one"}"#,
+"database":{"type":"string","description":"The default schema of the connection, for tables named without one"},
+"session":{"type":"string","description":"What the connection has set for all its queries with SET @sqlcache = '...', in PostgreSQL SET sqlcache.hint = '...', if anything. For example ttl=30s"}"#,
         required: &["sql"],
     },
     Tool {
@@ -533,6 +534,9 @@ async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> 
             o += &format!("  PROBLEM: server {}: {}\n", s["address"].as_str().unwrap_or("?"), s["error"]);
         }
         o += &format!("  local cache: {} of {}\n", mb(&g["local_cache"]["bytes"]), mb(&g["local_cache"]["max_bytes"]));
+        if g["memory"]["process"].is_u64() {
+            o += &format!("  memory of the whole proxy: {}\n", mb(&g["memory"]["process"]));
+        }
         let c = &g["shared_cache"];
         if c.is_null() {
             o += "  shared cache: not configured\n";
@@ -561,6 +565,9 @@ async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> 
         let i = &g["invalidation"];
         if i["enabled"] == true {
             match i["working"] == true {
+                _ if i["by"] == "writes" => {
+                    o += "  changes in the database: results end when a write to their tables passes through FunCache\n"
+                }
                 true => o += "  changes in the database: followed; results end when their data changes\n",
                 false => {
                     let why = i["problem"].as_str().unwrap_or("not connected yet");

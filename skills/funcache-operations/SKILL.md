@@ -35,10 +35,10 @@ does not start with unknown ones.
 |---|---|
 | Where to run it | On each application server, with a Unix socket, and cache nodes that share the results of expensive queries: `contrib/app-server/`, `docs/deployment.md`. Or a few central ones |
 | With FoundationDB and cache nodes? | With several proxies. FoundationDB holds rules, limits and the list of nodes; the results are on the cache nodes. With one proxy, local memory and a rules file are enough |
-| `cache.local_size` | As much as the results in use need, plus about 1 KB for each. `report` says if results had to be removed too early |
+| `cache.local_size` | As much as the results in use need, plus about 1.1 KB for each. Fragmentation and statistics are taken from it; the program needs about 10 MB and 14 KB per connection on top. `report` says if results had to be removed too early. When it is full, results that are cheap to make again leave first |
 | Replicas | List all servers in `backend.address`, give `[monitor]` an account, and set `[reads] listen` for a port that reads from replicas. For PostgreSQL the account needs `pg_monitor` |
 | Several databases | One `[[group]]` each, with its own port. Rules, results and figures are separate |
-| End results when data changes? | `[invalidation]`: needs `binlog_format = ROW` and an account that can read the binary log, and so all data. PostgreSQL: `wal_level = logical` and a role with `REPLICATION`. Off by default |
+| End results when data changes? | `[invalidation]`: needs `binlog_format = ROW` and an account that can read the binary log, and so all data. PostgreSQL: `wal_level = logical` and a role with `REPLICATION`. Off by default. If the log is not available: `writes = true` ends results at writes that pass through FunCache, and misses all others |
 | Limits | None by default. Look at `funcache usage --since 7d` first; then `funcache set quota --user '*' --max-connections 100` |
 
 FunCache follows the primary. It never promotes a server: something else must do the failover. Clients connect again after it.

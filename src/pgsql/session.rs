@@ -19,7 +19,7 @@ use crate::mysql::wire::Conn;
 use crate::net::{Peer, Sock};
 use crate::policy::{InTransaction, No};
 use crate::query::{self, Core, Fault, Member, Placed, Protocol, enter_database, first16};
-use crate::sql::{Directive, Kind, Scan};
+use crate::sql::{Directive, Kind, Scan, session_directive, session_value};
 use crate::stats::{Client, Digest, Doing, add, inc, now_ms};
 use crate::tenants::Refused;
 use crate::topology::{Opened, Server};
@@ -35,6 +35,8 @@ use tokio::sync::{Notify, mpsc};
 const FULL: &str = "53300";
 const GONE: &str = "57P01";
 const MAX_SETTINGS: usize = 100;
+/// Hints for all queries of the session. A setting that only we know, which has no effect on results.
+const HINT: &str = "sqlcache.hint";
 
 /// A prepared statement.
 struct Stmt {
@@ -511,11 +513,21 @@ impl Session {
     /// The schemas that names are searched in, if known.
     fn path(&self) -> Option<Arc<[String]>> {
         // Since version 18, the server reports it. "$user" is the current role.
-        let role = |s: &Setting| s.chained || ["role", "session_authorization"].contains(&s.name.as_str());
+        let other = |n: &str| ["role", "session_authorization"].contains(&n);
+        let role = |s: &Setting| s.chained || other(&s.name);
+        let first = self.initial.as_ref().is_none_or(|i| i.iter().any(|s| other(&s.0)));
         match self.reported.get("search_path") {
-            Some(p) if !self.log.iter().any(role) => Some(path(p, &self.q.user)),
+            Some(p) if !first && !self.log.iter().any(role) => Some(path(p, &self.q.user)),
             _ => self.asked.clone(),
         }
+    }
+
+    fn hint(&self) -> Option<Directive> {
+        if let Some(s) = self.log.iter().rfind(|s| s.name == HINT) {
+            let sc = sql::scan(s.sql.as_bytes(), false);
+            return session_value(s.sql.as_bytes(), sc.toks.last_chunk::<1>()?);
+        }
+        session_directive(&self.initial.iter().flatten().rfind(|s| s.0 == HINT)?.1)
     }
 
     /// Recompute everything derived from the settings and the rules.
@@ -536,20 +548,21 @@ impl Session {
                 put(v.as_bytes());
             }
             match &self.initial {
-                Some(i) => i.iter().for_each(|(k, v)| {
+                Some(i) => i.iter().filter(|s| s.0 != HINT).for_each(|(k, v)| {
                     put(k.as_bytes());
                     put(v.as_bytes());
                 }),
                 None => put(&self.raw),
             }
             put(b"set");
-            self.log.iter().for_each(|s| put(s.sql.as_bytes()));
+            self.log.iter().filter(|s| s.name != HINT).for_each(|s| put(s.sql.as_bytes()));
             if let Some(p) = &path {
                 put(b"path");
                 p.iter().filter(|s| Some(*s) != nothing.as_ref()).for_each(|s| put(s.as_bytes()));
             }
         });
         self.name();
+        self.q.set_hint(self.hint());
     }
     fn name(&mut self) {
         let functions = self.q.app.functions.clone();
@@ -583,8 +596,13 @@ impl Session {
         }
         let needs = Names::needs_path(d);
         let r = &self.q.policy.rules;
-        let ruled = directive.is_some() || !(r.users.is_empty() && r.tables.is_empty() && r.queries.is_empty());
-        if needs && ruled && self.path().is_none() && d.shape.block.is_none() && self.may_cache() {
+        let ruled = directive.or(self.q.hint()).is_some()
+            || !(r.users.is_empty() && r.tables.is_empty() && r.queries.is_empty());
+        // Results end when their tables are written to, so these have to be known, whatever the rules say.
+        let known = self.q.app.changes.writes;
+        let reads = ruled && d.shape.block.is_none() && self.may_cache();
+        let writes = known && d.shape.kind != Kind::Select && self.state != b'E';
+        if needs && self.path().is_none() && (reads || writes) {
             let q = "select pg_catalog.current_setting('search_path'), current_user";
             if let Ok(r) = ask(&mut self.back, q).await? {
                 let v = |i: usize| r.first().and_then(|r| r[i].clone()).unwrap_or_default();
@@ -609,13 +627,13 @@ impl Session {
             }
         }
         // For the rules, if it matters which table is meant; and to know what else the session's own writes change.
-        let writes = d.shape.kind != Kind::Select && (ruled || self.q.registered);
+        let writes = d.shape.kind != Kind::Select && (ruled || self.q.registered || known);
         if self.state != b'E' && self.conforming() && (writes || ruled && (self.q.has_written() || !self.q.planned(d)))
         {
             let names = Names { path: self.path(), functions: app.functions.clone() };
             let differ = |t: &String| names.table(&self.q.db, t).is_some_and(|v| self.q.policy.differ(&v));
             let new = |t: &&String| {
-                (writes || self.q.has_written() || !t.contains('.') && differ(t))
+                (writes || known || self.q.has_written() || !t.contains('.') && differ(t))
                     && app.functions.tables(&self.q.db, last_part(t)).is_none()
             };
             let new: BTreeSet<String> = d.shape.tables.iter().filter(new).map(|t| last_part(t).to_string()).collect();
@@ -757,9 +775,10 @@ impl Session {
     /// Everything up to a Sync.
     async fn batch(&mut self, f: Bytes) -> Result<bool> {
         let mut new: Vec<(Bytes, Stmt)> = vec![];
-        let mut portals: HashMap<Bytes, (Bytes, Bytes)> = HashMap::new();
-        // Of the statements that are executed: name, and parameters.
-        let mut runs: Vec<(Bytes, Bytes)> = vec![];
+        // Which statement, by its name, and by its place in `new`: the next one can take the name. Then the parameters.
+        let mut portals: HashMap<Bytes, (Bytes, Option<usize>, Bytes)> = HashMap::new();
+        // Those that are executed.
+        let mut runs: Vec<(Bytes, Option<usize>, Bytes)> = vec![];
         // The shape of the only query in it.
         let mut shape = vec![];
         let (mut one, mut max_rows, mut used, mut closed) = (true, [0; 4], vec![], vec![]);
@@ -781,7 +800,8 @@ impl Session {
                     one &= head(&m) == 0 && !shape.contains(&b'B');
                     if let Some((portal, (stmt, tail))) = cstr(&m).and_then(|(p, r)| Some((p, cstr(&r)?))) {
                         used.push(stmt.clone());
-                        portals.insert(portal, (stmt, tail));
+                        let i = new.iter().rposition(|x| x.0 == stmt);
+                        portals.insert(portal, (stmt, i, tail));
                     }
                     shape.push(b'B');
                 }
@@ -824,8 +844,9 @@ impl Session {
         self.prepares = new.first().map(|n| n.0.clone());
 
         // Whatever is executed has to be understood.
-        let find = |n: &Bytes| new.iter().rev().find(|x| x.0 == *n).map(|x| &x.1).or_else(|| self.stmts.get(n));
-        let all: Vec<_> = runs.iter().filter_map(|r| find(&r.0).map(|s| (s.digest.clone(), s.directive))).collect();
+        let find = |n: &Bytes, i: Option<usize>| i.map_or_else(|| self.stmts.get(n), |i| Some(&new[i].1));
+        let all: Vec<_> =
+            runs.iter().filter_map(|r| find(&r.0, r.1).map(|s| (s.digest.clone(), s.directive))).collect();
         for (d, dir) in &all {
             self.learn(d, *dir).await?;
         }
@@ -837,7 +858,7 @@ impl Session {
                     self.stmts.insert(n, s);
                 }
                 let st = self.stmts.get(&name).context("no statement")?;
-                let run = Run { types: st.types.clone(), shape, bind: runs[0].1.clone(), max_rows };
+                let run = Run { types: st.types.clone(), shape, bind: runs[0].2.clone(), max_rows };
                 let exec = run.encode();
                 let mut h = self.q.keyer.clone();
                 h.update(b"X");
@@ -852,8 +873,8 @@ impl Session {
             }
         }
         let mut items = vec![];
-        for (n, tail) in &runs {
-            let s = new.iter().rev().find(|x| x.0 == *n).map(|x| &x.1).or_else(|| self.stmts.get(n));
+        for (n, i, tail) in &runs {
+            let s = i.map_or_else(|| self.stmts.get(n), |i| Some(&new[i].1));
             let Some(s) = s else {
                 items.push(Item { digest: None, fx: vec![] });
                 continue;
@@ -919,7 +940,13 @@ impl Session {
             self.stmts.remove(&b""[..]);
         }
         let before = self.state;
-        let (x, seen) = exchange(&mut self.back, Some(&mut self.client), &f, Want::default()).await?;
+        let all = || items.iter().flat_map(|i| &i.fx);
+        let plain = all().next().is_some() && all().all(|x| matches!(x, Fx::Write(_)));
+        let tables = all().flat_map(|x| self.tables_of(x)).collect();
+        let end = self.q.writes(tables, plain);
+        let finished = end.as_ref().map(|f| f as &(dyn Fn() + Send + Sync));
+        let want = Want { finished, ..Default::default() };
+        let (x, seen) = exchange(&mut self.back, Some(&mut self.client), &f, want).await?;
         for (i, (n, s)) in new.into_iter().enumerate() {
             if i < seen.parsed {
                 self.stmts.insert(n, Stmt { sent: true, ..s });
@@ -943,6 +970,7 @@ impl Session {
         let done = seen.completed;
         self.after(seen);
         self.apply(fx, Some(done), x.error.is_some(), before);
+        self.q.written();
         Ok(true)
     }
 
@@ -964,8 +992,17 @@ impl Session {
         }
         let before = self.state;
         let mut p = Pump::new(&mut self.client, &mut self.back, self.state, waiting);
-        let mut counted = 0;
+        let (mut counted, mut looked, mut written) = (0, 0, self.q.unfinished());
+        if self.q.app.changes.writes && !self.replication {
+            p.hold();
+        }
         loop {
+            if let Some(sent) = p.finished() {
+                // As in `Core::writes`.
+                written.extend(self.written_by(&sent[looked..]));
+                looked = sent.len();
+                written.iter().for_each(|t| self.q.app.changes.stamp(t.as_deref()));
+            }
             let s = &p.state;
             self.doing.now(match s.transaction {
                 _ if s.waiting > 0 => Doing::Active,
@@ -980,8 +1017,15 @@ impl Session {
             if p.done() && !self.replication {
                 break;
             }
-            if let Event::End = p.run(&mut self.client, &mut self.back).await? {
-                return Ok(false);
+            let r = p.run(&mut self.client, &mut self.back).await;
+            if !matches!(r, Ok(ref e) if !matches!(e, Event::End)) {
+                // Some of it may have been done all the same.
+                let sent = p.got().0;
+                drop(p);
+                let fx = self.noted(sent);
+                let tables: Vec<_> = fx.iter().flatten().flat_map(|x| self.tables_of(x)).collect();
+                tables.into_iter().for_each(|t| self.q.wrote(t));
+                return Ok(r.map(|_| false)?);
             }
         }
         let (sent, told) = p.got();
@@ -992,7 +1036,41 @@ impl Session {
         fx.extend(self.noted(sent));
         self.after(Seen { state, parameters, ..Default::default() });
         self.apply(fx, None, failed, before);
+        self.q.written();
         Ok(true)
+    }
+
+    /// Tables that these requests may write to; None = any.
+    fn written_by(&self, sent: &[Grabbed]) -> BTreeSet<Option<String>> {
+        let mut out = BTreeSet::new();
+        let mut of = |fx: &[Fx], d: &Digest| {
+            fx.iter().for_each(|x| out.extend(self.tables_of(x)));
+            let harmless = |n: &String| self.q.app.functions.get(&self.q.db, n).is_some_and(|f| f & ANYTHING == 0);
+            if !d.shape.functions.iter().all(harmless) {
+                out.insert(None);
+            }
+        };
+        let mut cut = false;
+        for g in sent {
+            cut |= g.cut && matches!(g.kind, b'Q' | b'P');
+            match g.kind {
+                b'Q' => {
+                    let q = g.text.slice(..g.text.len().saturating_sub(!g.cut as usize));
+                    let (sc, d) = self.scan(&q);
+                    of(&sql::effects(&q, &sc).concat(), &d);
+                }
+                b'P' => self.statement(&g.text).iter().for_each(|(_, s)| of(&s.fx, &s.digest)),
+                b'B' => {
+                    let known = cstr(&g.text).and_then(|(_, r)| self.stmts.get(&cstr(&r)?.0));
+                    known.iter().for_each(|s| of(&s.fx, &s.digest));
+                }
+                _ => {}
+            }
+        }
+        if cut {
+            out.insert(None);
+        }
+        out
     }
 
     /// Requests that have passed: remember the statements, and return what they did.
@@ -1061,22 +1139,9 @@ impl Session {
         let undone = failed && self.state == b'I' && !items.iter().flatten().any(|x| *x == Fx::Begin) && before == b'I';
         for (i, fx) in items.into_iter().enumerate() {
             for x in fx {
-                if let Fx::Write(t) = x {
+                if let Fx::Write(_) = x {
                     // Also after errors: part of the work may have been done.
-                    let names = Names { path: self.path(), functions: self.q.app.functions.clone() };
-                    let list = |ts: Vec<String>| -> Option<Vec<String>> {
-                        let alone = |t: &String| {
-                            self.q.app.functions.tables(&self.q.db, last_part(t)).is_some_and(|t| !t.spreads)
-                        };
-                        if !ts.iter().all(alone) {
-                            return None;
-                        }
-                        Some(ts.iter().map(|t| names.table(&self.q.db, t)).collect::<Option<Vec<_>>>()?.concat())
-                    };
-                    match t.and_then(list) {
-                        Some(v) => v.into_iter().for_each(|t| self.q.wrote(Some(t))),
-                        None => self.q.wrote(None),
-                    }
+                    self.tables_of(&x).into_iter().for_each(|t| self.q.wrote(t));
                     continue;
                 }
                 if done.is_some_and(|d| i >= d) {
@@ -1156,6 +1221,19 @@ impl Session {
             self.rekey();
         }
     }
+    /// Which tables this writes to; None = any.
+    fn tables_of(&self, x: &Fx) -> Vec<Option<String>> {
+        let Fx::Write(t) = x else { return vec![] };
+        let names = Names { path: self.path(), functions: self.q.app.functions.clone() };
+        let list = |ts: &Vec<String>| -> Option<Vec<String>> {
+            let alone = |t: &String| self.q.app.functions.tables(&self.q.db, last_part(t)).is_some_and(|t| !t.spreads);
+            if !ts.iter().all(alone) {
+                return None;
+            }
+            Some(ts.iter().map(|t| names.table(&self.q.db, t)).collect::<Option<Vec<_>>>()?.concat())
+        };
+        t.as_ref().and_then(list).map_or(vec![None], |v| v.into_iter().map(Some).collect())
+    }
     fn keep(&mut self, name: String, sql: String, chained: bool, local: bool) {
         if self.log.len() >= MAX_SETTINGS {
             self.q.opaque = true;
@@ -1221,8 +1299,8 @@ impl Protocol for Session {
         let new = || {
             let quoted = |s: &String| format!("\"{}\"", s.replace('"', "\"\""));
             let all = |p: Arc<[String]>| p.iter().map(quoted).collect::<Vec<_>>().join(", ");
-            let first = self.initial.iter().flatten().map(|(k, v)| set(k, v));
-            let log = self.log.iter().map(|s| s.sql.clone());
+            let first = self.initial.iter().flatten().filter(|s| s.0 != HINT).map(|(k, v)| set(k, v));
+            let log = self.log.iter().filter(|s| s.name != HINT).map(|s| s.sql.clone());
             // As the server says it is now. It says that before the client has set anything, too.
             let said = ["client_encoding", "DateStyle", "IntervalStyle", "TimeZone"];
             let said = said.iter().filter_map(|k| Some(set(k, self.reported.get(*k)?)));

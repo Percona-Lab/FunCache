@@ -1,7 +1,7 @@
 //! What may be cached, for whom and for how long.
 
 use crate::config::Quota;
-use crate::sql::{Block, Directive};
+use crate::sql::{Block, Hints};
 use crate::stats::Digest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -66,7 +66,7 @@ pub struct UserRule {
     /// Users of one group share cached results. Without a group every user has a private cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Ignore `/* sqlcache: */` comments from this user.
+    /// Ignore `/* sqlcache: */` comments from this user, and what its sessions set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_comments: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,6 +132,7 @@ pub struct Flushes {
 pub enum Source {
     Comment,
     Query,
+    Session,
     User,
     Table,
 }
@@ -151,10 +152,11 @@ pub enum No {
     InTransaction,
     SessionState,
     RulesUnknown,
+    SessionOff,
 }
 
 impl No {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 20;
     pub const ALL: [No; No::COUNT] = [
         No::Block(Block::NotSelect),
         No::Block(Block::MultiStatement),
@@ -175,6 +177,7 @@ impl No {
         No::InTransaction,
         No::SessionState,
         No::RulesUnknown,
+        No::SessionOff,
     ];
     /// Position in `ALL`.
     pub fn index(self) -> usize {
@@ -289,9 +292,15 @@ impl Policy {
         self.rules.users.get(user).and_then(|u| u.group.as_deref())
     }
 
-    /// Order: comment, query rule, then the user and table rules together. The specific sources name one
-    /// query, so they may allow more than the broad ones; `hard` table limits apply to all.
-    pub fn decide(&self, user: &str, reads: &Reads, d: &Digest, dir: Option<Directive>) -> Result<Grant, No> {
+    /// Hints count, unless the rules say that this user has none.
+    fn hints(&self, user: &str, h: Hints) -> Hints {
+        if self.rules.users.get(user).is_some_and(|u| u.ignore_comments) { Hints::default() } else { h }
+    }
+
+    /// Order: comment, query rule, then the table rules together with what the session has set, or else the user rule.
+    /// The specific sources name one query, so they may allow more than the broad ones; `hard` table limits apply to
+    /// all. A session can turn off everything but comments.
+    pub fn decide(&self, user: &str, reads: &Reads, d: &Digest, hints: Hints) -> Result<Grant, No> {
         if let Some(b) = d.shape.block {
             return Err(No::Block(b));
         }
@@ -299,18 +308,20 @@ impl Policy {
             return Err(No::RulesUnknown);
         }
         let ur = self.rules.users.get(user);
-        let dir = dir.filter(|_| !ur.is_some_and(|u| u.ignore_comments));
+        let Hints { comment: dir, session } = self.hints(user, hints);
+        let own = session.and_then(|s| s.ttl_ms);
         let qr = self.rules.queries.get(&d.id_text);
         let explicit = match (dir.and_then(|d| d.ttl_ms), qr) {
             (Some(0), _) => return Err(No::CommentOff),
             (Some(t), _) => Some((t, Source::Comment)),
+            (None, _) if own == Some(0) => return Err(No::SessionOff),
             (None, Some(q)) => match q.ttl.unwrap_or(0) {
                 0 => return Err(No::RuleOff),
                 t => Some((t, Source::Query)),
             },
             (None, None) => None,
         };
-        if explicit.is_none_or(|e| e.1 != Source::Comment) && ur.is_some_and(|u| u.ttl == Some(0)) {
+        if own.is_none() && explicit.is_none_or(|e| e.1 != Source::Comment) && ur.is_some_and(|u| u.ttl == Some(0)) {
             return Err(No::RuleOff);
         }
         let (mut soft_cap, mut hard_cap, mut all_listed) = (u64::MAX, u64::MAX, true);
@@ -337,7 +348,7 @@ impl Policy {
                 (t.min(hard_cap), s)
             }
             None => {
-                let user_ttl = ur.and_then(|u| u.ttl);
+                let user_ttl = own.or(ur.and_then(|u| u.ttl));
                 if user_ttl.is_none() && self.rules.tables.is_empty() {
                     return Err(No::NoRule);
                 }
@@ -355,7 +366,7 @@ impl Policy {
                 }
                 match user_ttl {
                     Some(t) if soft_cap < t => (soft_cap, Source::Table),
-                    Some(t) => (t, Source::User),
+                    Some(t) => (t, if own.is_some() { Source::Session } else { Source::User }),
                     None if all_listed => (soft_cap, Source::Table),
                     None => return Err(No::NoRule),
                 }
@@ -365,17 +376,18 @@ impl Policy {
             return Err(No::TableLimit);
         }
         let prefetch = dir.and_then(|d| d.prefetch).or(qr.and_then(|q| q.prefetch));
+        let prefetch = prefetch.or(session.and_then(|s| s.prefetch));
         Ok(Grant { ttl_ms: ttl.min(MAX_TTL_MS), source, prefetch })
     }
 
-    /// Order: comment, query rule, table rule, user rule, default of the group. A `hard` table rule also limits the
+    /// Order: comment, query rule, table rule, session, user rule, default of the group. A `hard` table rule also limits the
     /// first two.
-    pub fn mins(&self, user: &str, d: &Digest, reads: &Reads, dir: Option<Directive>, default: u64) -> Mins {
+    pub fn mins(&self, user: &str, d: &Digest, reads: &Reads, hints: Hints, default: u64) -> Mins {
         let ur = self.rules.users.get(user);
-        let dir = dir.filter(|_| !ur.is_some_and(|u| u.ignore_comments));
+        let Hints { comment: dir, session } = self.hints(user, hints);
         let explicit =
             dir.and_then(|d| d.min_ttl_ms).or_else(|| self.rules.queries.get(&d.id_text).and_then(|q| q.min_ttl));
-        let base = explicit.or(ur.and_then(|u| u.min_ttl)).unwrap_or(default);
+        let base = explicit.or(session.and_then(|s| s.min_ttl_ms)).or(ur.and_then(|u| u.min_ttl)).unwrap_or(default);
         let one = |t: &String| match (explicit, self.table_rule(t)) {
             (Some(e), Some(TableRule { min_ttl: Some(m), hard: true, .. })) => e.min(*m),
             (None, Some(TableRule { min_ttl: Some(m), .. })) => *m,
@@ -505,7 +517,8 @@ mod tests {
     fn ask(p: &Policy, user: &str, q: &str) -> Result<(u64, Source), No> {
         let s = sql::scan(q.as_bytes(), false);
         let d = Digest::new(q.as_bytes(), &s);
-        p.decide(user, &Reads::new(&d, "Shop"), &d, s.directive).map(|g| (g.ttl_ms, g.source))
+        let h = Hints { comment: s.directive, session: None };
+        p.decide(user, &Reads::new(&d, "Shop"), &d, h).map(|g| (g.ttl_ms, g.source))
     }
 
     #[test]
@@ -533,6 +546,44 @@ mod tests {
     }
 
     #[test]
+    fn hints_of_a_session() {
+        let q = "select a from items where id=7";
+        let id = Digest::new(q.as_bytes(), &sql::scan(q.as_bytes(), false)).id_text.clone();
+        let p = policy(&format!(
+            r#"users = {{ app = {{ ttl = "10s", min_ttl = "3s" }}, never = {{ ttl = 0 }}, deaf = {{ ttl = "9s", ignore_comments = true }} }}
+            tables = {{ "shop.stock" = {{ ttl = "2s", min_ttl = "1s" }} }}
+            queries = {{ "{id}" = {{ ttl = "3s" }} }}"#
+        ));
+        let ask = |user: &str, set: &str, q: &str| {
+            let s = sql::scan(q.as_bytes(), false);
+            let d = Digest::new(q.as_bytes(), &s);
+            let h = Hints { comment: s.directive, session: sql::session_directive(set) };
+            let r = Reads::new(&d, "Shop");
+            (p.decide(user, &r, &d, h).map(|g| (g.ttl_ms, g.source, g.prefetch)), p.mins(user, &d, &r, h, 0).least)
+        };
+        use Source::*;
+        let (other, set) = ("select * from other", "ttl=30s, min_ttl=5s, prefetch=off");
+        assert_eq!(ask("bob", "", other).0, Err(No::NoRule));
+        assert_eq!(ask("bob", set, other), (Ok((30_000, Session, Some(false))), 5_000));
+        // In place of the rule for the user, longer or shorter.
+        assert_eq!(ask("app", set, other), (Ok((30_000, Session, Some(false))), 5_000));
+        assert_eq!(ask("app", "min_ttl=1s", other), (Ok((10_000, User, None)), 1_000));
+        assert_eq!(ask("never", set, other).0, Ok((30_000, Session, Some(false))));
+        assert_eq!(ask("deaf", set, other), (Ok((9_000, User, None)), 0));
+        // Rules for tables limit it; a comment and a rule for the query count more.
+        assert_eq!(ask("bob", set, "select * from stock"), (Ok((2_000, Table, Some(false))), 1_000));
+        assert_eq!(ask("bob", set, q).0, Ok((3_000, Query, Some(false))));
+        assert_eq!(
+            ask("bob", set, "/* sqlcache: ttl=1s, prefetch */ select * from other").0,
+            Ok((1_000, Comment, Some(true)))
+        );
+        // Off is for all but comments.
+        assert_eq!((ask("app", "off", other).0, ask("app", "off", q).0), (Err(No::SessionOff), Err(No::SessionOff)));
+        assert_eq!(ask("app", "off", "/* sqlcache: ttl=1s */ select * from other").0, Ok((1_000, Comment, None)));
+        assert_eq!(ask("bob", set, "select now() from other").0, Err(No::Nondeterministic));
+    }
+
+    #[test]
     fn query_rules() {
         let q = "select a from cash where id=7";
         let id = Digest::new(q.as_bytes(), &sql::scan(q.as_bytes(), false)).id_text.clone();
@@ -550,7 +601,7 @@ mod tests {
         let ask = |p: &Policy, user: &str, q: &str| {
             let s = sql::scan(q.as_bytes(), false);
             let d = Digest::new(q.as_bytes(), &s);
-            let m = p.mins(user, &d, &Reads::new(&d, "Shop"), s.directive, 1_000);
+            let m = p.mins(user, &d, &Reads::new(&d, "Shop"), Hints { comment: s.directive, session: None }, 1_000);
             (m.each.to_vec(), m.least)
         };
         assert_eq!(ask(&p, "app", "select * from hits, items, cash"), (vec![0, 9_000, 3_000], 0));

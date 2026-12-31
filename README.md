@@ -57,15 +57,16 @@ all servers. Nodes can be added, removed and lost [while everything runs](docs/s
 | Rule | Example | Meaning |
 |---|---|---|
 | Comment | `SELECT /* sqlcache: ttl=30s */ ...` | Cache this query. Also `min_ttl=5s`, `off`, `refresh`, `prefetch=off`. |
+| Session | `SET @sqlcache = 'ttl=30s'` | Cache the queries of this connection from now on. [More below](#settings-of-a-session). |
 | Query | `funcache set query 2c0c9e3f7a514b7e --ttl 1m` | Cache every query of this pattern, whatever its values. |
 | User | `funcache set user reports --ttl 10s` | Results for this user may be up to 10 s old. |
 | Table | `funcache set table shop.products --ttl 5m` | Data of this table may be up to 5 min old. |
 
-- A comment wins over a query rule, and a query rule wins over user and table rules.
+- A comment wins over a query rule, a query rule over the setting of the session, and that over user and table rules.
 - Table rules cache a query if **every** table in it has a rule. The shortest time counts.
-- With a user rule, the table rules act as limits: the shorter time counts.
+- With a user rule or a setting of the session, the table rules act as limits: the shorter time counts.
 - `--ttl 0` means never. `--hard` makes a table's limit apply to query rules and comments too.
-- User and table rules skip queries with `NOW()`, `RAND()` and similar, queries without tables, and system
+- User and table rules and settings of a session skip queries with `NOW()`, `RAND()` and similar, queries without tables, and system
   tables. A comment or query rule can still cache those.
 - Never cached: locking reads, anything using session or user variables, `LAST_INSERT_ID()` and similar, results
   with warnings, and queries that the proxy cannot analyse.
@@ -78,6 +79,21 @@ welcome to use it. Some clients and drivers remove ordinary comments, for exampl
 `SELECT /*+ sqlcache: ttl=30s */ ...`, which they keep. ProxySQL's `/*+ ;cache_ttl=5000 */` (milliseconds) works too. FunCache
 removes cache hints in `/*+ */` before the query goes to the server, which would otherwise warn about an unknown optimizer hint.
 Put real optimizer hints in a comment of their own; they are passed on.
+
+### Settings of a session
+
+For a report, a job or a page whose queries you do not want to change one by one:
+
+```sql
+SET @sqlcache = 'ttl=30s, min_ttl=5s';   -- MySQL, MariaDB
+SET sqlcache.hint = 'ttl=30s';           -- PostgreSQL; also SET LOCAL, and options=-csqlcache.hint=ttl=30s when connecting
+SET @sqlcache = 'off';                   -- nothing from the cache in this session, except for queries with a comment
+SET @sqlcache = NULL;                    -- back to the rules
+```
+
+The words are those of the comment, without `refresh`. The setting ends with the session, or when it is reset, as a connection pool does. With a pool that does not reset connections,
+the next user of the connection has it too. Give the value as a text in the statement: a value that FunCache cannot read there, such as an expression or a parameter, counts as no setting.
+Sessions with different settings share their results. Without FunCache, these are ordinary variables that do nothing.
 
 ## Results that end when their data changes
 
@@ -96,6 +112,9 @@ SELECT /* sqlcache: ttl=10m, min_ttl=5s */ count(*) FROM orders WHERE state = 'o
 ```
 
 [How to turn it on, what to check first, and what can still be out of date](docs/invalidation.md).
+
+If you cannot give FunCache access to the log, `writes = true` instead of `enabled = true` ends results when a write **passes through FunCache**. It needs no account and no setting on the server, but
+[does not see writes that take another way](docs/invalidation.md#without-the-log-writes-through-funcache).
 
 ## Is it worth it?
 
@@ -205,8 +224,13 @@ implemented.
 
 ## Not there yet
 
-keeping client connections through a failover; multiplexing; invalidation by row instead of by table;
-query attributes in the client protocol.
+Keeping client connections through a failover; multiplexing; query attributes in the client protocol.
+
+Possible later, if measurements of real applications show that it is worth it:
+
+- **Refreshing as often as the data really changes.** Most refreshes return the same result as before. A result that never differs could be refreshed less often, and one whose data has just changed at once,
+  before anybody asks. Both save waiting or load, and both can waste queries. [`tools/capture.py`](tools/capture.py) is there to model this on recorded traffic first.
+- **Ending results by row instead of by table**, first for lookups by primary key, so that a write to one row leaves the results for the others.
 
 ## Tests
 

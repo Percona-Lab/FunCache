@@ -37,7 +37,8 @@ We found no standard for asking for caching in a comment (December 2026). Every 
 
 MaxScale (24.02) has no cache comment. Its comments, such as `-- maxscale route to master`, only steer routing. Caching is
 controlled by rules in a file and per session by variables: `SET @maxscale.cache.populate=true, @maxscale.cache.soft_ttl=30`.
-FunCache does not follow these variables.
+FunCache does not follow these variables, but took over the idea: `SET @sqlcache = 'ttl=30s'`, with the words of the comment. In PostgreSQL it is the setting `sqlcache.hint`, so
+that `SET LOCAL`, a rollback and the options of a connection string behave as for any other setting.
 
 FunCache uses `/* sqlcache: ttl=30s */`: a neutral name, explicit units, and an ordinary comment rather than `/*+ */`, which
 MySQL parses as an optimizer hint. `/*+ sqlcache: ttl=30s */` is accepted too, because clients that strip comments keep that
@@ -205,6 +206,54 @@ See [invalidation](invalidation.md) for what users need to know. `binlog.rs` rea
   transactions, DDL, MyISAM, Aria, XA and rotation.
 - A statement in the log that is not understood, such as DDL of an unknown kind, counts as a change of everything.
 
+**Writes through the proxy** (`writes = true`) use the same numbers without a log. When a client's statement may write, its tables are noted, and stamped when the server has finished and before the client
+gets the answer. So whoever knows that the write is done gets no older result from this proxy. In a transaction the stamp comes with the commit. If the connection is lost in between, nobody knows whether the server did it, and the tables are stamped too.
+The other proxies get the tables through FoundationDB, several writes in one step when there are many.
+
+## What leaves when memory is full
+
+`cache/room.rs`, for local memory and cache nodes alike. The usual order, what was used least recently or least often leaves first, counts hits. But a result that took 2 s to compute is worth more than one that took 0.2 ms.
+So each result has a value: how often it was used × what a miss would cost ÷ its size, plus the level at which the last ones left. The lowest value leaves first, and since the level rises, a result that nobody asks for any more gets there in the end, however
+expensive it was. This is known as GreedyDual-Size with frequency. The idea to look at the cost comes from ReadySet. There is nothing to set.
+
+The cost is the time that the database took. In local memory, if the shared cache is worth asking, it is the time of a lookup there, plus that of the database as often as the result is not found.
+
+Simulated in a unit test (`saves_more_time_than_the_usual_order`), with some results asked for much more than others and room for a part of them. Database time that is left, of what it would be without a cache; less is better:
+
+| | Order before (the library `quick_cache`, looks at uses only) | Now |
+|---|---|---|
+| Costs differ widely between queries | 40% | **18%** |
+| All cost the same | 45% | 44% |
+| Costs differ, and half of the requests are for something asked only once | 72% | **64%** |
+| All cost the same, half asked only once | 76% | 78% |
+
+These are simulations, not measurements of an application. The share of queries answered from the cache can fall a little while the time saved rises, 62% to 57% in one of them. That is intended.
+It costs about 120 bytes more for each result, and when a full cache changes a lot it is slower: 8 to 9 million operations per second, one in ten of them a new result, instead of 9 to 15, on 8 cores. Both are far more than a proxy handles. Mere lookups are faster than before.
+
+## Memory
+
+`memory.rs`. `cache.local_size` is a limit for memory that the system has to give, not only for the sum of the results. A process needs more than its data: pages that are partly free (fragmentation), statistics, buffers.
+
+- **Once per second the process is measured.** What it uses besides the results is overhead, and is taken from the space for results. So fragmentation means that fewer results fit, not that the machine has less memory.
+  The smallest overhead of the last 10 s counts, so that a few large responses on their way do not empty the cache. At least a quarter of the space stays for results.
+- **On top of it** come the program itself (what it uses at the start, about 5 to 10 MB) and 14 KB for each client connection. With large responses that are not cached, their buffers for the time of the transfer.
+- **Free memory** goes back to the system after about a second, and is used again until then. The allocator is jemalloc, since that of glibc keeps such memory without a limit.
+- **Statistics of query patterns** use at most 1/16 of `cache.local_size`, between 2 and 64 MB. Those not seen for the longest time leave first.
+- **Cache nodes** do the same with `node.size`.
+
+Measured with `cache.local_size = "64MB"`, 24 clients for 50 s on 8 CPUs, one run each. Memory of the process, median during the load and one second after it:
+
+| | glibc, no such limit | Now |
+|---|---|---|
+| Results of 10 bytes to 4 MB, short TTL, few in the cache at a time | 125 MB, 132 MB | 73 MB, 28 MB |
+| Results of 10 bytes to 3 MB, cache full | 140 MB, 156 MB | 77 MB, 54 MB |
+| No caching, thousands of different query patterns | 49 MB, 53 MB | 22 MB, 20 MB |
+| Small results only | 33 MB, 34 MB | 32 MB, 33 MB |
+
+Part of it is buffers for results of several MB for 24 clients at once. Answers are as fast as with glibc: within 2%, small and with 1 MB, cached and not (median of 5 runs, 8 clients).
+
+`funcache_memory_bytes` shows the memory of the process, what is in use, and the overhead.
+
 ## Compressed results
 
 `pack.rs`. With `cache.compress = "auto"`, results are kept in local memory compressed as soon as memory is short, so that more of them fit.
@@ -216,7 +265,7 @@ Each use of a compressed result has to decompress it, so there are exceptions:
 
 - Results that are used often, more than `compress_max_hits` times per second, stay as they are. A compressed result that gets popular is put back uncompressed.
 - Every query pattern remembers how well its results compressed. If they saved less than `compress_min_saving`, only one of `compress_retry` results is tried again, since data changes.
-- Results below `compress_min_size` have little to gain, as each takes about 1 KB of memory besides its data.
+- Results below `compress_min_size` have little to gain, as each takes about 1.1 KB of memory besides its data.
 
 `always` compresses whatever gets smaller, at any time. The default is `off`.
 

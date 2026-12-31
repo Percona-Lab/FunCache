@@ -79,7 +79,7 @@ For the server, the connection comes from the address of the application server,
 
 ### How large
 
-- **`cache.local_size`**: room for what this server needs again and again, often 64 to 512 MB. All processes of the application on the machine share it. `funcache report` says how many queries went to the database only because their result had been evicted; if these are many, give it more.
+- **`cache.local_size`**: room for what this server needs again and again, often 64 to 512 MB. It includes [overhead such as fragmentation](design.md#memory); allow about 10 MB and 14 KB per connection on top, and more in a container with a hard limit if large results pass through. All processes of the application on the machine share it. `funcache report` says how many queries went to the database only because their result had been evicted; if these are many, give it more.
 - **`node.size`** of all cache nodes together is the room for shared results. They can be [added and removed](shared-cache.md#adding-removing-and-losing-nodes) at any time.
 
 ### When something fails

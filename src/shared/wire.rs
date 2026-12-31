@@ -145,7 +145,7 @@ struct Head {
     lz4: bool,
 }
 
-/// A result as nodes keep it. They do not look into it.
+/// A result as nodes keep it. They only look at its cost: `run_us`.
 pub fn encode(s: &Stored, user: &str, shrink: &crate::pack::Shrink) -> Result<Bytes> {
     // Space there and the way to it cost more than in the local cache: any saving is worth it, but not the attempt if
     // the results of this query never get smaller.
@@ -158,6 +158,10 @@ pub fn encode(s: &Stored, user: &str, shrink: &crate::pack::Shrink) -> Result<By
     let body = if lz4 { &body[..] } else { &s.wire[..] };
     let v = postcard::to_extend(&Head { s: s.clone(), user: user.into(), lz4 }, Vec::with_capacity(body.len() + 100))?;
     Ok([&v[..], body].concat().into())
+}
+/// How long the query took.
+pub fn run_us(b: &[u8]) -> Option<u64> {
+    postcard::take_from_bytes::<Head>(b).ok().map(|(h, _)| h.s.runtime_us)
 }
 /// The result, and whose it is.
 pub fn decode(b: &Bytes) -> Result<(Stored, String)> {

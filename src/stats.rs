@@ -493,6 +493,11 @@ impl Digest {
             recent: Default::default(),
         }
     }
+    /// Memory, about.
+    fn size(&self) -> u64 {
+        let names = self.shape.tables.iter().chain(&self.shape.functions).map(|n| n.len() + 40).sum::<usize>();
+        (std::mem::size_of::<Self>() + self.text.len() + names + 100) as u64
+    }
     pub fn rarely_cacheable(&self) -> bool {
         self.not_cacheable.load(Relaxed) >= 3
     }
@@ -554,6 +559,9 @@ type Tries = [(u64, u32); 4];
 
 pub struct Registry {
     pub digests: DashMap<u64, Arc<Digest>>,
+    /// Memory of these, about, and the most.
+    held: AtomicU64,
+    room: u64,
     pub stripes: Arc<Stripes>,
     /// Client connections now. One counter, because the limit is checked against it.
     pub open: AtomicU64,
@@ -569,9 +577,16 @@ const MAX_DIGESTS: usize = 20_000;
 const SAMPLE_ALL: u64 = 5_000;
 
 impl Registry {
+    #[cfg(test)]
     pub fn new(sample: u64) -> Self {
+        Self::with_room(sample, 64 << 20)
+    }
+    /// `room`: memory for the query patterns, in bytes.
+    pub fn with_room(sample: u64, room: u64) -> Self {
         Registry {
             digests: DashMap::new(),
+            held: AtomicU64::new(0),
+            room,
             stripes: Default::default(),
             open: AtomicU64::new(0),
             peak: Default::default(),
@@ -608,14 +623,20 @@ impl Registry {
         if let Some(d) = self.digests.get(&id) {
             return d.clone();
         }
-        if self.digests.len() >= MAX_DIGESTS {
+        if self.digests.len() >= MAX_DIGESTS || self.held.load(Relaxed) > self.room {
             // Usually an application that writes unique identifiers. Keep what was used lately.
             let mut ages: Vec<u64> = self.digests.iter().map(|d| d.last_seen.load(Relaxed)).collect();
             let mid = ages.len() / 2;
             let cut = *ages.select_nth_unstable(mid).1;
             self.digests.retain(|_, d| d.last_seen.load(Relaxed) > cut);
+            self.held.store(self.digests.iter().map(|d| d.size()).sum(), Relaxed);
         }
-        self.digests.entry(id).or_insert_with(|| Arc::new(Digest::with(sql, sc, shape(sql, sc)))).clone()
+        let new = || {
+            let d = Digest::with(sql, sc, shape(sql, sc));
+            add(&self.held, d.size());
+            Arc::new(d)
+        };
+        self.digests.entry(id).or_insert_with(new).clone()
     }
 
     pub fn sampled(&self, d: &Digest, key: u128) -> bool {
@@ -694,6 +715,20 @@ mod tests {
         assert_eq!((c.sampled, c.would_hit), (20, [0, 16, 19, 19]));
         assert_eq!((c.checked, c.outdated), ([0, 16, 19, 19], [0, 0, 10, 10]));
         assert!(!Registry::new(0).sampled(&d, 8));
+    }
+
+    #[test]
+    fn patterns_have_limited_memory() {
+        let r = Registry::with_room(0, 1 << 20);
+        for i in 0..5_000 {
+            let q = format!("select {} from t{i}", "a, ".repeat(300) + "b");
+            let d = r.digest(q.as_bytes(), &sql::scan(q.as_bytes(), true));
+            d.last_seen.store(i, Relaxed);
+        }
+        let held: u64 = r.digests.iter().map(|d| d.size()).sum();
+        assert_eq!(held, r.held.load(Relaxed));
+        assert!(held < 1_100_000 && r.digests.len() > 100, "{held} {}", r.digests.len());
+        assert!(r.digests.iter().any(|d| d.text.ends_with("t4999")));
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod dbload;
 mod invalidate;
 mod limiter;
 mod mcp;
+mod memory;
 mod mysql;
 mod net;
 mod pack;
@@ -172,6 +173,9 @@ enum Cmd {
         /// Its default schema
         #[arg(long)]
         database: Option<String>,
+        /// What the connection has set with @sqlcache (PostgreSQL: sqlcache.hint), such as "ttl=30s"
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Model Context Protocol on standard input and output, for AI assistants. The proxy itself has the same at /mcp
     Mcp {
@@ -386,6 +390,8 @@ async fn node(cfg: config::Config) -> Result<()> {
     let common = app::Common::new(cfg)?;
     let state = common.state.as_ref().context("fdb.cluster_file is needed: the proxies find the node there")?;
     let n = shared::server::start(&common.cfg, state).await?.context("node.listen is needed")?;
+    let common = Arc::new(common);
+    memory::watch(&common, vec![], Some(n.store.clone()));
     stopped().await?;
     leave(n).await;
     Ok(())
@@ -452,6 +458,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         Some(s) => shared::server::start(&common.cfg, s).await?,
         None => None,
     };
+    memory::watch(&common, groups.clone(), node.as_ref().map(|n| n.store.clone()));
     stopped().await?;
     tracing::info!("stopping");
     if let Some(n) = node {
@@ -622,8 +629,8 @@ fn ctl(cli: &Cli) -> Result<()> {
             Unset::Table { name } => call("DELETE", &format!("/v1/rules/tables/{}", enc(name)), None),
             Unset::Query { id } => call("DELETE", &format!("/v1/rules/queries/{}", enc(id)), None),
         }),
-        Cmd::Explain { sql, user, database } => {
-            let b = json!({ "sql": sql, "user": user.clone().unwrap_or_default(), "database": database.clone().unwrap_or_default() });
+        Cmd::Explain { sql, user, database, session } => {
+            let b = json!({ "sql": sql, "user": user.clone().unwrap_or_default(), "database": database.clone().unwrap_or_default(), "session": session.clone().unwrap_or_default() });
             show(call("POST", "/v1/explain", Some(b))?)
         }
         Cmd::Mcp { read_only } => mcp::stdio(&cli.admin, cli.token.as_deref(), cli.server_group.as_deref(), *read_only),

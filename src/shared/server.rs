@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 pub struct Node {
+    pub store: Arc<Store>,
     state: Arc<Fdb>,
     record: Record,
     leave_time: Duration,
@@ -93,10 +94,10 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>) -> Result<Option<Node>> {
     // Large results of many at once take longer than an answer normally does.
     let others = Cluster::new(state.clone(), Duration::from_secs(2));
     others.start().await;
-    let mover = Arc::new(Mover { me: record.address.clone(), store, others });
+    let mover = Arc::new(Mover { me: record.address.clone(), store: store.clone(), others });
     let moving = tokio::spawn(mover.clone().run()).abort_handle();
     let (state, leave_time, beat) = (state.clone(), cfg.node.leave_time.get(), beat.abort_handle());
-    Ok(Some(Node { state, record, leave_time, beat, mover, moving }))
+    Ok(Some(Node { store, state, record, leave_time, beat, mover, moving }))
 }
 
 /// Hands over results that belong to other nodes, because one has come, or this one is leaving.

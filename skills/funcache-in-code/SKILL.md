@@ -27,6 +27,10 @@ SELECT /* sqlcache: ttl=30s */ id, name, price FROM products WHERE category_id =
 `/* */`, `/*+ */` and `-- ` comments work, anywhere in the statement. Without FunCache the comment does nothing, so the code also runs with a
 direct connection. (Use `/* */` then: MySQL warns about unknown hints in `/*+ */`.)
 
+**For all queries of a connection**, such as a report whose SQL cannot be changed: `SET @sqlcache = 'ttl=30s'` (PostgreSQL: `SET sqlcache.hint = 'ttl=30s'`, or `SET LOCAL` in a
+transaction), with the same words except `refresh`. `'off'` keeps the session away from the cache, `''` ends the setting. Comments and query rules count more. Write the value into the statement, not as a parameter.
+**In a connection pool** set it back afterwards, unless the pool resets connections: the next user of the connection would get cached results without knowing it.
+
 ## Steps
 
 1. **Check that the connection goes through FunCache**, usually another host or port than the database. If there is none, the comments have
@@ -66,7 +70,8 @@ A longer time than needed gains little: a query that runs 10 times per second is
 - **An administrator can let FunCache follow the changes in the database** (`[invalidation]`; `overview` or `funcache changes` says if it does).
   Results then also end when one of their tables changes, usually some tens of milliseconds later, so TTLs can be longer. `min_ttl` is for tables that change
   all the time; it means that results may be that old although the data has changed, so ask as you would for a TTL. Without this
-  setting `min_ttl` does nothing: do not choose a long TTL that relies on it unless you know that it is on.
+  setting `min_ttl` does nothing: do not choose a long TTL that relies on it unless you know that it is on. With `writes = true` instead, only writes that pass through FunCache
+  are seen, so a result may be as old as its TTL after any other write.
 - Each database user has results of their own, unless an administrator lets several users share them.
 - Popular results are refreshed before they expire, so usually nobody waits when they do.
 - If many clients ask for the same missing result, the query runs once.

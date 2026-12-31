@@ -283,6 +283,75 @@ def rules(X):
 
 
 @test
+def settings_of_a_session(X):
+    v = table("ses"); q = f"select u from {v} where id = 1"; twice = lambda c, q=q: one(c, q) == one(c, q)
+    with X.connect() as c, X.connect() as o:
+        assert not twice(c)
+        c.execute("set sqlcache.hint = 'ttl=30s'"); assert twice(c) and not twice(o)
+        # The results are those of everybody, and what others set in another way counts, too.
+        o.execute("select 1; set sqlcache.hint to 'ttl=20s, prefetch=off'"); eq(one(o, q), one(c, q))
+        eq(one(o, "/* sqlcache: ttl=30s */ " + q), one(c, q)); eq(one(c, "show sqlcache.hint"), "ttl=30s")
+        with psycopg.connect(host="127.0.0.1", port=X.port, user="app", password=PW, dbname="shop", sslmode="disable", autocommit=True, options="-c sqlcache.hint=ttl=30s -c work_mem=8MB") as p:
+            assert twice(p); eq(one(p, "show work_mem"), "8MB")
+            p.execute("reset sqlcache.hint"); p.execute("set sqlcache.hint = 'off'"); assert not twice(p)
+        c.execute("set sqlcache.hint = 'off'"); assert not twice(c) and twice(c, "/* sqlcache: ttl=30s */ " + q)
+        # As any setting: until the end of the transaction, or taken back with it.
+        c.execute("set sqlcache.hint = ''"); assert not twice(c)
+        c.execute("begin"); c.execute("set sqlcache.hint = 'ttl=30s'"); c.execute("rollback"); assert not twice(c), "rolled back"
+        c.execute("begin"); c.execute("set sqlcache.hint = 'ttl=30s'"); c.execute("commit"); assert twice(c), "committed"
+        for end in ("reset sqlcache.hint", "reset all", "discard all", "set sqlcache.hint to default"):
+            c.execute("set sqlcache.hint = 'ttl=30s'"); assert twice(c), end; c.execute(end); assert not twice(c), end
+        # A function that could do anything is run each time, unless the query itself says otherwise.
+        admin.execute("create table ses_n(i int); create function ses_f() returns int language sql volatile as 'insert into ses_n values (1) returning 1'; grant all on ses_n to public")
+        c.execute("set sqlcache.hint = 'ttl=30s'")
+        for _ in range(3): c.execute(f"select ses_f(), id from {v}")
+        assert one(admin, "select count(*) from ses_n") >= 3
+        e = X.http("POST", "/v1/explain", {"sql": f"select * from {v}", "database": "shop", "user": "app", "session": "ttl=9s"}); eq((e["ttl_ms"], e["because_of"]), (9000, "what the session has set"))
+
+
+@test
+def own_writes_in_a_pipeline(X):
+    table("pl"); q = "/* sqlcache: ttl=60s, prefetch=off */ select a from pl where id = 1"
+    with X.connect() as c:
+        eq(one(c, q), 10); eq(one(c, q), 10)
+        # Statements without a name: each takes the place of the one before.
+        with c.pipeline(): c.execute("update pl set a = 11 where id = 1"); c.execute("select 1")
+        eq(one(c, q), 11)
+
+
+@test
+def writes_end_results(_):
+    X = Proxy("writes", "[invalidation]\nwrites = true\n")
+    v = table("we"); admin.execute("alter table we owner to app; create table we_other(i int); create table we_n(id int primary key, n int); insert into we_n select i, 0 from generate_series(0, 3) i; create table we_t(i int);"
+        "create function we_tr() returns trigger language plpgsql as 'begin update we set a = a + 1; return new; end'; create trigger t after insert on we_t for each row execute function we_tr();"
+        "create procedure we_p() language sql as 'update we set a = 0'")
+    with X.connect() as a, X.connect() as b:
+        for s in (f"/* sqlcache: ttl=5m, prefetch=off */ select u from {v} where id=1", "/* sqlcache: ttl=5m, prefetch=off */ select gen_random_uuid()::text from we limit 1"):
+            def ends(what, f):
+                one(b, s); time.sleep(0.02); old = one(b, s); eq(one(b, s), old, "before " + what); f(); ne(one(b, s), old, what)
+            for w in ("update we set a = 1", "insert into public.we values (100)", "delete from we where id = 100", "with x as (update we set a = 2 returning 1) select * from x", "alter table we add column z int",
+                      "alter table we drop column z", "insert into we_t values (1)", "call we_p()", "do 'begin update we set a = 3; end'", "select 1; update we set a = 4"): ends(w, lambda: a.execute(w))
+            with a.cursor() as k: ends("parameters", lambda: k.execute("update we set a = %s", (5,)))
+            def copy():
+                with a.cursor() as k, k.copy("copy we from stdin") as c: c.write(b"200\t1\tx\n")
+            ends("copy", copy); a.execute("delete from we where id = 200")
+            def pipeline():
+                with a.pipeline(): a.execute("update we set a = 6"); a.execute("select 1")
+            ends("pipeline", pipeline)
+            one(b, s); time.sleep(0.02); old = one(b, s)
+            if "_v" not in s: a.execute("insert into we_other values (1)"); eq(one(b, s), old, "another table")
+            a.execute("begin"); a.execute("update we set a = 7"); eq(one(b, s), old, "not visible yet"); ends("commit", lambda: a.execute("commit"))
+    def go(i):
+        with X.connect() as a, X.connect() as b:
+            for n in range(1, 120):
+                if n % 3: a.execute(f"update we_n set n = {n} where id = {i}")
+                else: a.execute("begin"); a.execute(f"update we_n set n = {n} where id = {i}"); a.execute("commit")
+                eq(one(b, f"/* sqlcache: ttl=5m */ select n from we_n where id = {i}"), n)
+    many(4, go)
+    eq(X.http("GET", "/v1/changes")[0]["by"], "writes")
+
+
+@test
 def users(X):
     v = table("us"); q = f"/* sqlcache: ttl=60s */ select u from {v}"
     cs = {u: X.connect(u) for u in ("app", "other", "team1", "team2")}

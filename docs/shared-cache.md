@@ -39,7 +39,7 @@ So there is no duplication: each result has one place, and that place also decid
 
 **A result must still be valid.** Which tables have changed or were flushed is known through FoundationDB, and the proxy checks it for every result that it gets, wherever from.
 
-**Each node removes what is used least** when its memory is full. Results are compressed with LZ4 and never written to disk.
+**When its memory is full, each node removes what saves the least time**: results that are [cheap to make again, large, or seldom used](design.md#what-leaves-when-memory-is-full). Results are compressed with LZ4 and never written to disk.
 
 **Not every query asks.** For those that the database answers faster than a cache node would help, [the shared cache is left out](design.md#when-the-shared-cache-is-asked).
 

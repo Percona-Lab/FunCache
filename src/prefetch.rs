@@ -220,7 +220,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     e.wanted.store(want, Relaxed);
     app.sched.at(at, &e);
     crate::trace::stored(&e, e.is_refresh());
-    app.local().insert(&crate::pack::for_local(app, &e));
+    app.local().insert(&crate::pack::for_local(app, &e), app.cost_us(&e));
 }
 
 /// Shortly before the end of the minimum TTL.
@@ -321,7 +321,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
     let no = |why: &'static str| app.reg.stripes.trace.add(e.key, || Event::NoRefresh { key: e.key, why });
     let spec = &e.spec;
     let policy = app.policy.load_full();
-    let Ok(grant) = policy.decide(&spec.ctx.user, &spec.reads, &spec.digest, spec.directive) else {
+    let Ok(grant) = policy.decide(&spec.ctx.user, &spec.reads, &spec.digest, spec.hints) else {
         return Next::LetExpire;
     };
     // After losing privileges, the user has to ask the server: our account may see more.

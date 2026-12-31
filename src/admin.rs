@@ -178,7 +178,7 @@ async fn trace_status(One(a): One) -> Out {
             "read_your_writes": c.cache.read_your_writes,
             "prefetch": { "enabled": c.prefetch.enabled, "min_hits": c.prefetch.min_hits, "max_age_ms": c.prefetch.max_age.0,
                 "concurrency": c.prefetch.concurrency, "max_slowdown": c.prefetch.max_slowdown, "max_saturation": c.prefetch.max_saturation, "borrow_max_ms": c.prefetch.borrow_max.0, "account": c.prefetch.user.is_some() },
-            "invalidation": { "enabled": a.changes.on, "min_ttl_ms": c.invalidation.min_ttl.0, "fallback_ttl_ms": c.invalidation.fallback_ttl.0 },
+            "invalidation": { "enabled": a.changes.on, "by": a.changes.by(), "min_ttl_ms": c.invalidation.min_ttl.0, "fallback_ttl_ms": c.invalidation.fallback_ttl.0 },
             "shared": a.shared.is_some().then(|| json!({ "share": format!("{:?}", c.shared.share), "min_ttl_ms": c.shared.min_ttl.0, "lookup_us": latency })),
             "pool": c.pool.enabled,
         },
@@ -193,6 +193,9 @@ struct AskExplain {
     user: String,
     #[serde(default)]
     database: String,
+    /// What the connection has set with @sqlcache, or sqlcache.hint.
+    #[serde(default)]
+    session: String,
 }
 /// Would the statement be cached? It is not run, and leaves no traces in the statistics.
 /// Does this pattern use the shared cache at the moment, and why?
@@ -234,7 +237,8 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
         (sc, d, reads)
     };
     let policy = a.policy.load();
-    let r = policy.decide(&q.user, &reads, &d, sc.directive);
+    let hints = crate::sql::Hints { comment: sc.directive, session: crate::sql::session_directive(&q.session) };
+    let r = policy.decide(&q.user, &reads, &d, hints);
     let known = a.reg.digests.get(&d.id).map(|k| k.clone());
     let mut v = json!({
         "id": d.id_text,
@@ -248,14 +252,16 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
             v["because_of"] = json!(match g.source {
                 Source::Comment => "the comment in the query",
                 Source::Query => "the rule for this pattern",
+                Source::Session => "what the session has set",
                 Source::User => "the rule for the user",
                 Source::Table => "the rules for its tables",
             });
             if a.changes.on {
-                let m = policy.mins(&q.user, &d, &reads, sc.directive, a.changes.min_ttl);
+                let m = policy.mins(&q.user, &d, &reads, hints, a.changes.min_ttl);
                 v["min_ttl_ms"] = json!(m.least.min(g.ttl_ms));
                 v["ends_early"] = json!(match m.unknown {
                     true => "when any table changes, because it is not known which ones it reads",
+                    false if a.changes.writes => "when a write to one of its tables passes through FunCache",
                     false => "when one of its tables changes",
                 });
             }
@@ -283,9 +289,12 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
     {
         notes.push("The sqlcache comment has no time that can be understood. Example: /* sqlcache: ttl=30s */");
     }
+    if !q.session.trim().is_empty() && hints.session.is_none() {
+        notes.push("What the session has set has nothing that can be understood. Example: ttl=30s");
+    }
     let min = |t: Option<u64>| t.is_some_and(|t| t > 0);
     let q_min = policy.rules.queries.get(&d.id_text).and_then(|q| q.min_ttl);
-    if !a.changes.on && (min(sc.directive.and_then(|d| d.min_ttl_ms)) || min(q_min)) {
+    if !a.changes.on && (min(sc.directive.or(hints.session).and_then(|d| d.min_ttl_ms)) || min(q_min)) {
         notes
             .push("min_ttl has no effect: this server group does not follow changes in the database ([invalidation]).");
     }
@@ -510,6 +519,7 @@ fn changes_of(a: &App) -> Value {
     json!({
         "server_group": a.cfg.cluster,
         "enabled": true,
+        "by": c.by(),
         "working": c.working(),
         "problem": b.problem,
         "up_to_date_ms_ago": c.delay_ms(),
@@ -608,6 +618,8 @@ async fn status_of(a: &App) -> Value {
                 json!({ "address": n.record.address, "available": n.up(), "leaving": n.leaving.load(Relaxed), "since": n.since(),
                     "bytes": x.bytes, "max_bytes": n.record.size, "entries": x.entries, "evicted": x.evicted })
             }).collect::<Vec<_>>() })),
+        "memory": { "process": crate::memory::process(), "in_use": crate::memory::allocated(),
+            "overhead": crate::memory::overhead() },
         "shared_state": state,
         "invalidation": changes_of(a),
         "running_queries_shared_by_clients": a.local().flights.len(),
@@ -1021,7 +1033,7 @@ fn metrics_of(a: &App, p: &mut Page) {
         "Database time of queries that could not use the cache.",
         &used(t.not_cached_us.map(secs)),
     );
-    if a.changes.on {
+    if a.changes.on && !a.changes.writes {
         let (c, b) = (&a.changes, a.changes.beat());
         p.one(
             "changes_followed",
@@ -1087,6 +1099,17 @@ fn metrics_of(a: &App, p: &mut Page) {
     );
     let cache = if a.own_local() { a.cfg.cluster.as_str() } else { "common" };
     p.line("local_cache_max_bytes", &[("cache", cache)], a.local().capacity() as f64);
+    p.head(
+        "memory_bytes",
+        "gauge",
+        "Memory of this proxy, for all server groups: of the process, as the system counts it; in use by the program; and \
+         overhead, which is taken from the space for results.",
+    );
+    let overhead = Some(crate::memory::overhead());
+    let all = [("process", crate::memory::process()), ("in_use", crate::memory::allocated()), ("overhead", overhead)];
+    for (kind, n) in all {
+        n.iter().for_each(|n| p.line("memory_bytes", &[("kind", kind)], *n as f64));
+    }
     p.split(
         "local_cache_removed_total",
         "reason",

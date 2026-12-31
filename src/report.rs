@@ -254,6 +254,8 @@ struct Shared {
 /// Results that could not be used because of changes in the database.
 #[derive(Serialize)]
 struct Changed {
+    /// "log", or "writes" if only those that pass through FunCache are known.
+    by: &'static str,
     working: bool,
     problem: Option<String>,
     asked_again: u64,
@@ -385,6 +387,7 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
         r.average_lookup_ms = s.cluster.look.get().map(|us| us / 1000.0);
     }
     r.changes = a.changes.on.then(|| Changed {
+        by: a.changes.by().unwrap_or("log"),
         working: a.changes.working(),
         problem: a.changes.beat().problem,
         asked_again: s.totals.changed,
@@ -802,6 +805,9 @@ impl Report {
         if let Some(c) = &self.changes {
             writeln!(o, "\nChanges in the database")?;
             match (c.working, &c.problem) {
+                _ if c.by == "writes" => {
+                    writeln!(o, "  Results end when a write to their tables passes through FunCache")?
+                }
                 (true, _) => writeln!(o, "  Followed: results end when their data changes")?,
                 (_, Some(why)) => writeln!(o, "  NOT KNOWN: {why}")?,
                 _ => writeln!(o, "  NOT KNOWN at the moment")?,
@@ -939,6 +945,7 @@ pub fn remedy(reason: &str) -> &'static str {
         }
         "rule_off" => "A rule has ttl 0. Change or remove it if results may be cached.",
         "comment_off" => "The query says that it must not be cached. Remove the comment if it may.",
+        "session_off" => "The connection has turned caching off with @sqlcache, or sqlcache.hint in PostgreSQL.",
         "table_limit" => "A table in it has a hard rule with ttl 0. Change that rule if the data may be cached.",
         "nondeterministic" => {
             "Let the application compute the value and pass it, rounded if possible, instead of NOW(). A comment in the query or a rule for its pattern caches it as it is."
@@ -967,6 +974,7 @@ pub fn why(reason: &str) -> &str {
         "no_rule" => "no rule or comment allows it",
         "rule_off" => "turned off by a rule",
         "comment_off" => "turned off by a comment",
+        "session_off" => "turned off for the session",
         "table_limit" => "turned off by a table rule",
         "nondeterministic" => "NOW(), RAND() or similar",
         "no_tables" => "reads no table",
@@ -1157,6 +1165,9 @@ pub fn changes_text(v: &Value) -> String {
             continue;
         }
         match g["working"] == true {
+            _ if g["by"] == "writes" => {
+                o += "  Results end when a write to their tables passes through FunCache. Other changes count when the TTL ends\n"
+            }
             true => o += "  Changes are followed: results end when their data changes\n",
             false => {
                 let why = g["problem"].as_str().unwrap_or("not connected yet");

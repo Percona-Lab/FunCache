@@ -454,6 +454,8 @@ pub struct Want<'a> {
     pub hash: bool,
     /// Called once if the response outgrows `keep`.
     pub too_large: Option<&'a mut (dyn FnMut() + Send)>,
+    /// Called when the server has finished, before the client knows.
+    pub finished: Option<&'a (dyn Fn() + Send + Sync)>,
 }
 
 pub struct Exec {
@@ -507,6 +509,7 @@ pub async fn exchange(
         let n = sc.scan(&back.rbuf)?;
         if sc.done() {
             us = t0.elapsed().as_micros() as u64;
+            want.finished.iter().for_each(|f| f());
         }
         if n > 0 {
             let chunk = back.rbuf.split_to(n);
@@ -656,7 +659,7 @@ pub async fn rows(b: &mut BackConn, sql: &str) -> Result<Vec<HashMap<String, Opt
 
 /// Execute a cached query again on a connection whose session state already fits.
 pub async fn rerun(b: &mut BackConn, spec: &Spec, max: usize) -> Result<Exec> {
-    let want = || Want { keep: max, hash: true, too_large: None };
+    let want = || Want { keep: max, hash: true, ..Default::default() };
     if spec.digest.unexplained.load(Relaxed) {
         b.only_changes().await?;
     }

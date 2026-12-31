@@ -75,6 +75,8 @@ struct Mark {
     at: u64,
     /// Cached results that could not be used because of it.
     spoiled: u64,
+    /// When a client of this proxy last wrote to it. Only with `invalidation.writes`.
+    written: u64,
 }
 
 #[derive(Serialize)]
@@ -108,7 +110,18 @@ pub struct Joined {
 /// The changes of one server group.
 pub struct Changes {
     stats: Arc<Stripes>,
+    /// Do results end when their data changes?
     pub on: bool,
+    /// Only the writes that pass through FunCache are known.
+    pub writes: bool,
+    /// Without other proxies that tell their changes, and ours.
+    alone: bool,
+    /// When a client of this proxy last wrote to any table, and to one that is not known.
+    written: AtomicU64,
+    written_all: AtomicU64,
+    /// Tables that the other proxies have to hear of.
+    news: Mutex<BTreeSet<String>>,
+    tell: Notify,
     pub min_ttl: u64,
     fallback: u64,
     /// All changes up to this number are in `tables`.
@@ -137,7 +150,13 @@ impl Changes {
         let i = &cfg.invalidation;
         Changes {
             stats,
-            on: i.enabled,
+            on: i.enabled || i.writes,
+            writes: i.writes,
+            alone: cfg.fdb.cluster_file.is_none(),
+            written: AtomicU64::new(0),
+            written_all: AtomicU64::new(0),
+            news: Default::default(),
+            tell: Default::default(),
             min_ttl: i.min_ttl.0,
             fallback: i.fallback_ttl.0,
             seq: AtomicU64::new(0),
@@ -175,7 +194,7 @@ impl Changes {
         }
         self.allowed(user, s.pos)?;
         let age = now_ms().saturating_sub(s.created);
-        self.changed(s.pos, age, tables, mins)?;
+        self.changed(s, age, tables, mins)?;
         self.confirmed(age, tables, mins)
     }
     /// The same for a result in local memory, which remembers what has been checked.
@@ -186,15 +205,15 @@ impl Changes {
         // Not remembered: others may share the result.
         self.allowed(user, e.s.pos)?;
         let seq = self.seq.load(Acquire);
-        let done = e.checked.load(Relaxed) >= seq;
+        let done = e.checked.load(Relaxed) >= seq && !self.written_since(&e.s);
         if done && self.follows(tables, mins) {
             return Ok(());
         }
         let age = now_ms().saturating_sub(e.s.created);
         if !done {
-            self.changed(e.s.pos, age, tables, mins)?;
+            self.changed(&e.s, age, tables, mins)?;
             // Accepted for its age only: look again next time.
-            if self.changed(e.s.pos, u64::MAX, tables, mins).is_ok() {
+            if self.changed(&e.s, u64::MAX, tables, mins).is_ok() {
                 e.checked.store(seq, Relaxed);
             }
         }
@@ -202,7 +221,7 @@ impl Changes {
     }
     /// Is there any change that will count sooner or later?
     pub fn any(&self, s: &Stored, tables: &[String], mins: &Mins) -> bool {
-        self.on && self.changed(s.pos, u64::MAX, tables, mins).is_err()
+        self.on && self.changed(s, u64::MAX, tables, mins).is_err()
     }
     /// Has the user kept all privileges since? Otherwise the server has to decide again.
     pub fn allowed(&self, user: &str, pos: u64) -> Result<(), Old> {
@@ -225,30 +244,69 @@ impl Changes {
 
     /// Are all changes of these tables known? They are all in the same database, unless it is MySQL.
     fn follows(&self, tables: &[String], mins: &Mins) -> bool {
-        self.working.load(Relaxed)
-            && self.databases.load().as_ref().is_none_or(|d| match tables.first() {
-                Some(t) => d.iter().any(|d| t.starts_with(d.as_str())),
-                None => !mins.unknown,
-            })
+        self.writes
+            || self.working.load(Relaxed)
+                && self.databases.load().as_ref().is_none_or(|d| match tables.first() {
+                    Some(t) => d.iter().any(|d| t.starts_with(d.as_str())),
+                    None => !mins.unknown,
+                })
     }
     fn confirmed(&self, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
         let ok = self.follows(tables, mins) || age < self.fallback.max(mins.least);
         if ok { Ok(()) } else { Err(Old::Unconfirmed) }
     }
-    fn changed(&self, pos: u64, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
-        if pos >= self.seq.load(Acquire) {
+    /// Has a client of this proxy written anything since the query started?
+    fn written_since(&self, s: &Stored) -> bool {
+        self.writes && self.written.load(Acquire) >= s.created
+    }
+    fn changed(&self, s: &Stored, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
+        let (pos, created) = (s.pos, s.created);
+        if pos >= self.seq.load(Acquire) && !self.written_since(s) {
             return Ok(());
         }
         // Without knowing its tables, every change counts.
-        if age >= mins.least && (mins.unknown || self.all.load(Relaxed) > pos) {
+        if age >= mins.least
+            && (mins.unknown || self.all.load(Relaxed) > pos || self.written_all.load(Relaxed) >= created)
+        {
             return Err(Old::Changed(age, None));
         }
         for (i, t) in tables.iter().enumerate() {
-            if age >= mins.each[i] && self.tables.get(t).is_some_and(|m| m.seq > pos) {
+            if age >= mins.each[i] && self.tables.get(t).is_some_and(|m| m.seq > pos || m.written >= created) {
                 return Err(Old::Changed(age, Some(i)));
             }
         }
         Ok(())
+    }
+    /// A client has written to this table, None = to any: older results end here, at once.
+    pub fn stamp(&self, table: Option<&str>) {
+        if !self.writes {
+            return;
+        }
+        let now = now_ms();
+        match table {
+            Some(t) if self.tables.len() < MAX_TABLES || self.tables.contains_key(t) => {
+                self.tables.entry(t.into()).or_default().written = now;
+            }
+            _ => drop(self.written_all.fetch_max(now, Relaxed)),
+        }
+        self.written.fetch_max(now, Release);
+    }
+    /// The same when it is done and visible, also for the other proxies.
+    pub fn wrote(&self, table: Option<&str>) {
+        if !self.writes {
+            return;
+        }
+        self.stamp(table);
+        if self.alone {
+            if let Some(mut m) = table.and_then(|t| self.tables.get_mut(t)) {
+                (m.changes, m.at) = (m.changes + 1, now_ms());
+            }
+            return;
+        }
+        let mut n = self.news.lock();
+        if n.insert(table.unwrap_or(ALL).into()) && n.len() == 1 {
+            self.tell.notify_one();
+        }
     }
     /// A query went to the server because of a change of this table.
     pub fn spoiled(&self, table: &str) {
@@ -315,6 +373,9 @@ impl Changes {
         }
     }
     fn tick(&self, group: &str) {
+        if self.writes {
+            return;
+        }
         let ok = self.confirmed.lock().is_some_and(|t| t.elapsed() < LATE);
         if ok != self.working.swap(ok, Relaxed) {
             if ok {
@@ -326,8 +387,12 @@ impl Changes {
             }
         }
     }
+    /// How changes are found.
+    pub fn by(&self) -> Option<&'static str> {
+        self.on.then_some(if self.writes { "writes" } else { "log" })
+    }
     pub fn working(&self) -> bool {
-        self.on && self.working.load(Relaxed)
+        self.on && (self.writes || self.working.load(Relaxed))
     }
     pub fn beat(&self) -> Beat {
         self.beat.lock().clone()
@@ -388,7 +453,7 @@ fn learn(app: &App, news: News) {
 
 /// Follow the changes, and be the one who reads the log if nobody else does.
 pub fn start(app: &Arc<App>) {
-    if !app.changes.on {
+    if !app.changes.on || app.changes.writes && app.state.is_none() {
         return;
     }
     let a = app.clone();
@@ -416,6 +481,10 @@ pub fn start(app: &Arc<App>) {
         }
     });
     let a = app.clone();
+    if app.changes.writes {
+        tokio::spawn(tell(a));
+        return;
+    }
     tokio::spawn(async move {
         loop {
             let ours = match &a.state {
@@ -428,6 +497,23 @@ pub fn start(app: &Arc<App>) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
+}
+
+/// Tell the other proxies what the clients of this one have written. What comes while FoundationDB is busy with one
+/// batch goes into the next, so there are as many as it can take.
+async fn tell(app: Arc<App>) {
+    let (c, Some(state)) = (&app.changes, &app.state) else { return };
+    loop {
+        c.tell.notified().await;
+        let mut tables: Vec<String> = std::mem::take(&mut *c.news.lock()).into_iter().collect();
+        if tables.len() > MAX_LIST || tables.iter().any(|t| t == ALL) {
+            tables = vec![ALL.into()];
+        }
+        while let Err(e) = state.announce_writes(&tables).await {
+            tracing::debug!("{}: telling others about writes: {e:#}", app.cfg.cluster);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 pub struct Abort<T>(pub tokio::task::JoinHandle<T>);
@@ -1021,6 +1107,29 @@ mod tests {
     }
     fn news(seq: u64, t: &[&str]) -> News {
         News { seq, marks: vec![(seq, t.iter().map(|t| t.to_string()).collect())], beat: None }
+    }
+
+    #[test]
+    fn writes_of_our_clients() {
+        let mut cfg = Config::default();
+        cfg.invalidation.writes = true;
+        let c = Changes::new(&cfg, Default::default());
+        let t: Vec<String> = vec!["d.a".into(), "d.b".into()];
+        let (s, now) = (|age: u64| stored(now_ms() - age, 0), mins(&[0, 0], false));
+        assert!(c.working() && c.check(&s(5_000), "u", &t, &now).is_ok());
+        c.wrote(Some("d.c"));
+        assert_eq!(c.check(&s(1_000), "u", &t, &now), Ok(()));
+        // Nobody knows what it reads.
+        assert!(c.check(&s(1_000), "u", &t, &mins(&[0, 0], true)).is_err());
+        c.wrote(Some("d.b"));
+        assert!(matches!(c.check(&s(1_000), "u", &t, &now), Err(Old::Changed(_, Some(1)))));
+        assert!(c.any(&s(1_000), &t, &mins(&[0, 60_000], false)));
+        assert_eq!(c.check(&s(1_000), "u", &t, &mins(&[0, 60_000], false)), Ok(()));
+        assert_eq!(c.check(&stored(now_ms() + 1, 0), "u", &t, &now), Ok(()));
+        // By a procedure: could be any table.
+        c.wrote(None);
+        assert!(matches!(c.check(&s(1_000), "u", &["d.x".into()], &mins(&[0], false)), Err(Old::Changed(_, None))));
+        assert_eq!((c.list(9).len(), c.list(9)[0].changes), (2, 1));
     }
 
     #[test]

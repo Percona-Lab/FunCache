@@ -135,6 +135,7 @@ pub async fn exchange(
         let end = f.done || f.seen.copy;
         if end {
             us = t0.elapsed().as_micros() as u64;
+            want.finished.iter().for_each(|f| f());
         }
         if n > 0 {
             let chunk = back.rbuf.split_to(n);
@@ -364,7 +365,7 @@ impl Run {
 
 /// Run a cached query again in a session whose state fits.
 pub async fn rerun(c: &mut Conn, spec: &Spec, max: usize) -> Result<Exec> {
-    let want = Want { keep: max, hash: true, too_large: None };
+    let want = Want { keep: max, hash: true, ..Default::default() };
     let (sql, exec) = match &spec.cmd {
         Cmd::Query(q) => return Ok(exchange(c, None, &build(b'Q', &[q, &b"\0"[..]].concat()), want).await?.0),
         Cmd::Stmt { sql, exec } => (sql, exec),
@@ -432,6 +433,32 @@ pub fn startup(parameters: &[(&str, &str)]) -> Bytes {
     raw.freeze()
 }
 
+/// `-c name=value` and `--name=value`. None = something else, too.
+fn options(s: &str) -> Option<Vec<(String, String)>> {
+    let mut words = vec![];
+    let (mut word, mut chars) = (None::<String>, s.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => word.get_or_insert_default().extend(chars.next()),
+            c if c.is_ascii_whitespace() => words.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    let (mut out, mut words) = (vec![], words.into_iter());
+    while let Some(w) = words.next() {
+        let set = match (w.strip_prefix("--"), w.strip_prefix("-c")) {
+            (Some(x), _) => x.to_string(),
+            (_, Some("")) => words.next()?,
+            (_, Some(x)) => x.to_string(),
+            _ => return None,
+        };
+        let (k, v) = set.split_once('=')?;
+        out.push((k.trim().replace('-', "_").to_lowercase(), v.to_string()));
+    }
+    Some(out)
+}
+
 /// Settings that a client has made with its login, as statements. None = some can't be repeated like that.
 pub fn settings(s: &Startup) -> Option<Vec<(String, String)>> {
     let mut out = vec![];
@@ -439,7 +466,8 @@ pub fn settings(s: &Startup) -> Option<Vec<(String, String)>> {
         match k.as_str() {
             "user" | "database" | "application_name" => {}
             "options" if v.trim().is_empty() => {}
-            "options" | "replication" => return None,
+            "options" => out.extend(options(v)?),
+            "replication" => return None,
             k if k.starts_with("_pq_.") => {}
             k => out.push((k.to_lowercase(), v.clone())),
         }
@@ -461,6 +489,21 @@ mod tests {
     fn codes() {
         assert_eq!(["57014", "00000", "ZZZZZ", "P0001"].map(|c| code(number(c))), ["57014", "00000", "ZZZZZ", "P0001"]);
         assert_ne!(number("57014"), number("57P01"));
+    }
+
+    #[test]
+    fn options_of_a_login() {
+        let o =
+            |s: &str| options(s).map(|v| v.into_iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join("|"));
+        assert_eq!(
+            o("-c a.b=ttl=30s  -cwork_mem=4MB --search-path=x").as_deref(),
+            Some("a.b:ttl=30s|work_mem:4MB|search_path:x")
+        );
+        assert_eq!(
+            o(r"-c sqlcache.hint=ttl=3s,\ prefetch=off -c x=").as_deref(),
+            Some("sqlcache.hint:ttl=3s, prefetch=off|x:")
+        );
+        assert_eq!([o("-e"), o("-c"), o("-c a"), o("-B 5"), o("-c a=1 -d 2")], [None, None, None, None, None]);
     }
 
     #[test]

@@ -86,18 +86,7 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
 pub fn parse_directive(body: &str) -> Option<Directive> {
     let body = body.trim();
     if let Some(rest) = body.strip_prefix('+').unwrap_or(body).trim_start().strip_prefix("sqlcache:") {
-        let mut d = Directive::default();
-        for part in rest.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
-            match part.split_once('=').unwrap_or((part, "")) {
-                ("off", _) => d.ttl_ms = Some(0),
-                ("refresh", _) => d.refresh = true,
-                ("ttl", v) => d.ttl_ms = parse_duration_ms(v),
-                ("min_ttl", v) => d.min_ttl_ms = parse_duration_ms(v),
-                ("prefetch", v) => d.prefetch = Some(matches!(v, "" | "on" | "1" | "true")),
-                _ => tracing::debug!("unknown sqlcache directive: {part}"),
-            }
-        }
-        return Some(d);
+        return Some(directives(rest));
     }
     // ProxySQL annotation: /*+ ;cache_ttl=5000 */ in milliseconds.
     let rest = body.strip_prefix('+')?;
@@ -108,6 +97,44 @@ pub fn parse_directive(body: &str) -> Option<Directive> {
         .find_map(|p| p.trim().strip_prefix("cache_ttl="))
         .and_then(|v| v.trim().parse().ok())
         .map(|v| Directive { ttl_ms: Some(v), ..Default::default() })
+}
+
+fn directives(s: &str) -> Directive {
+    let mut d = Directive::default();
+    for part in s.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once('=').unwrap_or((part, "")) {
+            ("off", _) => d.ttl_ms = Some(0),
+            ("refresh", _) => d.refresh = true,
+            ("ttl", v) => d.ttl_ms = parse_duration_ms(v),
+            ("min_ttl", v) => d.min_ttl_ms = parse_duration_ms(v),
+            ("prefetch", v) => d.prefetch = Some(matches!(v, "" | "on" | "1" | "true")),
+            _ => tracing::debug!("unknown sqlcache directive: {part}"),
+        }
+    }
+    d
+}
+
+/// What a session has set for all its queries: the same words as in a comment.
+pub fn session_directive(s: &str) -> Option<Directive> {
+    let d = Directive { refresh: false, ..directives(s) };
+    (d != Directive::default()).then_some(d)
+}
+/// The same, from the value in a SET statement. None also for anything that is not a plain string.
+pub fn session_value(sql: &[u8], val: &[Tok]) -> Option<Directive> {
+    let [t] = val else { return None };
+    let s = std::str::from_utf8(t.text(sql)).ok()?;
+    match t.t {
+        T::Str | T::DStr => session_directive(s.get(1..s.len().max(2) - 1)?),
+        T::Word => session_directive(s),
+        _ => None,
+    }
+}
+
+/// The hints for a query: those in its comment, and those that the session has set.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hints {
+    pub comment: Option<Directive>,
+    pub session: Option<Directive>,
 }
 
 impl Scan {
@@ -431,6 +458,8 @@ pub enum Effect {
     Set {
         vars: Vec<SetVar>,
         opaque: bool,
+        /// Of @sqlcache: hints for all queries of the session; Some(None) = no longer any.
+        hint: Option<Option<Directive>>,
     },
     Use(String),
     /// Tables written; None = unknown, treat as all.
@@ -1032,7 +1061,7 @@ pub const AROUND_NAMES: &[&str] = &["character_set_collations", "default_collati
 
 fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
     let mut vars = vec![];
-    let mut opaque = false;
+    let (mut opaque, mut hint) = (false, None);
     let body = &toks[1..];
     let head = body.first().map(|t| lower(sql, t)).unwrap_or_default();
     if matches!(head.as_str(), "statement") {
@@ -1046,6 +1075,7 @@ fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
         return Effect::Set {
             vars: vec![SetVar { name: "role".into(), sql: format!("SET {}", raw(body)), chained: false }],
             opaque,
+            hint: None,
         };
     }
     let mut depth = 0;
@@ -1063,6 +1093,10 @@ fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
         let mut p = 0;
         let mut name = lower(sql, &part[0]);
         if part[0].t == T::UserVar {
+            if name == "@sqlcache" {
+                let from = part.iter().position(|t| t.t == T::P(b'=')).map_or(part.len(), |i| i + 1);
+                hint = Some(session_value(sql, &part[from..]));
+            }
             continue; // statements reading user variables are never cached
         }
         if matches!(name.as_str(), "global" | "persist" | "persist_only") {
@@ -1098,7 +1132,7 @@ fn set_effect(sql: &[u8], toks: &[Tok]) -> Effect {
             AROUND_NAMES.contains(&name.as_str()) || val.iter().any(|t| matches!(t.t, T::SysVar | T::P(b'(')));
         vars.push(SetVar { name, sql: format!("SET {}", raw(part)), chained });
     }
-    Effect::Set { vars, opaque }
+    Effect::Set { vars, opaque, hint }
 }
 
 #[cfg(test)]
@@ -1320,9 +1354,26 @@ mod tests {
     }
 
     #[test]
+    fn hints_of_a_session() {
+        let h = |q: &str| match ef(q).remove(0) {
+            Effect::Set { hint, vars, opaque: false } if vars.is_empty() => hint,
+            e => panic!("{e:?}"),
+        };
+        let ttl = |t| Directive { ttl_ms: Some(t), ..Default::default() };
+        assert_eq!(h("SET @sqlcache = 'ttl=30s'"), Some(Some(ttl(30_000))));
+        assert_eq!(h("set @a=1, @SQLCache := \"off\", @b=(1,2)"), Some(Some(ttl(0))));
+        let all = Directive { min_ttl_ms: Some(500), prefetch: Some(false), ..ttl(2_000) };
+        assert_eq!(h("SET @sqlcache='ttl=2s, min_ttl=500ms, prefetch=off, refresh'"), Some(Some(all)));
+        for q in ["''", "NULL", "concat('ttl=', '3s')", "@x", "?", "7", "'nonsense'"] {
+            assert_eq!(h(&format!("SET @sqlcache = {q}")), Some(None), "{q}");
+        }
+        assert_eq!(h("SET @sqlcache2 = 'ttl=30s'"), None);
+    }
+
+    #[test]
     fn session_effects() {
         let v = |q: &str| match &ef(q)[0] {
-            Effect::Set { vars, opaque } => (
+            Effect::Set { vars, opaque, .. } => (
                 vars.iter()
                     .map(|v| format!("{}{}", v.name, if v.chained { "+" } else { "" }))
                     .collect::<Vec<_>>()

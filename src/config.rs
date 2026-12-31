@@ -214,6 +214,8 @@ section!(Monitor {
 section!(Invalidation {
     /// Follow the binary log of the server, or the WAL of PostgreSQL, and stop using results whose tables have changed.
     enabled: bool = false,
+    /// Instead of that: stop using results when a write to their tables passes through FunCache.
+    writes: bool = false,
     /// An account that may read the log. Without: the one of the monitor.
     user: Option<String> = None,
     password: String = String::new(),
@@ -750,6 +752,10 @@ impl Config {
             "reads.listen needs monitor.user, to find the replicas and how far they are behind"
         );
         let i = &self.invalidation;
+        ensure!(
+            !(i.enabled && i.writes),
+            "invalidation: either enabled, which knows all changes, or writes, which knows those made through FunCache"
+        );
         ensure!(
             !i.enabled || i.user.is_some() || self.monitor.user.is_some(),
             "invalidation needs an account that may read the binary log: set invalidation.user or monitor.user"

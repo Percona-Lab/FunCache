@@ -9,7 +9,7 @@ use crate::mysql::backend::{Exec, Want};
 use crate::pgsql::names::Names;
 use crate::policy::{Grant, InTransaction, Mins, No, Policy, Reads};
 use crate::prefetch::{insert, storable};
-use crate::sql::{Block, Directive};
+use crate::sql::{Block, Directive, Hints};
 use crate::stats::{Digest, SOURCE_NAMES, Source, TTLS_MS, add, inc, now_ms};
 use crate::tenants::Seat;
 use crate::topology::Server;
@@ -83,6 +83,8 @@ pub struct Core {
     /// Written in the open transaction; stamped again when it ends.
     pending: Vec<Option<String>>,
     trx_wrote: bool,
+    /// Will be written by the statement that runs now. If the connection breaks, nobody knows whether it was.
+    writing: Vec<Option<String>>,
 
     /// Hash of everything in the state of the session that changes results.
     pub ctx: u128,
@@ -98,6 +100,8 @@ pub struct Core {
     /// How PostgreSQL finds tables and functions.
     names: Option<Names>,
     plans: HashMap<u64, Plan>,
+    /// What the session has set for all its queries. Not part of the keys: the results are the same.
+    hint: Option<Directive>,
 
     /// Taken from the limits for the current query, before its cost is known.
     guess: u64,
@@ -168,6 +172,14 @@ impl Drop for Member {
     }
 }
 
+impl Drop for Core {
+    fn drop(&mut self) {
+        // The transaction may have ended before the connection did.
+        let all = std::mem::take(&mut self.pending).into_iter().chain(std::mem::take(&mut self.writing));
+        all.for_each(|t| self.app.changes.wrote(t.as_deref()));
+    }
+}
+
 impl Core {
     pub fn new(
         app: Arc<App>,
@@ -197,6 +209,7 @@ impl Core {
             wrote_all: 0,
             pending: vec![],
             trx_wrote: false,
+            writing: vec![],
             ctx: 0,
             keyer: blake3::Hasher::new(),
             generation: 0,
@@ -204,6 +217,7 @@ impl Core {
             outdated: None,
             names: None,
             plans: HashMap::new(),
+            hint: None,
             guess: 0,
             held: vec![],
             source: None,
@@ -248,8 +262,19 @@ impl Core {
         self.keyer = h;
     }
 
+    pub fn hint(&self) -> Option<Directive> {
+        self.hint
+    }
+    pub fn set_hint(&mut self, h: Option<Directive>) {
+        if self.hint != h {
+            self.hint = h;
+            self.plans.clear();
+        }
+    }
+
     /// After a reset of the session or another login.
     pub fn clear(&mut self) {
+        self.set_hint(None);
         self.opaque = false;
         self.locked = false;
         self.temp.clear();
@@ -319,7 +344,31 @@ impl Core {
         if self.open {
             self.trx_wrote = true;
             self.pending.push(table);
+        } else {
+            self.app.changes.wrote(table.as_deref());
         }
+    }
+    /// Before a statement that writes to these tables, or that may end a transaction. What it returns is for the moment
+    /// when the server has finished: the results of others end before the client knows of its success, so that
+    /// whatever it does next sees the new data, on any connection. `plain`: does not end a transaction.
+    pub fn writes(&mut self, tables: Vec<Option<String>>, plain: bool) -> Option<impl Fn() + Send + Sync + use<>> {
+        if !self.app.changes.writes {
+            return None;
+        }
+        self.writing = tables;
+        if self.open && plain || self.writing.is_empty() && self.pending.is_empty() {
+            return None;
+        }
+        let (app, all) = (self.app.clone(), [&self.pending[..], &self.writing].concat());
+        Some(move || all.iter().for_each(|t| app.changes.stamp(t.as_deref())))
+    }
+    /// Written, but not finished.
+    pub fn unfinished(&self) -> std::collections::BTreeSet<Option<String>> {
+        self.pending.iter().chain(&self.writing).cloned().collect()
+    }
+    /// The answer has come, and `wrote` was told.
+    pub fn written(&mut self) {
+        self.writing.clear();
     }
     /// The server has told the state of the transaction.
     pub fn transaction(&mut self, open: bool, autocommit: bool) {
@@ -328,7 +377,10 @@ impl Core {
             self.trx_wrote = false;
             if !self.pending.is_empty() {
                 let p = std::mem::take(&mut self.pending);
-                p.into_iter().for_each(|t| self.stamp(t));
+                for t in p {
+                    self.app.changes.wrote(t.as_deref());
+                    self.stamp(t);
+                }
             }
         }
     }
@@ -344,11 +396,11 @@ impl Core {
             Some(n) => n.reads(d, &self.db),
             None => Reads::new(d, &self.db),
         };
-        let p = Plan {
-            grant: self.policy.decide(user, &reads, d, dir),
-            mins: self.policy.mins(user, d, &reads, dir, self.app.changes.min_ttl),
-            reads,
-        };
+        let hints = Hints { comment: dir, session: self.hint };
+        let mut mins = self.policy.mins(user, d, &reads, hints, self.app.changes.min_ttl);
+        // Who writes to what is behind a view does not name the view.
+        mins.unknown |= self.app.changes.writes && reads.derived;
+        let p = Plan { grant: self.policy.decide(user, &reads, d, hints), mins, reads };
         if dir.is_none() {
             if self.plans.len() > 1000 {
                 self.plans.clear();
@@ -739,7 +791,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             digest: r.digest.clone(),
             tables: tables.clone(),
             reads: r.plan.reads.clone(),
-            directive: r.directive,
+            hints: Hints { comment: r.directive, session: s.q().hint },
             mins: r.plan.mins.clone(),
         });
         let early = local.evictions.early(r.key);
@@ -788,7 +840,8 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             }
         };
         let hash = app.reg.sampled(r.digest, r.key);
-        let want = Want { keep: app.cfg.cache.max_result.0 as usize, hash, too_large: Some(&mut too_large) };
+        let want =
+            Want { keep: app.cfg.cache.max_result.0 as usize, hash, too_large: Some(&mut too_large), finished: None };
         let x = s.run(r.frame, want).await?;
         let fault = s.fault(&x);
         s.q().ran(r.digest, &x, fault);

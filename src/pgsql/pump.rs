@@ -23,6 +23,9 @@ struct Way {
     /// The sender has closed its connection.
     end: bool,
     closed: bool,
+    /// Stop before passing on that something is finished; and that is so now.
+    hold: bool,
+    held: bool,
 }
 
 impl Way {
@@ -35,6 +38,9 @@ impl Way {
         seen: &mut impl FnMut(u8, u8),
     ) -> Poll<io::Result<()>> {
         loop {
+            if self.held {
+                return Poll::Pending;
+            }
             while !self.buf.is_empty() {
                 let n = ready!(Pin::new(&mut *to).poll_write(cx, &self.buf))?;
                 if n == 0 {
@@ -55,7 +61,12 @@ impl Way {
             match Pin::new(&mut *from).poll_read(cx, &mut b)? {
                 Poll::Ready(()) if b.filled().is_empty() => self.end = true,
                 Poll::Ready(()) => {
-                    self.track.feed(b.filled(), &mut *seen);
+                    let (hold, mut held) = (self.hold, false);
+                    self.track.feed(b.filled(), |k, s| {
+                        held |= hold && k == b'Z';
+                        seen(k, s)
+                    });
+                    self.held = held;
                     self.buf.extend_from_slice(b.filled());
                 }
                 Poll::Pending => {
@@ -120,6 +131,14 @@ impl Pump {
         p.down.track.feed(&down, |k, s| p.state.received(k, s));
         p
     }
+    /// From now on, `finished` tells when a request is finished, before the client knows.
+    pub fn hold(&mut self) {
+        self.down.hold = true;
+    }
+    /// What the client has asked for until now, if something is finished. The client hears of it after the next `run`.
+    pub fn finished(&mut self) -> Option<&[Grabbed]> {
+        std::mem::take(&mut self.down.held).then_some(&self.up.track.got[..])
+    }
     /// What the client has asked for, and the parameters that the server has told.
     pub fn got(&mut self) -> (Vec<Grabbed>, Vec<Grabbed>) {
         (std::mem::take(&mut self.up.track.got), std::mem::take(&mut self.down.track.got))
@@ -144,7 +163,10 @@ impl Pump {
                 let _ = self.down.poll(cx, &mut back.io, &mut client.io, &mut |k, s| state.received(k, s));
                 return Poll::Ready(Err(e));
             }
-            if before != (self.state.waiting > 0, self.state.transaction, self.state.queries) || self.done() {
+            if self.down.held
+                || before != (self.state.waiting > 0, self.state.transaction, self.state.queries)
+                || self.done()
+            {
                 return Poll::Ready(Ok(Event::Changed));
             }
             Poll::Pending

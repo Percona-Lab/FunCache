@@ -2753,7 +2753,7 @@
    },
    "type": "timeseries",
    "title": "Memory",
-   "description": "Used memory and cache.local_size, all selected proxies together. With cache.compress: how much more the results would take uncompressed.",
+   "description": "Results in the local cache, cache.local_size, and the whole process, all selected proxies together. Overhead such as fragmentation takes space from the results. On top of cache.local_size come about 10 MB for each proxy and 14 KB for each connection. With cache.compress: how much more the results would take uncompressed.",
    "targets": [
     {
      "refId": "A",
@@ -2762,7 +2762,7 @@
       "uid": "${datasource}"
      },
      "expr": "sum (funcache_local_cache_bytes{db_cluster=~\"$db_cluster\",instance=~\"$instance\"})",
-     "legendFormat": "used"
+     "legendFormat": "results"
     },
     {
      "refId": "B",
@@ -2770,11 +2770,20 @@
       "type": "prometheus",
       "uid": "${datasource}"
      },
-     "expr": "sum (max by (instance, cache) (funcache_local_cache_max_bytes{db_cluster=~\"$db_cluster\",instance=~\"$instance\"}))",
-     "legendFormat": "limit"
+     "expr": "sum (max by (instance) (funcache_memory_bytes{db_cluster=~\"$db_cluster\",instance=~\"$instance\",kind=\"process\"}))",
+     "legendFormat": "whole process"
     },
     {
      "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "sum (max by (instance, cache) (funcache_local_cache_max_bytes{db_cluster=~\"$db_cluster\",instance=~\"$instance\"}))",
+     "legendFormat": "cache.local_size"
+    },
+    {
+     "refId": "D",
      "datasource": {
       "type": "prometheus",
       "uid": "${datasource}"
@@ -2804,7 +2813,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "used"
+       "options": "results"
       },
       "properties": [
        {
@@ -2819,7 +2828,22 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "limit"
+       "options": "whole process"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e76624"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cache.local_size"
       },
       "properties": [
        {
@@ -3347,7 +3371,7 @@
    },
    "type": "timeseries",
    "title": "Size",
-   "description": "Results of the selected server groups after compression, and the memory of all cache nodes that answer. A full node removes the results used least.",
+   "description": "Results of the selected server groups after compression, and the memory of all cache nodes that answer. A full node removes the results that save the least time.",
    "targets": [
     {
      "refId": "A",

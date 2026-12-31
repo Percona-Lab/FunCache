@@ -9,6 +9,7 @@ It is off by default, and is switched on per server group. This page is about My
 
 - [Turn it on](#turn-it-on)
 - [What to check first](#what-to-check-first), before a real project depends on it
+- [Without the log: writes through FunCache](#without-the-log-writes-through-funcache)
 - [Minimum TTL](#minimum-ttl)
 - [What can still be out of date](#what-can-still-be-out-of-date)
 - [What it costs](#what-it-costs)
@@ -105,6 +106,33 @@ FunCache is young. Before a real project depends on it:
 
 Alert on `funcache_changes_followed == 0`: results are then used for a short time only, and the database gets more queries.
 
+## Without the log: writes through FunCache
+
+If the server has no binary log, or nobody may read it:
+
+```toml
+[invalidation]
+writes = true
+```
+
+A result then ends when a write to one of its tables passes through FunCache, from whichever client. It needs no account and no settings on the server. Minimum TTLs work the same way. Use one or the other: with the log, `writes` adds nothing and is refused.
+
+- **On the same proxy** a result has ended before the writing client gets its answer, or that of its `COMMIT`. So a client that is told about the write by the other one never gets the older result.
+- **Other proxies** learn it through FoundationDB, usually within milliseconds. Without FoundationDB they do not, so use this with one proxy, or with short TTLs. While FoundationDB is not available,
+  the news waits, and results on other proxies live until their TTL at most.
+
+**What it does not see**, so that results live until their TTL:
+
+| | |
+|---|---|
+| Writes that do not go through FunCache | jobs, migrations, administrators, other applications with a direct connection |
+| MySQL and MariaDB: triggers, `ON DELETE CASCADE`, writes through a view, and queries that read a view when a table behind it changes | FunCache knows the names in the statement only. In PostgreSQL it asks for them, and these cases are covered |
+| `REVOKE` and `DROP USER` | [as without invalidation](../README.md#what-to-expect-from-cached-results) |
+
+`CALL`, `EXECUTE` of a text that FunCache does not know, and other statements that may write anything end **all** results of the server group. If your application uses procedures all the time, follow the log instead.
+
+So choose the TTL as if there was no invalidation: as old as a result may be if a write is missed. `funcache changes` shows which tables were written to, as with the log.
+
 ## Minimum TTL
 
 A table that changes many times per second would make its results useless at once. If they need not be up to date, allow some seconds:
@@ -122,6 +150,7 @@ It can be set at every place where a TTL can. The first one that is set counts:
 |---|---|
 | Comment | `/* sqlcache: ttl=10m, min_ttl=5s */` |
 | Query rule | `funcache set query 2c0c9e3f7a514b7e --ttl 10m --min-ttl 5s` |
+| Setting of the session | `SET @sqlcache = 'ttl=10m, min_ttl=5s'` |
 | Table rule | `funcache set table shop.orders --ttl 10m --min-ttl 5s` |
 | User rule | `funcache set user reports --ttl 10m --min-ttl 1m` |
 | All others | `min_ttl` in `[invalidation]`, 0 by default: every change counts |
