@@ -2302,7 +2302,7 @@ def cache_nodes_come_and_go(A, B):
     both(3, "it goes on"); eq(found(B, b, fresh()), N)
     r = fresh(); w = Node("fcmany", "many-w"); both(4, "one more")
     eq(found(B, b, r), N, "nothing is lost when a node is added"); eq(found(B, b, fresh()), N)
-    assert nodes(A)[f"127.0.0.1:{w.port}"]["entries"] > 5
+    until(lambda: nodes(A)[f"127.0.0.1:{w.port}"]["entries"] > 5, "the new one has a part", 10)  # The proxies ask now and then.
     r = fresh(); x.p.terminate(); both(3, "one leaves"); eq(found(B, b, r), N, "nothing is lost when a node leaves"); x.p.wait(10)
     until(lambda: len(nodes(A)) == len(nodes(B)) == 3, "gone from the list", 5); eq(found(B, b, fresh()), N)
     r = fresh(); z.p.kill(); z.p.wait(); both(2, "killed"); k = found(B, b, r); assert N * 0.4 < k < N * 0.9, k
