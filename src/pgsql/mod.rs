@@ -8,4 +8,5 @@ pub mod names;
 mod pump;
 pub mod session;
 pub mod sql;
+pub mod topology;
 mod wire;

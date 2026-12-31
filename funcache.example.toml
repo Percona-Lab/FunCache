@@ -43,6 +43,7 @@ compression_level = 3
 # An account that finds out which server is the primary, and which replicas can be read. FunCache follows changes,
 # but never makes any. MySQL:   GRANT REPLICATION CLIENT ON *.* and GRANT SELECT ON performance_schema.*
 #                     MariaDB: GRANT SLAVE MONITOR, REPLICATION MASTER ADMIN, PROCESS ON *.*
+#                     PostgreSQL: GRANT pg_monitor
 # user = "funcache_mon"
 # password = "..."
 interval = "1s"

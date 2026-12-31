@@ -21,6 +21,7 @@ FunCache looks at every server once per second (`monitor.interval`) and works ou
 | | Primary | Usable for reading |
 |---|---|---|
 | Replication | the server that is writable and does not replicate from another | replicas with both threads running that get everything from the primary, directly or through others; the lag adds up along the way |
+| PostgreSQL streaming replication | the writable server with the highest timeline ([details](postgresql.md#replicas-and-failover)) | replicas on the same timeline |
 | Group Replication | the member that is `ONLINE` and `PRIMARY` in a group with a majority | the other `ONLINE` members |
 | Galera | one of the synced nodes, always the same as long as it is available | the other synced nodes |
 
@@ -63,6 +64,9 @@ GRANT REPLICATION CLIENT ON *.* TO funcache_mon@'%';
 GRANT SELECT ON performance_schema.* TO funcache_mon@'%';
 -- MariaDB
 GRANT SLAVE MONITOR, REPLICATION MASTER ADMIN, PROCESS ON *.* TO funcache_mon@'%';
+-- PostgreSQL
+CREATE ROLE funcache_mon LOGIN PASSWORD '...';
+GRANT pg_monitor TO funcache_mon;
 ```
 
 If FunCache should also [follow changes](invalidation.md), use a separate account for that in `[invalidation]`, since it can read all data.

@@ -8,10 +8,11 @@ use crate::cache::Spec;
 use crate::mysql::backend::{Backend, Exec};
 use crate::mysql::wire::Conn;
 use crate::topology::{Opened, Server};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use aws_lc_rs::{digest, hmac, pbkdf2, rand};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub struct Own {
     pub c: Conn,
@@ -62,6 +63,19 @@ pub async fn login(b: &Backend, s: &Arc<Server>, user: &str, pw: &str, db: &str,
     let version = ready(&mut c).await?;
     super::session::note(s, &version);
     Ok(Own { c, server: s.clone(), db: db.into(), limit: 0, _open: Opened::new(s) })
+}
+
+/// To ask about the server as a whole: any database will do.
+pub async fn login_any(b: &Backend, s: &Arc<Server>, user: &str, pw: &str, first: &[String]) -> Result<Own> {
+    let mut why = None;
+    for db in first.iter().map(|d| d.as_str()).chain(["postgres", "template1"]) {
+        match tokio::time::timeout(Duration::from_secs(20), login(b, s, user, pw, db, &[])).await {
+            Ok(Ok(c)) => return Ok(c),
+            Ok(Err(e)) => why = why.or(Some(e)),
+            Err(_) => why = why.or(Some(anyhow!("no answer to the login"))),
+        }
+    }
+    Err(why.unwrap())
 }
 
 fn mac(key: &[u8], text: &[u8]) -> [u8; 32] {

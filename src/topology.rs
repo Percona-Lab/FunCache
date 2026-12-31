@@ -2,15 +2,16 @@
 //!
 //! The monitoring user only looks. Nothing here changes a server; failover is somebody else's job.
 
-use crate::config::{Config, Monitor};
+use crate::config::{Config, Monitor, Protocol};
 use crate::mysql::backend::{BackConn, Backend, ServerInfo, rows};
+use crate::pgsql::{auth, topology as pg};
 use crate::stats::now_ms;
 use anyhow::{Context, Result};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -56,6 +57,8 @@ pub struct Facts {
     pub source: Option<Source>,
     /// Group Replication: state and role of this server.
     pub member: Option<(String, String)>,
+    /// PostgreSQL: which cluster, and how far.
+    pub wal: Option<pg::Wal>,
     /// Galera: ready to be used.
     pub galera: Option<bool>,
     /// None = unknown or not replicating at the moment.
@@ -92,9 +95,22 @@ pub struct Topology {
     pub view: watch::Sender<Arc<View>>,
     /// The last primary, also while there is none.
     last: Mutex<Option<Arc<Server>>>,
+    /// Other addresses of servers that we know already.
+    twins: Mutex<HashSet<String>>,
+    postgresql: bool,
+    /// PostgreSQL: the cluster and its highest timeline so far.
+    top: Mutex<Option<pg::Wal>>,
+    /// PostgreSQL: when the primary had written how much WAL.
+    past: Mutex<(String, VecDeque<(u64, u64)>)>,
 }
 
-/// Lag is measured in whole seconds.
+/// A connection of the monitoring user.
+enum Look {
+    Mysql(BackConn),
+    Postgresql(auth::Own),
+}
+
+/// MySQL and MariaDB measure the lag in whole seconds.
 const ROUNDING_MS: u64 = 1_000;
 const MAX_SERVERS: usize = 64;
 const FORGET_MS: u64 = 600_000;
@@ -147,8 +163,9 @@ impl Server {
     /// How old the data here can be, at most. None = unknown.
     pub fn behind_ms(&self) -> Option<u64> {
         let s = self.seen.load();
-        let lag = s.facts.as_ref()?.lag_ms?;
-        Some(lag + ROUNDING_MS + now_ms().saturating_sub(s.at))
+        let f = s.facts.as_ref()?;
+        let rounding = if f.wal.is_some() { 0 } else { ROUNDING_MS };
+        Some(f.lag_ms? + rounding + now_ms().saturating_sub(s.at))
     }
 }
 
@@ -165,6 +182,10 @@ impl Topology {
             servers: ArcSwap::from_pointee(servers),
             view: watch::Sender::new(Arc::new(view)),
             last: Mutex::new(fixed.then_some(first)),
+            twins: Default::default(),
+            postgresql: cfg.protocol == Protocol::Postgresql,
+            top: Default::default(),
+            past: Default::default(),
         }
     }
 
@@ -209,15 +230,25 @@ impl Topology {
             let account = me.cfg.servers.get(&s.address);
             let user = account.map_or(me.cfg.user.clone().unwrap_or_default(), |a| a.user.clone());
             let pw = account.map_or(me.cfg.password.clone(), |a| a.password.clone());
-            let mut conn: Option<BackConn> = None;
+            let mut conn: Option<Look> = None;
             let mut failed = 0;
             loop {
                 let at = now_ms();
                 let look = async {
                     if conn.is_none() {
-                        conn = Some(b.login(&s, &user, &pw, 0).await?);
+                        conn = Some(match me.postgresql {
+                            true => Look::Postgresql(auth::login_any(&b, &s, &user, &pw, &[]).await?),
+                            false => Look::Mysql(b.login(&s, &user, &pw, 0).await?),
+                        });
                     }
-                    facts(conn.as_mut().unwrap(), &me.reader).await
+                    match conn.as_mut().unwrap() {
+                        Look::Mysql(c) => facts(c, &me.reader).await,
+                        Look::Postgresql(c) => {
+                            let mut f = pg::facts(&mut c.c, &me.reader).await?;
+                            me.lag(&s, &mut f, at);
+                            Ok(f)
+                        }
+                    }
                 };
                 let limit = Duration::from_millis(me.cfg.interval.0.max(2_000));
                 let r = tokio::time::timeout(limit, look).await.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")));
@@ -248,6 +279,29 @@ impl Topology {
         });
     }
 
+    /// PostgreSQL: a replica has everything that the primary had written when it was at the same position. The time of the
+    /// last transaction, which PostgreSQL offers, says nothing while there are none.
+    fn lag(&self, s: &Arc<Server>, f: &mut Facts, at: u64) {
+        let Some(w) = &f.wal else { return };
+        let mut past = self.past.lock();
+        let who = format!("{} {} {}", s.address, w.system, w.timeline);
+        if !f.read_only {
+            if self.now().primary.as_ref().is_some_and(|p| Arc::ptr_eq(p, s)) {
+                if past.0 != who {
+                    *past = (who, Default::default());
+                }
+                past.1.push_back((at, w.lsn));
+                let keep = (2 * self.max_lag).max(60_000);
+                while past.1.front().is_some_and(|p| p.0 + keep < at) {
+                    past.1.pop_front();
+                }
+            }
+            f.lag_ms = Some(0);
+        } else if past.0.ends_with(&format!(" {} {}", w.system, w.timeline)) {
+            f.lag_ms = past.1.iter().rev().find(|p| p.1 <= w.lsn).map(|p| at.saturating_sub(p.0));
+        }
+    }
+
     /// Something was learned about a server. False if it need not be watched any more.
     fn update(self: &Arc<Self>, b: &Arc<Backend>, s: &Arc<Server>) -> bool {
         // Also keeps updates of several servers in order.
@@ -259,6 +313,9 @@ impl Topology {
         if let Some(me) = servers.iter().position(|x| Arc::ptr_eq(x, s)).filter(|_| !s.configured) {
             let twin = id(me).is_some() && (0..servers.len()).any(|i| i != me && id(i) == id(me));
             let gone = seen[me].down_since > 0 && seen[me].down_since + FORGET_MS < now_ms();
+            if twin {
+                self.twins.lock().insert(s.address.to_lowercase());
+            }
             if twin || gone {
                 servers.remove(me);
                 self.servers.store(Arc::new(servers));
@@ -269,7 +326,8 @@ impl Topology {
             let known: HashSet<String> = servers.iter().map(|s| s.address.to_lowercase()).collect();
             let ids: HashSet<String> = seen.iter().filter_map(|s| Some(s.facts.as_ref()?.id.clone())).collect();
             for (a, id) in s.seen.load().facts.iter().flat_map(|f| f.peers.clone()) {
-                let new = !known.contains(&a.to_lowercase()) && id.is_none_or(|i| !ids.contains(&i));
+                let twin = self.twins.lock().contains(&a.to_lowercase());
+                let new = !twin && !known.contains(&a.to_lowercase()) && id.is_none_or(|i| !ids.contains(&i));
                 if new && servers.len() < MAX_SERVERS && !servers.iter().any(|x| x.address == a) {
                     tracing::info!("found server {a} through {}", s.address);
                     let n = server(&a, false);
@@ -286,7 +344,20 @@ impl Topology {
         let look: Vec<Option<Facts>> = servers.iter().map(|s| s.seen.load().facts.clone()).collect();
         let was: Vec<usize> = old.reads.iter().filter_map(at).collect();
         let stray: Vec<bool> = servers.iter().map(|s| s.stray.load(Relaxed)).collect();
-        let d = decide(&look, last.as_ref().and_then(at), &was, &stray, self.max_lag);
+        let before = last.as_ref().and_then(at);
+        let d = if self.postgresql {
+            let mut top = self.top.lock();
+            let d = pg::decide(&look, before, &was, &top, self.max_lag);
+            let of = d.primary.and_then(|i| look[i].as_ref()?.wal.clone());
+            // Also a replica can be the first to tell of a promotion.
+            let system = of.as_ref().or(top.as_ref()).map(|w| w.system.clone());
+            let all = look.iter().flatten().filter_map(|f| f.wal.as_ref()).chain(top.as_ref());
+            let new = all.filter(|w| Some(&w.system) == system.as_ref()).max_by_key(|w| w.timeline).cloned();
+            *top = new;
+            d
+        } else {
+            decide(&look, before, &was, &stray, self.max_lag)
+        };
         for (i, f) in look.iter().enumerate() {
             let Some(f) = f else { continue };
             let alone = !f.read_only && f.source.is_none();
@@ -338,11 +409,11 @@ impl Topology {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct Decision {
-    kind: &'static str,
-    primary: Option<usize>,
-    reads: Vec<usize>,
-    problem: Option<(&'static str, Vec<usize>)>,
+pub struct Decision {
+    pub kind: &'static str,
+    pub primary: Option<usize>,
+    pub reads: Vec<usize>,
+    pub problem: Option<(&'static str, Vec<usize>)>,
 }
 
 /// Roles from what the servers say. `last` = the primary so far, `was` = replicas in use so far.

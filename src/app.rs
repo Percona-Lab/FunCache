@@ -218,6 +218,7 @@ impl App {
                     down: AtomicBool::new(false),
                     full: AtomicBool::new(false),
                     bytes: AtomicU64::new(0),
+                    storing: Default::default(),
                     costs: Costs::default(),
                 })
             }),
@@ -291,9 +292,11 @@ impl App {
     }
 
     /// Is there room for another result in the shared tier? What this proxy stored since the last look at the real
-    /// size is included.
+    /// size is included, and also what it is storing now.
     fn room(&self, s: &Shared, tenant: &Tenant, bytes: u64) -> bool {
-        let fits = |used: &AtomicU64, max: Option<u64>| max.is_none_or(|m| used.load(Relaxed) + bytes <= m);
+        let fits = |used: &AtomicU64, storing: &AtomicU64, max: Option<u64>| {
+            max.is_none_or(|m| used.load(Relaxed) + storing.load(Relaxed) + bytes <= m)
+        };
         // One result too large for what is left does not mean that others are.
         let full = |used: &AtomicU64, max: Option<u64>| max.is_some_and(|m| used.load(Relaxed) > m / 20 * 19);
         if s.full.load(Relaxed) || tenant.shared_full.load(Relaxed) {
@@ -304,7 +307,7 @@ impl App {
             (&self.common.shared_bytes, Some(self.cfg.fdb.max_size.0)),
             (&tenant.shared_bytes, tenant.quota.load().shared_size.map(|q| q.0)),
         ];
-        let ok = sums.iter().all(|x| fits(x.0, x.1));
+        let ok = sums[..2].iter().all(|x| fits(x.0, &s.storing, x.1)) && fits(sums[2].0, &tenant.storing, sums[2].1);
         if !ok && sums[..2].iter().any(|x| full(x.0, x.1)) {
             s.set_full(&self.cfg.cluster, true);
         }
@@ -635,6 +638,8 @@ pub struct Shared {
     pub down: AtomicBool,
     pub full: AtomicBool,
     pub bytes: AtomicU64,
+    /// On their way there.
+    storing: Arc<AtomicU64>,
     pub costs: Costs,
 }
 
@@ -655,12 +660,28 @@ pub enum Acquired {
     Busy,
 }
 
+/// Counts a result as stored while it is on its way. Many at once must not get past a limit.
+struct Storing([Arc<AtomicU64>; 2], u64);
+impl Storing {
+    fn new(sums: [Arc<AtomicU64>; 2], bytes: u64) -> Self {
+        sums.iter().for_each(|s| add(s, bytes));
+        Storing(sums, bytes)
+    }
+}
+impl Drop for Storing {
+    fn drop(&mut self) {
+        for s in &self.0 {
+            s.fetch_sub(self.1, Relaxed);
+        }
+    }
+}
+
 /// The right to produce one result for all proxies, and to store it. Kept alive while the query runs. The lock and the
 /// result are written by one task, so that the lock cannot come after the result and stay.
 pub struct Lease {
     app: Arc<App>,
     shared: Arc<Shared>,
-    end: Option<oneshot::Sender<(Stored, Arc<Spec>)>>,
+    end: Option<oneshot::Sender<(Storing, Stored, Arc<Spec>)>>,
 }
 
 impl Lease {
@@ -679,7 +700,8 @@ impl Lease {
             return;
         }
         if let Some(e) = self.end.take() {
-            let _ = e.send((s, spec));
+            let sums = [self.shared.storing.clone(), tenant.storing.clone()];
+            let _ = e.send((Storing::new(sums, s.wire.len() as u64), s, spec));
         }
     }
 }
@@ -689,7 +711,7 @@ async fn hold(
     shared: Arc<Shared>,
     key: Key,
     lock: Lock,
-    mut end: oneshot::Receiver<(Stored, Arc<Spec>)>,
+    mut end: oneshot::Receiver<(Storing, Stored, Arc<Spec>)>,
 ) {
     let mut ours = lock == Lock::First;
     if lock == Lock::Behind {
@@ -709,7 +731,8 @@ async fn hold(
             _ = tokio::time::sleep(Duration::from_secs(1)), if ours => { let _ = shared.fdb.renew(key).await; }
         }
     };
-    if let Ok((s, spec)) = result {
+    // Counted until its real size is.
+    if let Ok((_storing, s, spec)) = result {
         let tenant = &spec.ctx.tenant;
         match shared.fdb.put(key, &s, &tenant.name, &spec.digest.shrink_shared).await {
             Ok(None) => return,

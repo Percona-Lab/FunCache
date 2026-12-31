@@ -36,7 +36,7 @@ does not start with unknown ones.
 | Where to run it | On each application server, with a Unix socket and FoundationDB as the shared tier for expensive queries: `contrib/app-server/`, `docs/deployment.md`. Or a few central ones |
 | With FoundationDB? | With several proxies: they share results, rules and limits, and results survive a restart. With one proxy, local memory and a rules file are enough |
 | `cache.local_size` | As much as the results in use need, plus about 1 KB for each. `report` says if results had to be removed too early |
-| Replicas | List all servers in `backend.address`, give `[monitor]` an account, and set `[reads] listen` for a port that reads from replicas |
+| Replicas | List all servers in `backend.address`, give `[monitor]` an account, and set `[reads] listen` for a port that reads from replicas. For PostgreSQL the account needs `pg_monitor` |
 | Several databases | One `[[group]]` each, with its own port. Rules, results and figures are separate |
 | End results when data changes? | `[invalidation]`: needs `binlog_format = ROW` and an account that can read the binary log, and so all data. PostgreSQL: `wal_level = logical` and a role with `REPLICATION`. Off by default |
 | Limits | None by default. Look at `funcache usage --since 7d` first; then `funcache set quota --user '*' --max-connections 100` |

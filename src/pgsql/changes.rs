@@ -4,7 +4,7 @@
 //! empty ones, and then the catalog is compared with what it was. Slots end with their connection, so nothing makes the
 //! server keep its WAL for a proxy that is gone; after a lost connection, everything counts as changed.
 
-use super::auth::login;
+use super::auth::{login, login_any};
 use super::exchange::{Row, rows};
 use super::wire::{build, field};
 use crate::app::App;
@@ -114,19 +114,7 @@ pub async fn read(me: &mut Announcer) -> Result<Infallible> {
     let (user, pw) = app.cfg.invalidation_account(&server.address);
     me.beat.server = server.address.clone();
     let chosen = &app.cfg.invalidation.databases;
-    let mut side = None;
-    let mut why = None;
-    for db in chosen.iter().map(|d| d.as_str()).chain(["postgres", "template1"]) {
-        match tokio::time::timeout(Duration::from_secs(20), login(&app.backend, &server, &user, &pw, db, &[])).await {
-            Ok(Ok(c)) => {
-                side = Some(c);
-                break;
-            }
-            Ok(Err(e)) => why = why.or(Some(e)),
-            Err(_) => why = why.or(Some(anyhow::anyhow!("no answer to the login"))),
-        }
-    }
-    let Some(mut side) = side else { return Err(why.unwrap()) };
+    let mut side = login_any(&app.backend, &server, &user, &pw, chosen).await?;
     let side = &mut side.c;
     let r =
         ask(side, "select pg_catalog.current_setting('wal_level') l, pg_catalog.pg_is_in_recovery()::int r").await?;

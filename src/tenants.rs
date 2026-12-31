@@ -61,6 +61,8 @@ pub struct Tenant {
     pub elsewhere: AtomicU64,
     /// In the shared tier, all proxies together.
     pub shared_bytes: AtomicU64,
+    /// On their way there.
+    pub storing: std::sync::Arc<AtomicU64>,
     pub shared_full: AtomicBool,
     /// Request units.
     pub recent: Recent,
@@ -79,6 +81,7 @@ impl Tenant {
             open: AtomicU64::new(0),
             elsewhere: AtomicU64::new(0),
             shared_bytes: AtomicU64::new(0),
+            storing: Default::default(),
             shared_full: AtomicBool::new(false),
             recent: Default::default(),
             held: Default::default(),

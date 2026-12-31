@@ -674,6 +674,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             });
         }
         // What a replica returns now may be too old to be kept.
+        let asked = now_ms();
         let Some(behind) = s.q().behind_ms().filter(|b| *b < grant.ttl_ms) else {
             s.q().remark("replica lag");
             break;
@@ -744,7 +745,9 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             return Ok(());
         }
         let started = now_ms();
-        let created = started - behind;
+        // Waiting took time, in which the replica can have fallen further behind.
+        let behind = s.q().behind_ms().unwrap_or(behind + started.saturating_sub(asked));
+        let created = started.saturating_sub(behind);
         let from = (created, changes.position(created, behind));
         // Shared between the callback for oversized results and the normal end.
         let mut hold = Some((flight, lease));

@@ -1,7 +1,7 @@
 # PostgreSQL
 
-> **Experimental.** Caching works: comments, rules, both protocols, refreshes, the shared tier, users, groups and limits, and [following changes](#following-changes).
-> A group has one server: no replicas or failover yet. Written with an AI assistant; tested with versions 14 and 18.
+> **Experimental.** Caching works: comments, rules, both protocols, refreshes, the shared tier, users, groups and limits, [following changes](#following-changes), and [replicas and failover](#replicas-and-failover).
+> Written with an AI assistant; tested with versions 14 and 18.
 
 The aim is the same as for MySQL: a transparent proxy that does not change what an application sees, knows no passwords, and caches only what it has been told to.
 A server group gets `protocol = "postgresql"`:
@@ -116,12 +116,48 @@ By default the busiest databases come first, and two slots and WAL senders stay 
 - **At the start**, PostgreSQL waits for all transactions that have written something. One that is open for hours delays this, and `funcache changes` says so.
 - **Synchronous replication** with `synchronous_standby_names = '*'` would count FunCache as a replica that has confirmed a commit. So it refuses to follow then. Name the replicas instead.
 
+## Replicas and failover
+
+FunCache finds the primary and its replicas with streaming replication, follows a failover, and has a second port for sessions that read from replicas.
+[The page about several servers](server-groups.md) explains what this does to clients; it is the same here. This is what differs.
+
+```sql
+CREATE ROLE funcache_mon LOGIN PASSWORD '...';
+GRANT pg_monitor TO funcache_mon;     -- to see the state of replication
+```
+
+```toml
+[backend]
+address = ["pg1:5432", "pg2:5432"]    # one that answers is enough, the others are found
+
+[monitor]
+user = "funcache_mon"                 # logs in to the database postgres, or else template1
+password = "..."
+
+[reads]
+listen = "0.0.0.0:5434"               # sessions here are placed on replicas
+```
+
+- **The primary** is the server that takes writes and has the highest timeline. Every promotion starts a new timeline, so a former primary that comes back still writable is *not* used, even when the new one is
+  gone. FunCache remembers the highest timeline until it is restarted. After a restart it can only compare the servers it reaches, so list all of them.
+- **FunCache promotes nothing.** That is the job of Patroni, repmgr, an operator, your provider or a person.
+- **Two servers promoted from the same one at the same time** have the same timeline. FunCache stays with the one it used, or uses none, and says so.
+- **Servers of another cluster** at one of the addresses are recognized by their system identifier and not used.
+- **Finding servers**: a replica names its source, also with cascading replication. For replicas FunCache tries the address they come from, with the port of the server they follow. If that does not fit, list them. `discover = false` uses the listed servers only.
+- **Lag** is measured by comparing WAL positions with those of the primary a moment ago. It is not the time of the last transaction, which grows on an idle server. It is as exact as `monitor.interval` (1 s), so an
+  idle replica counts as up to about 2 s behind, and results from it are used that much shorter than their TTL.
+- **While there is no primary**, the lag is unknown. No replica is used then, so new sessions at the port for reading have to wait too, and those on replicas are closed when idle after two seconds.
+- **Following changes** starts anew on the new primary, and all results from before count as changed once. Its `wal_level` must be `logical` as well. Results read from replicas remember which changes the replica had.
+- **Not covered:** logical replication between servers, and services whose servers hide their timeline or system identifier. Aurora was not tested. A single address that always leads to the primary works without `[monitor]`.
+
+In our tests with versions 14 and 18 (three servers, one of them cascading, `monitor.interval = "300ms"`), writes worked through the proxy 0.1 to 0.2 s after the promotion in a crash. These are single runs.
+
 ## Also needed
 
 Built: cancelling a query (it arrives on a new connection and must reach the right server; not if a load balancer sends it to another proxy), TLS negotiation including the direct one of version 17, notices and notifications at any time,
 `COPY`, pipelines, replication connections (not tested).
 
-Not built: replicas and failover, the PROXY protocol, compression towards the server.
+Not built: the PROXY protocol, compression towards the server.
 
 ## How it is tested
 

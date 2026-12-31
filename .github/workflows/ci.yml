@@ -97,3 +97,4 @@ jobs:
       - run: tests/integration/postgresql.py postgres:${{ matrix.version }}
       - run: tests/integration/pgcache.py postgres:${{ matrix.version }}
       - run: tests/integration/pgchanges.py postgres:${{ matrix.version }}
+      - run: tests/integration/pgtopology.py postgres:${{ matrix.version }}

@@ -654,11 +654,8 @@ impl Config {
     fn check_postgresql(&self) -> Result<()> {
         let b = &self.backend;
         for (set, what) in [
-            (b.address.0.len() > 1, "several servers in backend.address"),
             (b.proxy_protocol, "backend.proxy_protocol: PostgreSQL does not understand it"),
             (!b.compression.is_empty(), "backend.compression"),
-            (self.monitor.user.is_some(), "monitor.user"),
-            (!self.reads.listen.0.is_empty(), "reads.listen"),
         ] {
             ensure!(!set, "not possible with protocol = \"postgresql\" so far: {what}");
         }
@@ -748,7 +745,8 @@ mod tests {
         assert!(ok(pg).is_ok());
         assert!(ok(&format!("{pg}[invalidation]\nenabled = true\nuser = \"x\"")).is_ok());
         assert!(ok("[invalidation]\ndatabases = [\"x\"]").unwrap_err().contains("postgresql"));
-        assert!(ok(&format!("{pg}monitor.user = \"x\"")).unwrap_err().contains("so far"));
+        assert!(ok(&format!("{pg}monitor.user = \"x\"")).is_ok());
+        assert!(ok(&format!("{pg}backend.compression = [\"zstd\"]")).unwrap_err().contains("so far"));
         assert!(ok(&format!("{pg}quota.request_units = 5")).is_ok());
         assert!(ok(&format!("{pg}user_quota.max_connections = 5")).is_ok());
         // One port for several groups: the user decides.
