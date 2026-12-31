@@ -2455,8 +2455,10 @@ def shared_where_worth_it(A, B):
     e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, fast(1)))["shared_cache"]
     assert e["used"] is False and e["query_ms"] < 20 * e["lookup_ms"], e
     for i in range(4):
-        before = B.totals(); r = q(a, slow(i)); time.sleep(0.2); t = time.time(); got = q(b, slow(i))
-        eq(got, r, f"worth it: {i} from the other proxy; {time.time() - t:.3f} s, {[(k, x, before.get(k)) for k, x in B.totals().items() if x != before.get(k)]}")
+        old = [p.totals() for p in (A, B)]; r = q(a, slow(i)); time.sleep(0.2); t = time.time(); got = q(b, slow(i)); t = time.time() - t
+        if got != r:
+            for p, x in zip((A, B), old): print(p.name, {k: (x.get(k), y) for k, y in p.totals().items() if "shared" in k and y != x.get(k)}, p.ctl("explain", "--user", "app", "--database", DB, slow(i)))
+        eq(got, r, f"worth it: {i} from the other proxy; {t:.3f} s")
     e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, slow(1)))["shared_cache"]
     assert "used" in e, e
     assert "a lookup takes" in B.ctl("report")

@@ -81,6 +81,9 @@ impl Space for Store {
 /// Measured with 100,000 connections: 12 to 14 KB for one of a client and the one to the server. They are no waste, and
 /// come on top of the size of the cache.
 const CONNECTION: u64 = 14 << 10;
+/// The program after its first queries, compared with its start: caches of the allocator for each thread, statistics,
+/// buffers. No waste either, and it would leave nothing of a small cache.
+const WARM: u64 = 8 << 20;
 /// Whatever happens, this part is for results.
 const LEAST: f64 = 0.25;
 /// The least overhead in so many seconds counts: a large response on its way is not worth throwing out results.
@@ -115,7 +118,7 @@ pub fn watch(common: &Arc<Common>, groups: Vec<Arc<App>>, store: Option<Arc<Stor
     let Some(base) = process() else { return };
     let common = common.clone();
     tokio::spawn(async move {
-        let mut o = Overhead { base, ..Default::default() };
+        let mut o = Overhead { base: base + WARM, ..Default::default() };
         let mut was = 1.0;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;

@@ -2753,7 +2753,7 @@
    },
    "type": "timeseries",
    "title": "Memory",
-   "description": "Results in the local cache, cache.local_size, and the whole process, all selected proxies together. Overhead such as fragmentation takes space from the results. On top of cache.local_size come about 10 MB for each proxy and 14 KB for each connection. With cache.compress: how much more the results would take uncompressed.",
+   "description": "Results in the local cache, cache.local_size, and the whole process, all selected proxies together. Overhead such as fragmentation takes space from the results. On top of cache.local_size come about 15 MB for each proxy and 14 KB for each connection. With cache.compress: how much more the results would take uncompressed.",
    "targets": [
     {
      "refId": "A",

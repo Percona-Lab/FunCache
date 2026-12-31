@@ -236,7 +236,7 @@ It costs about 150 bytes more for each result, and when a full cache changes a l
 
 - **Once per second the process is measured.** What it uses besides the results is overhead, and is taken from the space for results. So fragmentation means that fewer results fit, not that the machine has less memory.
   The smallest overhead of the last 10 s counts, so that a few large responses on their way do not empty the cache. At least a quarter of the space stays for results.
-- **On top of it** come the program itself (what it uses at the start, about 5 to 10 MB) and 14 KB for each client connection. With large responses that are not cached, their buffers for the time of the transfer.
+- **On top of it** come the program itself (what it uses at the start and 8 MB, together about 15 MB) and 14 KB for each client connection. With large responses that are not cached, their buffers for the time of the transfer.
 - **Free memory** goes back to the system after about a second, and is used again until then. The allocator is jemalloc, since that of glibc keeps such memory without a limit.
 - **Statistics of query patterns** use at most 1/16 of `cache.local_size`, between 2 and 64 MB. Those not seen for the longest time leave first.
 - **Cache nodes** do the same with `node.size`.
