@@ -9,7 +9,7 @@ use super::exchange::{Row, rows};
 use super::wire::{build, field};
 use crate::app::App;
 use crate::binlog::Changed;
-use crate::invalidate::{ALL, Abort, Announcer, Catalog, LATE, VISIBLE};
+use crate::invalidate::{ALL, Abort, Announcer, Catalog, LATE, Roles, VISIBLE};
 use crate::mysql::wire::Conn;
 use crate::topology::Server;
 use anyhow::{Context, Result, bail, ensure};
@@ -86,6 +86,9 @@ struct Known {
     /// What tables look like, as a number.
     looks: HashMap<String, String>,
     others: String,
+    /// (Role, member) and a number for the kind of membership. Without a role: special powers.
+    members: HashMap<(String, String), String>,
+    roles: Roles,
     /// Changes of these are not in the WAL.
     untracked: BTreeSet<String>,
 }
@@ -362,7 +365,7 @@ async fn one(
     tracing::info!("{}: following changes of database {db:?} from now on", app.cfg.cluster);
     wake.notify_one();
     tokio::select! {
-        r = definitions(&mut side.c, db, feed, wake) => r,
+        r = definitions(&mut side.c, db, feed, wake, app.cfg.invalidation.fallback_ttl.get()) => r,
         r = stream_of(&mut s, db, feed, wake) => r,
     }
 }
@@ -599,13 +602,18 @@ const LOOKS: &str = "select n.nspname s, c.relname t, c.relkind::text k, c.relpe
     join pg_class c on c.oid = x.rel join pg_namespace n on n.oid = c.relnamespace \
     where c.relkind in ('r', 'p', 'v', 'm', 'f') and c.relpersistence <> 't' \
     and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')";
-/// Other definitions that can change any result: functions, enums, schemas, members of roles, settings of roles.
+/// Other definitions that can change any result: functions, enums, schemas, settings of roles.
 const OTHERS: &str = "select concat_ws(' ', count(*), sum(h)) h from (\
     select hashtextextended(concat_ws(' ', oid, xmin), 1) h from pg_proc where oid >= 16384 \
     union all select hashtextextended(concat_ws(' ', oid, xmin), 2) from pg_enum \
     union all select hashtextextended(concat_ws(' ', oid, xmin), 3) from pg_namespace where nspname !~ '^pg_' \
-    union all select hashtextextended(concat_ws(' ', roleid, member, xmin), 4) from pg_auth_members \
     union all select hashtextextended(concat_ws(' ', setdatabase, setrole, xmin), 5) from pg_db_role_setting) x";
+
+/// Who is a member of which role, and who has powers of their own. These concern only results of these users.
+const MEMBERS: &str = "select r.rolname r, m.rolname m, a.xmin::text h from pg_auth_members a \
+    join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member \
+    union all select '', rolname, concat_ws(' ', rolsuper::int, rolbypassrls::int, rolinherit::int) from pg_roles \
+    where rolsuper or rolbypassrls or not rolinherit";
 
 /// Who depends on whom: views on what they read, tables on what their policies read, parents on their children.
 /// And who runs functions that may read anything.
@@ -627,6 +635,13 @@ async fn load(c: &mut Conn, db: &str) -> Result<Known> {
     let others = ask(c, OTHERS).await.context("reading the catalog")?;
     let others = others.first().map(|r| get(r, "h").to_string()).unwrap_or_default();
     let mut k = Known { others, ..Default::default() };
+    for r in ask(c, MEMBERS).await.context("reading the roles")? {
+        let (role, member) = (get(&r, "r").to_string(), get(&r, "m").to_string());
+        if !role.is_empty() {
+            k.roles.members.entry(role.clone()).or_default().push(member.clone());
+        }
+        *k.members.entry((role, member)).or_default() += &format!("{} ", get(&r, "h"));
+    }
     let name = |s: &str, t: &str| format!("{db}.{s}.{t}").to_lowercase();
     let mut hidden = Changed::default();
     for r in ask(c, LOOKS).await.context("reading the catalog")? {
@@ -655,8 +670,12 @@ async fn load(c: &mut Conn, db: &str) -> Result<Known> {
 }
 
 /// Compare the catalog when something may have changed in it.
-async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify) -> Result<Infallible> {
-    let sum = format!("select concat_ws(' ', count(*), sum(h), ({OTHERS})) h from ({LOOKS}) z");
+async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify, idle: Duration) -> Result<Infallible> {
+    let members = format!(
+        "select concat_ws(' ', count(*), sum(hashtextextended(concat_ws(' ', r, m, h), 6))) from ({MEMBERS}) a"
+    );
+    let sum = format!("select concat_ws(' ', count(*), sum(h), ({OTHERS}), ({members})) h from ({LOOKS}) z");
+    let mut looked = Instant::now();
     let mut before = String::new();
     let mut pause = Duration::ZERO;
     loop {
@@ -667,11 +686,13 @@ async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify) -> Resu
             _ = tokio::time::sleep(regular) => {}
         }
         let xids = std::mem::take(&mut *feed.unseen.lock());
-        if xids.is_empty() && !before.is_empty() {
+        // Roles are common to all databases, and what is done to them in another one does not show here.
+        if xids.is_empty() && !before.is_empty() && looked.elapsed() < idle.max(pause) {
             continue;
         }
         wait_visible(c, &xids).await?;
         let start = Instant::now();
+        looked = start;
         let r = ask(c, &sum).await.context("reading the catalog")?;
         let now = r.first().map(|r| get(r, "h").to_string()).unwrap_or_default();
         if now != before {
@@ -683,6 +704,17 @@ async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify) -> Resu
             // Names with dots have more forms than the catalog tells here.
             let odd = tables.iter().any(|t| t.matches('.').count() != 2 + db.matches('.').count());
             let changed = Changed { tables: tables.into_iter().map(|t| (t, false)).collect(), ..Default::default() };
+            let differ =
+                |(k, h): (&(String, String), &String), o: &Known| (o.members.get(k) != Some(h)).then(|| k.1.clone());
+            let mut users: BTreeSet<String> = new.members.iter().filter_map(|x| differ(x, &old)).collect();
+            users.extend(old.members.iter().filter_map(|x| differ(x, &new)));
+            if !users.is_empty() {
+                let mut s = feed.state.lock();
+                s.names.append(&mut old.roles.reach(&users));
+                s.names.append(&mut new.roles.reach(&users));
+                drop(s);
+                wake.notify_one();
+            }
             if !changed.is_empty() || old.others != new.others {
                 let mut names = old.catalog.expand(&changed);
                 names.extend(new.catalog.expand(&changed));

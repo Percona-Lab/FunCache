@@ -2,10 +2,10 @@
 //!
 //! Row contents are skipped. Only the first bytes of each event matter.
 
-use crate::sql;
+use crate::sql::{self, Access};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::Read;
 
@@ -170,15 +170,21 @@ pub struct Changed {
     pub all: bool,
     /// Tables or views were defined anew.
     pub ddl: bool,
+    /// Users and roles that may have lost privileges.
+    pub users: BTreeSet<String>,
+    /// Privileges or members of roles have changed in some way.
+    pub access: bool,
 }
 impl Changed {
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty() && !self.all && !self.ddl
+        self.tables.is_empty() && !self.all && !self.ddl && !self.access
     }
     pub fn merge(&mut self, o: Changed) {
         o.tables.into_iter().for_each(|(t, x)| *self.tables.entry(t).or_default() |= x);
         self.all |= o.all;
         self.ddl |= o.ddl;
+        self.users.extend(o.users);
+        self.access |= o.access;
     }
 }
 
@@ -214,6 +220,8 @@ pub struct Reader {
     in_trx: bool,
     /// Transactions that wait for XA COMMIT.
     prepared: HashMap<String, Changed>,
+    /// The privilege tables were changed directly.
+    privileges: bool,
 }
 
 /// Only for the few events that need it.
@@ -226,6 +234,20 @@ fn le(b: &[u8], at: usize, n: usize) -> Result<u64> {
     Ok(b.iter().rev().fold(0, |v, x| v << 8 | *x as u64))
 }
 
+/// System tables that say who may do what, of MySQL and MariaDB.
+const PRIVILEGES: [&str; 11] = [
+    "user",
+    "db",
+    "tables_priv",
+    "columns_priv",
+    "procs_priv",
+    "proxies_priv",
+    "global_grants",
+    "role_edges",
+    "default_roles",
+    "roles_mapping",
+    "global_priv",
+];
 const SYSTEM: [&str; 4] = ["mysql.", "sys.", "performance_schema.", "information_schema."];
 
 impl Reader {
@@ -241,6 +263,7 @@ impl Reader {
             gtid: Gtid::None,
             in_trx: false,
             prepared: HashMap::new(),
+            privileges: false,
         }
     }
 
@@ -300,7 +323,9 @@ impl Reader {
                 let insert = matches!(kind, 23 | 30 | 166 | 169);
                 match self.names.get(&id) {
                     // System tables also change through GRANT and the like.
-                    Some(n) if SYSTEM.iter().any(|s| n.starts_with(s)) => {}
+                    Some(n) if SYSTEM.iter().any(|s| n.starts_with(s)) => {
+                        self.privileges |= PRIVILEGES.contains(&n.trim_start_matches("mysql."));
+                    }
                     Some(n) => match self.trx.tables.get_mut(n) {
                         Some(x) => *x |= !insert,
                         None => drop(self.trx.tables.insert(n.clone(), !insert)),
@@ -423,6 +448,16 @@ impl Reader {
             }
             self.end(at, out);
         } else {
+            match sql::access(q) {
+                Access::Same => {}
+                Access::More => self.trx.access = true,
+                Access::Less(v) => {
+                    self.trx.access = true;
+                    self.trx.users.extend(v);
+                }
+                Access::Reload if !std::mem::take(&mut self.privileges) => {}
+                Access::Unclear | Access::Reload => (self.trx.all, self.trx.access) = (true, true),
+            }
             match sql::changed_tables(q, db) {
                 Some(v) => {
                     self.trx.ddl |= !v.is_empty();

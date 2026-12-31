@@ -145,6 +145,7 @@ pub use real::Fdb;
 mod real {
     use super::*;
     use crate::config::Quota;
+    use crate::invalidate::USER;
     use crate::policy::{MAX_TTL_MS, QueryRule, TableRule, UserRule};
     use crate::stats::now_ms;
     use anyhow::Context;
@@ -679,7 +680,7 @@ mod real {
         /// A batch of changes: these tables, or `*` for everything. False if another proxy reads the log now.
         ///
         /// Keys: `s/i/v` number of the last batch, `s/i/l/<number>` its tables, `s/i/t/<table>` number of the last
-        /// change, `s/i/p` position in the binary log, `s/i/b` sign of life.
+        /// change, `s/i/u/<user>` the same for a user who lost privileges, and when, `s/i/p` position in the binary log, `s/i/b` sign of life.
         pub async fn announce(&self, tables: &[String], place: Option<&[u8]>, beat: &[u8]) -> Result<bool> {
             let (vkey, lead) = (self.k("s/i/v", b""), self.k("s/i/lead", b""));
             let list = postcard::to_stdvec(tables)?;
@@ -692,9 +693,26 @@ mod real {
                     let seq = tr.get(&vkey, false).await?.map_or(now_ms(), |v| number(&v)) + 1;
                     if tables.iter().any(|t| t == crate::invalidate::ALL) {
                         tr.clear_range(&self.k("s/i/t/", b""), &self.k("s/i/t0", b""));
+                        tr.clear_range(&self.k("s/i/u/", b""), &self.k("s/i/u0", b""));
                     }
+                    let now = now_ms();
+                    let mut users = false;
                     for t in tables {
-                        tr.set(&self.k("s/i/t/", t.as_bytes()), &seq.to_be_bytes());
+                        if let Some(u) = t.strip_prefix(USER) {
+                            users = true;
+                            let v = [seq.to_be_bytes(), now.to_be_bytes()].concat();
+                            tr.set(&self.k("s/i/u/", u.as_bytes()), &v);
+                        } else {
+                            tr.set(&self.k("s/i/t/", t.as_bytes()), &seq.to_be_bytes());
+                        }
+                    }
+                    // Many accounts exist for an hour only.
+                    if users && seq.is_multiple_of(16) {
+                        for (k, v) in self.range(&tr, self.k("s/i/u/", b""), self.k("s/i/u0", b""), 0).await? {
+                            if v.get(8..).map_or(0, number) + MAX_TTL_MS < now {
+                                tr.clear(&k);
+                            }
+                        }
                     }
                     tr.set(&self.k("s/i/l/", &seq.to_be_bytes()), &list);
                     let old = (seq - LOG.min(seq)).to_be_bytes();
@@ -728,6 +746,11 @@ mod real {
                     let rows = self.range(&tr, base.clone(), self.k("s/i/t0", b""), 0).await?;
                     let name = |k: &[u8]| String::from_utf8_lossy(&k[base.len()..]).into_owned();
                     marks = rows.iter().map(|(k, v)| (number(v), vec![name(k)])).collect();
+                    let users = self.range(&tr, self.k("s/i/u/", b""), self.k("s/i/u0", b""), 0).await?;
+                    let one = |(k, v): &(Vec<u8>, Vec<u8>)| {
+                        (number(&v[..8.min(v.len())]), vec![format!("{USER}{}", name(k))])
+                    };
+                    marks.extend(users.iter().map(one));
                 }
                 let w = tr.watch(&vkey);
                 let w: Changed = Box::pin(async move {

@@ -237,6 +237,28 @@ def row_security(X):
         a.execute("delete from acl where who = 'x'"); w.ends(ROWS, "a table read by a policy"); a.execute("drop policy p on sec"); w.ends(DDL, "drop policy")
 
 
+@quiet
+def lost_membership(X):
+    """Results end for members who lose a role, and for nobody else."""
+    with admin() as a:
+        a.execute(f"create table rt(a int); insert into rt values (1); revoke all on rt from public; create role grp; create role sub in role grp; grant select on rt to grp, app")
+        for n, r in (("pa", "grp"), ("pb", "sub"), ("pc", "grp")): a.execute(f"create role {n} login password '{PW}' in role {r}")
+        time.sleep(2.5); q = "/* sqlcache: ttl=1h, prefetch=off */ select gen_random_uuid()::text from rt"
+        C = {n: X.connect(n) for n in ("pa", "pb", "pc", "app")}
+        def settled():
+            v = {n: one(c, q) for n, c in C.items()}; time.sleep(0.3); return v == {n: one(c, q) for n, c in C.items()} and v
+        old = wait(settled, 8, "not cached")
+        def lose(sql, who, on=a):
+            on.execute(sql)
+            def refused():
+                try: one(C[who], q)
+                except psycopg.errors.InsufficientPrivilege: return True
+            wait(refused, DDL, sql); del C[who]; eq = {n: one(c, q) for n, c in C.items()}; assert eq == {n: old[n] for n in C}, sql
+        lose("revoke grp from pa", "pa"); lose("revoke grp from sub", "pb")
+        for i in range(3): a.execute(f"create role tmp{i} login in role grp"); a.execute(f"drop role tmp{i}")
+        time.sleep(2); assert {n: one(c, q) for n, c in C.items()} == {n: old[n] for n in C}, "roles that come and go end nothing"
+
+
 @test
 def not_in_the_wal(X):
     """Tables whose changes nobody hears of: results live for fallback_ttl."""

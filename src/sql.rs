@@ -850,6 +850,80 @@ pub fn tables_of(q: &str, db: &str) -> Option<Vec<String>> {
     (!unknown && !sc.broken).then(|| t.iter().map(|t| crate::policy::qualify(t, db)).collect())
 }
 
+/// What a statement from the binary log does to privileges.
+#[derive(Debug, PartialEq)]
+pub enum Access {
+    /// Nothing.
+    Same,
+    /// Nobody can do less than before, but roles may have other members now.
+    More,
+    /// These accounts, users or roles, may have lost something.
+    Less(Vec<String>),
+    /// It is not clear who has lost something.
+    Unclear,
+    /// What was written to the privilege tables directly counts from now on.
+    Reload,
+}
+
+pub fn access(sql: &[u8]) -> Access {
+    let head = String::from_utf8_lossy(&sql[..sql.len().min(200)]).to_lowercase();
+    if !["grant", "revoke", "user", "role", "privileges"].iter().any(|w| head.contains(w)) {
+        return Access::Same;
+    }
+    let sc = scan(sql, false);
+    let toks = &sc.toks[..];
+    let w = |i: usize| toks.get(i).filter(|t| t.t == T::Word).map(|t| lower(sql, t)).unwrap_or_default();
+    let last = |x: &str| toks.iter().rposition(|t| t.t == T::Word && word_eq(sql, t, x));
+    // Names of accounts from here on. What follows a name does not matter, up to the next comma.
+    let names = |from: Option<usize>, more: &str| {
+        let Some(from) = from.filter(|_| !sc.broken) else { return Access::Unclear };
+        let (mut out, mut expect) = (vec![], true);
+        for t in &toks[from.min(toks.len())..] {
+            let word = t.t == T::Word;
+            if t.t == T::P(b',') || word && !more.is_empty() && word_eq(sql, t, more) {
+                expect = true;
+            } else if std::mem::take(&mut expect) {
+                let raw = String::from_utf8_lossy(t.text(sql)).into_owned();
+                let name = match t.t {
+                    T::Word if ["current_user", "current_role", "public"].iter().any(|x| word_eq(sql, t, x)) => None,
+                    T::Word => Some(raw),
+                    T::Ident => Some(original(sql, t)),
+                    T::Str | T::DStr if raw.len() > 2 && !raw.contains('\\') => {
+                        let q = &raw[..1];
+                        Some(raw[1..raw.len() - 1].replace(&q.repeat(2), q))
+                    }
+                    _ => None,
+                };
+                match name {
+                    Some(n) => out.push(n),
+                    None => return Access::Unclear,
+                }
+            }
+        }
+        if out.is_empty() { Access::Unclear } else { Access::Less(out) }
+    };
+    let skip = |mut i: usize| {
+        while matches!(w(i).as_str(), "if" | "exists") {
+            i += 1;
+        }
+        Some(i)
+    };
+    let account = |i: usize| matches!(w(i).as_str(), "user" | "role");
+    match w(0).as_str() {
+        "grant" => Access::More,
+        "revoke" => names(last("from").map(|i| i + 1), ""),
+        "flush" if last("privileges").is_some() => Access::Reload,
+        "drop" if account(1) => names(skip(2), ""),
+        "create" if account(1) => Access::More,
+        "create" if w(1) == "or" && account(3) => names(skip(4), ""),
+        "rename" if w(1) == "user" => names(Some(2), "to"),
+        // New sessions start with other roles.
+        "alter" if w(1) == "user" && last("default").is_some() && last("role").is_some() => names(skip(2), ""),
+        "set" if w(1) == "default" && w(2) == "role" => names(last("to").or(last("for")).map(|i| i + 1), ""),
+        _ => Access::Same,
+    }
+}
+
 /// The tables whose content, or meaning, a statement from the binary log changes. None = could be any.
 pub fn changed_tables(sql: &[u8], db: &str) -> Option<Vec<String>> {
     let sc = scan(sql, false);
@@ -1211,6 +1285,37 @@ mod tests {
             ("# Dummy event replacing event type 160", ""),
         ] {
             assert_eq!(v(q), want, "{q}");
+        }
+    }
+
+    #[test]
+    fn privileges_in_the_binary_log() {
+        let less = |v: &[&str]| Access::Less(v.iter().map(|s| s.to_string()).collect());
+        for (q, want) in [
+            ("GRANT SELECT ON *.* TO `a`@`%`", Access::More),
+            ("CREATE USER 'a'@'%' IDENTIFIED WITH 'x' AS 'from'", Access::More),
+            ("REVOKE SELECT ON `d`.`from` FROM `a`@`%`", less(&["a"])),
+            (
+                "revoke select (a, b), insert on t from a@localhost, 'B b'@'10.%' ignore unknown user",
+                less(&["a", "B b"]),
+            ),
+            ("REVOKE IF EXISTS `r`@`%` FROM `a`@`%`,`b`@`%`", less(&["a", "b"])),
+            ("revoke all on *.* from current_user()", Access::Unclear),
+            ("revoke select on d.* from public", Access::Unclear),
+            ("revoke select on d.* from ''@'%'", Access::Unclear),
+            ("DROP USER IF EXISTS 'it''s'@'%', b", less(&["it's", "b"])),
+            ("drop role r", less(&["r"])),
+            ("create or replace user a@h identified by 'x', b", less(&["a", "b"])),
+            ("rename user a to b, 'c'@'h' to d", less(&["a", "b", "c", "d"])),
+            ("SET DEFAULT ROLE `r`@`%` TO `a`@`%`, b", less(&["a", "b"])),
+            ("set default role none for a", less(&["a"])),
+            ("alter user a@h default role r, s", less(&["a", "s"])),
+            ("ALTER USER 'a'@'%' ACCOUNT LOCK", Access::Same),
+            ("FLUSH PRIVILEGES", Access::Reload),
+            ("create view user as select 1", Access::Same),
+            ("insert into role values (1)", Access::Same),
+        ] {
+            assert_eq!(access(q.as_bytes()), want, "{q}");
         }
     }
 

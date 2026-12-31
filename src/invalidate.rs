@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+/// Before the name of a user, in place of a table: the user may have lost privileges.
+pub const USER: &str = "\u{1}user:";
 /// In place of a table: everything.
 pub const ALL: &str = "*";
 /// Without a sign that all changes are known for this long, results are trusted for `fallback_ttl` only.
@@ -92,6 +94,15 @@ pub enum Old {
     Changed(u64, Option<usize>),
     /// Older than `fallback_ttl` while changes are not known.
     Unconfirmed,
+    /// The user may not be allowed to see it any more.
+    Revoked,
+}
+
+/// What was known of a user's privileges at the login of a session. Sessions of the same period have the same.
+#[derive(Clone, Copy, Default)]
+pub struct Joined {
+    pub pos: u64,
+    pub period: u64,
 }
 
 /// The changes of one server group.
@@ -104,6 +115,13 @@ pub struct Changes {
     seq: AtomicU64,
     all: AtomicU64,
     tables: DashMap<String, Mark>,
+    /// Users that may have lost privileges: with which number, and when.
+    users: DashMap<String, (u64, u64)>,
+    any_user: AtomicBool,
+    /// Counts the times that somebody may have lost privileges.
+    lost: AtomicU64,
+    /// The latest number that was removed from `users`.
+    forgotten: AtomicU64,
     /// When the numbers were reached.
     times: Mutex<VecDeque<(u64, u64)>>,
     working: AtomicBool,
@@ -125,6 +143,10 @@ impl Changes {
             seq: AtomicU64::new(0),
             all: AtomicU64::new(0),
             tables: Default::default(),
+            users: Default::default(),
+            any_user: AtomicBool::new(false),
+            lost: AtomicU64::new(0),
+            forgotten: AtomicU64::new(0),
             times: Default::default(),
             working: AtomicBool::new(false),
             confirmed: Default::default(),
@@ -147,19 +169,22 @@ impl Changes {
     }
 
     /// Does a result still show the data as it is, or as old as is accepted?
-    pub fn check(&self, s: &Stored, tables: &[String], mins: &Mins) -> Result<(), Old> {
+    pub fn check(&self, s: &Stored, user: &str, tables: &[String], mins: &Mins) -> Result<(), Old> {
         if !self.on {
             return Ok(());
         }
+        self.allowed(user, s.pos)?;
         let age = now_ms().saturating_sub(s.created);
         self.changed(s.pos, age, tables, mins)?;
         self.confirmed(age, tables, mins)
     }
     /// The same for a result in local memory, which remembers what has been checked.
-    pub fn check_entry(&self, e: &Entry, tables: &[String], mins: &Mins) -> Result<(), Old> {
+    pub fn check_entry(&self, e: &Entry, user: &str, tables: &[String], mins: &Mins) -> Result<(), Old> {
         if !self.on {
             return Ok(());
         }
+        // Not remembered: others may share the result.
+        self.allowed(user, e.s.pos)?;
         let seq = self.seq.load(Acquire);
         let done = e.checked.load(Relaxed) >= seq;
         if done && self.follows(tables, mins) {
@@ -178,6 +203,24 @@ impl Changes {
     /// Is there any change that will count sooner or later?
     pub fn any(&self, s: &Stored, tables: &[String], mins: &Mins) -> bool {
         self.on && self.changed(s.pos, u64::MAX, tables, mins).is_err()
+    }
+    /// Has the user kept all privileges since? Otherwise the server has to decide again.
+    pub fn allowed(&self, user: &str, pos: u64) -> Result<(), Old> {
+        let lost = self.any_user.load(Acquire) && self.users.get(user).is_some_and(|u| u.0 > pos);
+        if lost { Err(Old::Revoked) } else { Ok(()) }
+    }
+    pub fn lost(&self) -> u64 {
+        self.lost.load(Acquire)
+    }
+    /// Before a login.
+    pub fn joining(&self, user: &str) -> Joined {
+        let mark = self.users.get(user).map_or(0, |u| u.0);
+        Joined { pos: self.seq(), period: mark.max(self.forgotten.load(Relaxed)) }
+    }
+    /// May a session have privileges that the user has lost since the login? MySQL reads the global ones only then, and
+    /// MariaDB lets a session keep the role that it uses.
+    pub fn outdated(&self, user: &str, j: &Joined) -> bool {
+        self.users.get(user).map_or(self.forgotten.load(Relaxed), |u| u.0) > j.pos
     }
 
     /// Are all changes of these tables known? They are all in the same database, unless it is MySQL.
@@ -218,6 +261,23 @@ impl Changes {
         let now = now_ms();
         for (seq, tables) in &news.marks {
             for t in tables {
+                if let Some(u) = t.strip_prefix(USER) {
+                    // Results do not live longer. There can be many accounts that exist for an hour only.
+                    if self.users.len() >= 1_000 && self.users.len().is_power_of_two() {
+                        self.users.retain(|_, x| {
+                            let keep = x.1 + crate::policy::MAX_TTL_MS > now;
+                            if !keep {
+                                self.forgotten.fetch_max(x.0, Relaxed);
+                            }
+                            keep
+                        });
+                    }
+                    let mut x = self.users.entry(u.into()).or_default();
+                    *x = (x.0.max(*seq), now);
+                    self.any_user.store(true, Release);
+                    self.lost.fetch_add(1, Release);
+                    continue;
+                }
                 self.stats.trace.changed(t, false);
                 if t == ALL || self.tables.len() >= MAX_TABLES && !self.tables.contains_key(t) {
                     self.all.fetch_max(*seq, Relaxed);
@@ -309,6 +369,16 @@ fn learn(app: &App, news: News) {
     // Before the numbers count: queries from then on must not use old knowledge.
     if b.is_some_and(|b| (&b.node, b.definitions) != (&old.node, old.definitions)) {
         app.functions.forget();
+    }
+    for u in news.marks.iter().flat_map(|m| &m.1).filter_map(|t| t.strip_prefix(USER)) {
+        tracing::debug!("{}: user {u} may have lost privileges: cached results end", app.cfg.cluster);
+        if let Some(g) = app.policy.load().group(u) {
+            tracing::warn!(
+                "{}: user {u} may have lost privileges, but shares results with the group {g}. If its members do not have \
+                 the same privileges any more, change the rule",
+                app.cfg.cluster
+            );
+        }
     }
     app.changes.apply(news);
 }
@@ -478,6 +548,7 @@ impl Announcer {
         let kind = Kind::find(&mut side, &server).await?;
         let (now, end) = kind.position(&mut side).await?;
         let mut catalog = Catalog::load(&mut side).await?;
+        let mut roles = Roles::load(&mut side).await;
         self.beat.unknown_views = catalog.blind.len() as u64;
         self.beat.server = server.address.clone();
 
@@ -544,6 +615,12 @@ impl Announcer {
                     catalog = Catalog::load(&mut side).await?;
                     self.beat.unknown_views = catalog.blind.len() as u64;
                     names.extend(catalog.expand(&batch.changed));
+                }
+                if batch.changed.access {
+                    // Who was a member before, and who is one now.
+                    names.extend(roles.reach(&batch.changed.users));
+                    roles = Roles::load(&mut side).await;
+                    names.extend(roles.reach(&batch.changed.users));
                 }
                 let names: Vec<_> = names.into_iter().collect();
                 if again.is_empty() && kind.margins.is_empty() {
@@ -790,6 +867,53 @@ impl Kind {
     }
 }
 
+/// Who else is concerned when a role loses privileges.
+#[derive(Default)]
+pub struct Roles {
+    /// Role -> its members, users and other roles.
+    pub members: HashMap<String, Vec<String>>,
+    /// Others can act as these without being listed.
+    open: BTreeSet<String>,
+}
+
+impl Roles {
+    async fn load(c: &mut BackConn) -> Self {
+        let mut out = Roles::default();
+        let q =
+            ["select from_user r, to_user m from mysql.role_edges", "select Role r, User m from mysql.roles_mapping"];
+        for q in q {
+            for r in ask(c, q).await.unwrap_or_default() {
+                out.members.entry(get(&r, "r")).or_default().push(get(&r, "m"));
+            }
+        }
+        // Accounts that others log in as, for example through groups of an operating system.
+        for r in ask(c, "select distinct Proxied_user u from mysql.proxies_priv").await.unwrap_or_default() {
+            out.open.insert(get(&r, "u"));
+        }
+        // Roles that everybody has: `a`@`%`,b
+        for r in ask(c, "select @@global.mandatory_roles u").await.unwrap_or_default() {
+            let name = |s: &str| s.split('@').next().unwrap_or("").trim_matches([' ', '`', '\'', '"']).to_string();
+            out.open.extend(get(&r, "u").split(',').map(name));
+        }
+        out.open.remove("");
+        out
+    }
+    /// The marks for these accounts and all that have their privileges.
+    pub fn reach(&self, users: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<&String> = users.iter().collect();
+        while let Some(u) = todo.pop() {
+            if self.open.contains(u) {
+                return [ALL.to_string()].into();
+            }
+            if seen.insert(u) {
+                todo.extend(self.members.get(u).into_iter().flatten());
+            }
+        }
+        seen.into_iter().map(|u| format!("{USER}{u}")).collect()
+    }
+}
+
 /// How changes reach further than the table that is named in the log.
 #[derive(Default)]
 pub struct Catalog {
@@ -888,27 +1012,27 @@ mod tests {
         c.working.store(true, Relaxed);
         c.apply(news(1, &["d.a"]));
         c.apply(news(2, &["d.c"]));
-        assert_eq!(c.check(&stored(now, 1), &t, &mins(&[0, 0], false)), Ok(()));
-        assert!(matches!(c.check(&stored(now, 0), &t, &mins(&[0, 0], false)), Err(Old::Changed(_, Some(0)))));
+        assert_eq!(c.check(&stored(now, 1), "u", &t, &mins(&[0, 0], false)), Ok(()));
+        assert!(matches!(c.check(&stored(now, 0), "u", &t, &mins(&[0, 0], false)), Err(Old::Changed(_, Some(0)))));
         // Nobody knows what it reads.
-        assert!(matches!(c.check(&stored(now, 1), &t, &mins(&[0, 0], true)), Err(Old::Changed(_, None))));
-        assert_eq!(c.check(&stored(now, 2), &t, &mins(&[0, 0], true)), Ok(()));
+        assert!(matches!(c.check(&stored(now, 1), "u", &t, &mins(&[0, 0], true)), Err(Old::Changed(_, None))));
+        assert_eq!(c.check(&stored(now, 2), "u", &t, &mins(&[0, 0], true)), Ok(()));
         // Young enough, for this table only.
         let s = stored(now - 3_000, 0);
-        assert_eq!(c.check(&s, &t, &mins(&[60_000, 0], false)), Ok(()));
+        assert_eq!(c.check(&s, "u", &t, &mins(&[60_000, 0], false)), Ok(()));
         assert!(c.any(&s, &t, &mins(&[60_000, 0], false)));
-        assert!(c.check(&s, &t, &mins(&[1_000, 0], false)).is_err());
+        assert!(c.check(&s, "u", &t, &mins(&[1_000, 0], false)).is_err());
         c.apply(news(3, &["d.b"]));
-        assert!(matches!(c.check(&s, &t, &mins(&[60_000, 0], false)), Err(Old::Changed(_, Some(1)))));
+        assert!(matches!(c.check(&s, "u", &t, &mins(&[60_000, 0], false)), Err(Old::Changed(_, Some(1)))));
         c.apply(news(4, &[ALL]));
-        assert!(matches!(c.check(&stored(now - 9, 3), &t, &mins(&[0, 0], false)), Err(Old::Changed(_, None))));
-        assert_eq!(c.check(&stored(now, 4), &t, &mins(&[0, 0], false)), Ok(()));
+        assert!(matches!(c.check(&stored(now - 9, 3), "u", &t, &mins(&[0, 0], false)), Err(Old::Changed(_, None))));
+        assert_eq!(c.check(&stored(now, 4), "u", &t, &mins(&[0, 0], false)), Ok(()));
         // Changes are not known any more.
         c.working.store(false, Relaxed);
-        assert_eq!(c.check(&stored(now, 4), &t, &mins(&[0, 0], false)), Ok(()));
+        assert_eq!(c.check(&stored(now, 4), "u", &t, &mins(&[0, 0], false)), Ok(()));
         let s = stored(now - 20_000, 4);
-        assert_eq!(c.check(&s, &t, &mins(&[0, 0], false)), Err(Old::Unconfirmed));
-        assert_eq!(c.check(&s, &t, &mins(&[60_000, 60_000], false)), Ok(()));
+        assert_eq!(c.check(&s, "u", &t, &mins(&[0, 0], false)), Err(Old::Unconfirmed));
+        assert_eq!(c.check(&s, "u", &t, &mins(&[60_000, 60_000], false)), Ok(()));
     }
 
     #[test]
@@ -923,6 +1047,32 @@ mod tests {
         (1..=50).for_each(|n| c.apply(news(n, &["d.a"])));
         assert_eq!((c.position(now_ms() + 1, 1), c.position(now_ms() - 1_000, 1)), (50, 0));
         assert!(c.times.lock().len() < 10);
+    }
+
+    #[test]
+    fn lost_privileges() {
+        let c = changes();
+        let me = |c: &Changes, u: &str, pos| c.check(&stored(now_ms(), pos), u, &["d.a".into()], &mins(&[0], false));
+        c.apply(news(5, &["d.b"]));
+        assert_eq!(me(&c, "a", 4), Ok(()));
+        let mark = |u: &str| format!("{USER}{u}");
+        c.apply(news(6, &[&mark("a")]));
+        assert_eq!((me(&c, "a", 5), me(&c, "A", 5), me(&c, "a", 6)), (Err(Old::Revoked), Ok(()), Ok(())));
+        assert!(c.tables.iter().all(|t| !t.key().contains("user:")));
+        // Sessions from before may still have them; those from before the first loss are another period.
+        let (first, second) = (Joined { pos: 5, period: 0 }, c.joining("a"));
+        assert_eq!((c.outdated("a", &first), c.outdated("A", &first), c.outdated("a", &second)), (true, false, false));
+        c.apply(news(8, &[&mark("a")]));
+        assert!(c.outdated("a", &second) && !c.outdated("a", &c.joining("a")) && c.lost() == 2);
+        assert_eq!((second.period, c.joining("a").period), (6, 8));
+        // Members of roles, also of roles in roles, and in a circle.
+        let of = |r: &str, m: &[&str]| (r.to_string(), m.iter().map(|m| m.to_string()).collect::<Vec<_>>());
+        let mut r = Roles { members: [of("r", &["a", "s"]), of("s", &["b", "r"])].into(), ..Default::default() };
+        let reach = |r: &Roles, u: &str| r.reach(&[u.to_string()].into()).into_iter().collect::<Vec<_>>();
+        assert_eq!(reach(&r, "r"), ["a", "b", "r", "s"].map(mark));
+        assert_eq!(reach(&r, "a"), ["a"].map(mark));
+        r.open.insert("s".into());
+        assert_eq!((reach(&r, "r"), reach(&r, "a")), (vec![ALL.to_string()], vec![mark("a")]));
     }
 
     #[test]

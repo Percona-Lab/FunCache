@@ -139,6 +139,20 @@ It can be set at every place where a TTL can. The first one that is set counts:
 **Which queries need one?** `funcache report` lists them under *Data changes often*, with a command to copy. `funcache changes` shows how old the results were when a
 change ended them: if most were younger than 1 s, the cache helps little for these tables without a minimum TTL.
 
+## Revoked privileges
+
+`REVOKE`, `DROP USER`, `DROP ROLE` and the like are in the log as well. The cached results of the users concerned end as soon as FunCache reads them, and
+their next query goes to the server, which decides. Other users keep their results. There is nothing to switch on.
+
+- **Roles**: when a role loses something, this counts for all its members, also through other roles.
+- **Refreshes** stop for results from before. The [account for refreshes](../README.md#prefetching) may see more than the user does.
+- **Open sessions.** The server lets a session keep some privileges until it ends: MySQL reads the global ones only at login, and MariaDB leaves a role active that
+  the session uses. Such a session still gets its answers, as it would without FunCache, but new sessions of the user do not get results from it.
+- **Users in a group** get each other's results without a question to the server. If one of them loses privileges, FunCache writes a warning to its log. Change the rule then.
+- **Not noticed** are changes made with `sql_log_bin = 0` or directly on another server than the primary, and a new value of `mandatory_roles`. These take effect when results
+  expire. `funcache flush --all` ends all results at once.
+- After `FLUSH PRIVILEGES`, all results of the server group end, because the privilege tables may have been changed by hand.
+
 ## What can still be out of date
 
 - **A moment after each change.** The log has to arrive and be read. In our tests this took [about 10 ms](#what-it-costs), more over a slower network. A client that must see a change

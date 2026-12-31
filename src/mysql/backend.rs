@@ -5,6 +5,7 @@ use super::packed::Method;
 use super::wire::{Conn, Expect, Io, Refused, Scanner, cap, frame, get_lenenc, get_nul, parse_error};
 use crate::cache::{Cmd, Spec};
 use crate::config::{self, BackendTls};
+use crate::invalidate::Joined;
 use crate::net::{self, Peer, Sock};
 use crate::topology::{Busy, Opened, Server, Topology};
 use anyhow::{Context, Result, anyhow, bail};
@@ -53,6 +54,10 @@ pub struct BackConn {
     pub server: Arc<Server>,
     /// The longest run time that we have set for this session, in ms. 0 = what the client or the server has set.
     pub limit_ms: u64,
+    /// Does not report the current database. See `only_changes`.
+    pub quiet: bool,
+    /// When the server has read the privileges of the user.
+    pub joined: Joined,
     /// The client that the server knows about, with the PROXY protocol.
     from: Option<IpAddr>,
     /// To be used once the login is complete.
@@ -251,6 +256,8 @@ impl Backend {
                 user: l.user,
                 server: s.clone(),
                 limit_ms: 0,
+                quiet: false,
+                joined: Joined::default(),
                 pack: pack.map(|m| m.method(self.cfg.compression_level)),
                 from: client.0.map(|a| a.ip()),
                 _open: Opened::new(s),
@@ -275,7 +282,7 @@ impl Backend {
                 };
                 if let Ok(r) = r.await {
                     b.user = l.user;
-                    b.limit_ms = 0;
+                    (b.limit_ms, b.quiet) = (0, false);
                     return Ok((b, r, true));
                 }
             }
@@ -316,13 +323,15 @@ impl Backend {
     }
 
     /// A pooled connection already authenticated as this user.
-    pub fn take_for(&self, user: &str, caps: u32) -> Option<BackConn> {
+    pub fn take_for(&self, user: &str, caps: u32, ok: impl Fn(&BackConn) -> bool) -> Option<BackConn> {
         // With the PROXY protocol, the same name can be different accounts, depending on the client's address.
         if self.cfg.proxy_protocol {
             return None;
         }
         let primary = self.servers.now().primary.clone()?;
-        self.take(|b| b.user == user && Arc::ptr_eq(&b.server, &primary) && b.caps & cap::IN_KEY == caps & cap::IN_KEY)
+        self.take(|b| {
+            b.user == user && Arc::ptr_eq(&b.server, &primary) && b.caps & cap::IN_KEY == caps & cap::IN_KEY && ok(b)
+        })
     }
 
     pub async fn login(&self, s: &Arc<Server>, user: &str, pw: &str, caps: u32) -> Result<BackConn> {
@@ -346,6 +355,15 @@ impl BackConn {
         if let Some(m) = self.pack.take() {
             self.c.compress(m);
         }
+    }
+    /// MariaDB marks every query that reads a view of another database as if the current database had changed, and only
+    /// newer clients are told what the mark is for. Without the report on the database, the mark means a real change.
+    pub async fn only_changes(&mut self) -> Result<()> {
+        if !std::mem::replace(&mut self.quiet, true) {
+            let f = frame(0, b"\x03SET SESSION session_track_schema=OFF");
+            exchange(&mut self.c, None, &f, Expect::Result, self.caps, Want::default()).await?;
+        }
+        Ok(())
     }
     /// Let the server end queries that run longer than `ms`; 0 = as the client has it. If the client wants a shorter
     /// time itself, that stays. Its own value is kept in a user variable, so this takes one round trip.
@@ -395,7 +413,7 @@ pub async fn reset(b: &mut BackConn) -> Result<()> {
         tokio::time::timeout(t, exchange(&mut b.c, None, &frame(0, &[0x1f]), Expect::Result, b.caps, Want::default()))
             .await??;
     anyhow::ensure!(e.error.is_none(), "connection reset refused");
-    b.limit_ms = 0;
+    (b.limit_ms, b.quiet) = (0, false);
     Ok(())
 }
 
@@ -454,6 +472,8 @@ pub struct Exec {
     pub behind_ms: u64,
     /// The client went away; the response was still read to the end for others.
     pub client_lost: bool,
+    /// The server says that the session has changed, but not how.
+    pub unexplained: bool,
 }
 
 /// Send a command to the server and pass the response to the client while it arrives.
@@ -574,6 +594,7 @@ pub async fn exchange(
         us,
         behind_ms: 0,
         client_lost: lost,
+        unexplained: sc.unexplained,
     })
 }
 
@@ -631,6 +652,9 @@ pub async fn rows(b: &mut BackConn, sql: &str) -> Result<Vec<HashMap<String, Opt
 /// Execute a cached query again on a connection whose session state already fits.
 pub async fn rerun(b: &mut BackConn, spec: &Spec, max: usize) -> Result<Exec> {
     let want = || Want { keep: max, hash: true, too_large: None };
+    if spec.digest.unexplained.load(Relaxed) {
+        b.only_changes().await?;
+    }
     match &spec.cmd {
         Cmd::Query(q) => {
             let mut p = BytesMut::with_capacity(q.len() + 1);

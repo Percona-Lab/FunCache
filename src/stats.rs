@@ -415,6 +415,8 @@ pub struct Digest {
     pub last_seen: AtomicU64,
     /// How many results in a row could not be stored: too large, or with warnings.
     pub not_cacheable: AtomicU32,
+    /// The server said that the session has changed, but not how.
+    pub unexplained: AtomicBool,
     /// The TTL of the last cacheable call; 0 = never cacheable so far.
     pub ttl_ms: AtomicU64,
     /// How long it runs on the database lately, in microseconds.
@@ -484,6 +486,7 @@ impl Digest {
             last_no: Mutex::new(None),
             last_seen: AtomicU64::new(now_ms()),
             not_cacheable: AtomicU32::new(0),
+            unexplained: AtomicBool::new(false),
             ttl_ms: AtomicU64::new(0),
             run_us: Avg::default(),
             found: Avg::starting_at(1.0),

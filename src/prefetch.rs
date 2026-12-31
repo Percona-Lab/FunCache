@@ -4,7 +4,7 @@ use crate::app::{Acquired, App, Job, Msg};
 use crate::cache::{Entry, Join, Key, Outcome, Spec, Stored};
 use crate::config::Compress;
 use crate::limiter::Work;
-use crate::mysql::backend::{Exec, replay, rerun, reset};
+use crate::mysql::backend::{BackConn, Exec, replay, rerun, reset};
 use crate::mysql::wire::status;
 use crate::stats::{add, inc, now_ms};
 use crate::trace::Event;
@@ -148,7 +148,8 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     let Ok(grant) = policy.decide(&spec.ctx.user, &spec.reads, &spec.digest, spec.directive) else {
         return Next::LetExpire;
     };
-    if grant.prefetch == Some(false) || e.flushed(&policy) {
+    // After losing privileges, the user has to ask the server: our account may see more.
+    if grant.prefetch == Some(false) || e.flushed(&policy) || app.changes.allowed(&spec.ctx.user, e.s.pos).is_err() {
         return Next::LetExpire;
     }
     // Units are short: leave them to queries that someone waits for.
@@ -161,7 +162,8 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
     let Join::Leader(flight) = local.flights.join(e.key, app.cfg.cache.max_same_query) else {
         return Next::LetExpire;
     };
-    let good = |s: &Stored| s.created > e.s.created && app.changes.check(s, &spec.tables, &spec.mins).is_ok();
+    let good =
+        |s: &Stored| s.created > e.s.created && app.changes.check(s, &spec.ctx.user, &spec.tables, &spec.mins).is_ok();
     let lease = match app.acquire(e.key, &spec.digest, good, grant.ttl_ms, None).await {
         Acquired::Hit(s) => {
             inc(&app.reg.t().refresh_shared);
@@ -268,7 +270,9 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, last_us: u64) -> Result<Optio
             app.dedicated.put(spec.ctx.caps, b, spec.ctx.id);
             return Ok(Some(x));
         }
-        if let Some(mut b) = app.backend.take_for(&spec.ctx.user, spec.ctx.caps) {
+        let user = &spec.ctx.user;
+        let current = |b: &BackConn| !app.changes.outdated(user, &b.joined);
+        if let Some(mut b) = app.backend.take_for(user, spec.ctx.caps, current) {
             replay(&mut b, spec).await?;
             b.limit_time(limit).await?;
             let x = rerun(&mut b, spec, max).await?;

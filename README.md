@@ -139,7 +139,8 @@ on `admin.listen`.
   the TTL, or until the change arrives if FunCache [follows the changes](docs/invalidation.md). Writes made by triggers, or through a view to its
   base tables, are not recognized as the session's own.
 - Every user has a private cache. Users in the same `--group` share results, so give a group only to users with the
-  same privileges: **the server is not asked again on a hit**. Revoked privileges take effect when results expire.
+  same privileges: **the server is not asked again on a hit**. Revoked privileges take effect when results expire, or at once if FunCache
+  [follows the changes](docs/invalidation.md#revoked-privileges).
 - Sessions with different settings (time zone, character set, SQL mode, ...) do not share results. After `CALL` or
   `EXECUTE` a session is not served from the cache until it is reset, since these can change anything.
 - With `autocommit=0`, the server starts a transaction, and its consistent snapshot, with the first statement that it gets. An answer from the

@@ -485,6 +485,19 @@ def users_are_separate(P):
 # ---------------------------------------------------------------- session state
 
 @test("local")
+def view_of_another_database(P):
+    # MariaDB reports the current database after every query that reads one, as if it had changed.
+    v = table("elsewhere")
+    for db in (None, "information_schema"):
+        c = P.connect(db=db)
+        s = f"/* sqlcache: ttl=5m */ select u from {DB}.{v}"
+        one(c, s); a = one(c, s)  # the first time, FunCache learns that it has to ask better
+        eq(one(c, s), a, f"cached with database {db}")
+        eq(one(P.connect(db=db), s), a, "for others, too")
+        eq(one(P.connect(db=db, client_flag=1 << 23), s), a, "and clients that follow their session")
+
+
+@test("local")
 def session_state(P):
     v = table("st")
     s = f"/* sqlcache: ttl=30s */ select u, @@time_zone is not null from {v}".replace(", @@time_zone is not null", "")
@@ -2221,6 +2234,7 @@ CONFIGS = {
     **{k: PLAIN + FD for k in ("rates1", "rates2")},
     **{k: 'cluster = "load"\n' + PLAIN + FD + 'exchange_interval = "200ms"\n' for k in ("load1", "load2")},
     "inv": 'cluster = "inv"\n' + PLAIN + INV + '[backend]\ncompression = ["zstd", "zlib"]\n', "invfast": PLAIN + INV,
+    "invpre": PLAIN + INV + '[prefetch]\nuser = "prefetcher"\npassword = "prefetcher-pw"\n',
     "invbad": PLAIN + INV.replace("binlog", "nobinlog") + 'fallback_ttl = "1s"\n',
     # It compares the results of both, so only one may run a query.
     **{k: 'cluster = "inv12"\n' + PLAIN + FD + 'lock_first = 0.0\n' + INV for k in ("inv1", "inv2")},
@@ -2458,6 +2472,65 @@ def database_trial(P):
     until(lambda: L.now()["limits"]["seconds_per_second"] == 1 and not L.now()["limits"]["trial"], "set by an assistant", 5)
     code, err = P.ctl("set", "quota", "--user", L.u, "--database-time", "much", ok=False)
     assert code and "not possible" in err, err
+
+
+@test("invpre", "inv3", "inv4")
+def revoked_privileges(P, A, B):
+    """Who loses privileges is not answered from the cache any more, also not from refreshes. Others are not affected."""
+    r = direct(db=DB); v = table("revo"); names = ("rv_a", "rv_b", "rv_c", "rv_d", "rv_e")
+    for x in q(r, "select user from mysql.user where user like 'rv\\_%'"): q(r, f"drop {'role' if x[0][3:] in ('r', 's') else 'user'} {x[0]}")
+    for n in names: user(n); q(r, f"revoke all on {DB}.* from {n}@'%'")
+    for x in ("rv_r", "rv_s"): q(r, f"create role {x}")
+    q(r, f"grant select on {DB}.{v} to rv_r")
+    for n in ("rv_a", "rv_b"): q(r, f"grant select on {DB}.{v} to {n}@'%'")
+    q(r, "grant rv_r to rv_c@'%'"); q(r, "grant rv_r to rv_s"); q(r, "grant rv_s to rv_d@'%'"); q(r, "grant rv_r to rv_e@'%'")
+    for n, x in (("rv_c", "rv_r"), ("rv_d", "rv_s"), ("rv_e", "rv_r")): q(r, f"set default role {x} for {n}@'%'" if MARIADB else f"set default role {x} to {n}@'%'")
+    time.sleep(1)
+    s = f"/* sqlcache: ttl=2s */ select u from {DB}.{v} where id=1"; long = s.replace("2s", "10m")
+    # Keep them popular at the first proxy, whose own account refreshes them.
+    seen, end, again, keep = {n: [] for n in names}, [False], set(), []
+    def ask(n):
+        c = P.connect(n, n + "-pw", None)
+        while not end[0]:
+            if n in again: again.remove(n); keep.append(c); c = P.connect(n, n + "-pw", None)
+            try: x = one(c, s)
+            except pymysql.err.MySQLError as e: x = e.args[0]
+            seen[n].append((time.time(), x)); time.sleep(0.02)
+    T = [threading.Thread(target=ask, args=(n,)) for n in names]; [t.start() for t in T]
+    try:
+        C = {(X.name, n): X.connect(n, n + "-pw", None) for X in (A, B) for n in names}
+        for c in C.values(): one(c, long)
+        time.sleep(0.5)  # What another proxy has stored meanwhile may take its place.
+        old = {k: one(c, long) for k, c in C.items()}; eq({k: one(c, long) for k, c in C.items()}, old, "cached")
+        def lose(sql, who, left, renew=False):
+            q(r, sql); t = time.time()
+            if renew:
+                # MariaDB lets sessions keep the role that they use. They must not provide results for new sessions.
+                time.sleep(0.5)
+                for n in who:
+                    for X in (A, B):
+                        one(C[X.name, n], long); eq(one(C[X.name, n], long), one(C[X.name, n], long), "cached for old sessions"); keep.append(C[X.name, n]); C[X.name, n] = X.connect(n, n + "-pw", None)
+                    again.add(n)
+            for k in ("inv3", "inv4"):
+                for n in who:
+                    def refused():
+                        try: one(C[k, n], long)
+                        except pymysql.err.MySQLError: return True
+                    until(refused, f"{sql}: {n} still gets the result on {k}", 2)
+                    time.sleep(0.05); assert refused(), n
+            for k in ("inv3", "inv4"): eq({n: one(C[k, n], long) for n in left}, {n: old[k, n] for n in left}, sql)
+            time.sleep(3)
+            for n in who:
+                late = [x for at, x in seen[n] if at > t + 1.5]; assert len(late) > 5 and all(isinstance(x, int) for x in late), (sql, n, late[:5])
+            for n in left: assert all(isinstance(x, str) for _, x in seen[n]), (sql, n)
+        lose(f"revoke select on {DB}.{v} from rv_a@'%'", ["rv_a"], ["rv_b", "rv_c", "rv_d", "rv_e"])
+        lose(f"revoke rv_r from rv_e@'%'", ["rv_e"], ["rv_b", "rv_c", "rv_d"], renew=MARIADB)
+        lose(f"revoke select on {DB}.{v} from rv_r", ["rv_c", "rv_d"], ["rv_b"])
+        for i in range(3): q(r, f"create user rv_tmp{i}@'%'"); q(r, f"grant select on {DB}.* to rv_tmp{i}@'%'"); q(r, f"drop user rv_tmp{i}@'%'")
+        time.sleep(0.5); eq(one(C["inv4", "rv_b"], long), old["inv4", "rv_b"], "accounts that come and go end nothing")
+        lose("drop user rv_b@'%'", ["rv_b"], [])
+    finally:
+        end[0] = True; [t.join() for t in T]
 
 
 def main():

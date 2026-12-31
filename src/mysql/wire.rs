@@ -385,6 +385,30 @@ enum After {
     Done,
 }
 
+/// Does the server report nothing but the name of the current database? MariaDB does so after reading a view of
+/// another database, although nothing has changed. A query cannot change it: functions may not contain USE.
+/// `b`: what follows the warning count of an OK packet.
+fn only_schema(mut b: &[u8]) -> bool {
+    let r = &mut b;
+    let part = |r: &mut &[u8]| {
+        let n = get_lenenc(r)? as usize;
+        let p = r.get(..n)?;
+        *r = &r[n..];
+        Some(p.len())
+    };
+    // The message, then the length of all reports.
+    if part(r).is_none() || get_lenenc(r).is_none_or(|n| n == 0 || n != r.len() as u64) {
+        return false;
+    }
+    while let Some((&kind, rest)) = r.split_first() {
+        *r = rest;
+        if kind != 1 || part(r).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Follows a response packet by packet without copying rows.
 pub struct Scanner {
     st: St,
@@ -402,6 +426,8 @@ pub struct Scanner {
     pub result_sets: u32,
     pub error: Option<u16>,
     pub stmt: Option<(u32, u16)>,
+    /// The session has changed, but the server does not say how.
+    pub unexplained: bool,
     /// The server asks for a local file; the client must send it before the response goes on.
     pub infile: bool,
 }
@@ -433,6 +459,7 @@ impl Scanner {
             result_sets: 0,
             error: None,
             stmt: None,
+            unexplained: false,
             infile: false,
         }
     }
@@ -493,6 +520,7 @@ impl Scanner {
         }
         self.warnings = u16::from_le_bytes([p[1], p[2]]);
         let s = u16::from_le_bytes([p[3], p[4]]);
+        self.unexplained |= s & status::SESSION_CHANGED != 0;
         self.status = Some(s);
         self.status_at.push(at as u32 + 3);
         Ok(s)
@@ -506,7 +534,9 @@ impl Scanner {
         }
         let s = u16::from_le_bytes([r[0], r[1]]);
         self.warnings = u16::from_le_bytes([r[2], r[3]]);
-        self.status = Some(s);
+        let flagged = s & status::SESSION_CHANGED != 0;
+        self.unexplained |= flagged && r.len() == 4;
+        self.status = Some(if flagged && only_schema(&r[4..]) { s & !status::SESSION_CHANGED } else { s });
         self.status_at.push((at as usize + p.len() - r.len()) as u32);
         Ok(s)
     }
@@ -699,5 +729,18 @@ mod tests {
             let s = run(Expect::Result, true, &v, step);
             assert_eq!((s.status, s.result_sets, s.status_at.len()), (Some(2), 1, 1));
         }
+    }
+
+    #[test]
+    fn current_database_reported() {
+        assert!(only_schema(b"\0\x03\x01\x01\0"));
+        assert!(only_schema(b"\0\x04\x01\x02\x01e"));
+        // Nothing said, a variable, both, cut short.
+        assert!(!only_schema(b""));
+        assert!(!only_schema(b"\0\0"));
+        assert!(!only_schema(b"\0\x06\0\x04\x01a\x01b"));
+        assert!(!only_schema(b"\0\x0a\x01\x02\x01e\0\x04\x01a\x01b"));
+        assert!(!only_schema(b"\0\x04\x01\x05\x01e"));
+        assert!(!only_schema(b"\0\x09\x01\x02\x01e"));
     }
 }

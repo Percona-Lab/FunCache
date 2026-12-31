@@ -308,6 +308,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
     }
     let (Some(member), Some(mut at)) = (member, placed) else { bail!("no server") };
     let app = &member.0.clone();
+    let joined = app.changes.joining(&login.user);
     let (mut back, reply, pooled) = loop {
         let e = match app.backend.begin_login(&at.0, &login, peer).await {
             Ok(x) => break x,
@@ -344,6 +345,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
             return Ok(None);
         }
     };
+    back.joined = joined;
     if pooled {
         inc(&app.reg.t().pool_reused);
     } else {
@@ -443,6 +445,9 @@ impl Session {
                         continue;
                     };
                     self.q.handle.idle_since.store(0, Relaxed);
+                    if self.lost_rights() {
+                        self.rekey();
+                    }
                     if let Some(behind) = self.q.behind_ms().filter(|_| job.spec.ctx.id == self.q.ctx && idle) {
                         // On error the connection is in an unknown state, so the session ends.
                         self.back.limit_time(self.q.app.db_timeout(&self.q.seat.0)).await?;
@@ -460,7 +465,7 @@ impl Session {
             let p = payload(&f);
             let Some(&c) = p.first() else { bail!("empty command") };
             // Before a key is computed: rules decide who shares results, which is part of the key.
-            if self.q.app.policy.load().generation != self.q.generation {
+            if self.lost_rights() || self.q.app.policy.load().generation != self.q.generation {
                 self.rekey();
             }
             let r = match c {
@@ -565,7 +570,7 @@ impl Session {
                             .any(|v| v.name.contains("max_execution_time") || v.name.contains("max_statement_time"))
                     {
                         // Set ours again before the next query.
-                        self.back.limit_ms = 0;
+                        (self.back.limit_ms, self.back.quiet) = (0, false);
                     }
                     for v in vars {
                         self.q.opaque |= unsafe_charset_name(&v.sql);
@@ -606,6 +611,21 @@ impl Session {
         }
     }
 
+    /// May this session have more privileges than a new one, since just now?
+    fn lost_rights(&mut self) -> bool {
+        let c = &self.q.app.changes;
+        let n = c.lost();
+        if n == self.q.lost {
+            return false;
+        }
+        self.q.lost = n;
+        let new = self.q.outdated.is_none() && c.outdated(&self.q.user, &self.back.joined);
+        if new {
+            self.q.outdated = Some(self.back.joined.period);
+        }
+        new
+    }
+
     /// Recompute everything derived from session state and rules.
     fn rekey(&mut self) {
         // Sorted, so that sessions that made the same settings in a different order share results. Entries of
@@ -628,7 +648,7 @@ impl Session {
 
     /// After a reset of the session or another login.
     fn clear_state(&mut self) {
-        self.back.limit_ms = 0;
+        (self.back.limit_ms, self.back.quiet) = (0, false);
         self.set_log.clear();
         self.stmts.clear();
         self.q.clear();
@@ -663,6 +683,7 @@ impl Session {
             bail!("user of another server group");
         }
         self.q.unregister();
+        let joined = self.q.app.changes.joining(&l.user);
         self.back.c.command(&frame(0, &l.change_user(&self.peer.to_string()))).await?;
         let r = self.back.c.packet().await?;
         let mut seq = f[3];
@@ -694,6 +715,8 @@ impl Session {
                 self.q.db = l.db.clone();
                 self.charset = l.charset;
                 self.back.user = l.user.clone();
+                self.back.joined = joined;
+                (self.q.lost, self.q.outdated) = (0, None);
                 self.q.user = l.user.clone();
                 self.login = l;
                 self.q.forget_writes();
@@ -875,6 +898,9 @@ impl Protocol for Session {
     }
     async fn limit_time(&mut self, ms: u64) -> Result<()> {
         self.back.limit_time(ms).await
+    }
+    async fn only_changes(&mut self) -> Result<()> {
+        self.back.only_changes().await
     }
     async fn client_input(&mut self) -> std::io::Result<usize> {
         self.client.fill().await

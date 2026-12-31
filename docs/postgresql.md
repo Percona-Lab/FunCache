@@ -104,6 +104,8 @@ By default the busiest databases come first, and two slots and WAL senders stay 
 | Unlogged and foreign tables, and views on them | their changes are not in the WAL: results end after `fallback_ttl` at the latest |
 | Materialized views | change when they are refreshed, not when their tables do. This is what PostgreSQL does |
 | Sequences read as a table, system catalogs | not followed: they have their TTL only |
+| `REVOKE` on a table or view | ends the results that use it |
+| Membership of a role taken away, or a role that loses `SUPERUSER` or `BYPASSRLS` | ends the results of that role and its members. If this was done while connected to a database that is not followed, it is noticed within `fallback_ttl` |
 | Views or policies with functions of yours that are not `IMMUTABLE` | the function may read any table, so every change ends these results |
 
 **What it does to the server**

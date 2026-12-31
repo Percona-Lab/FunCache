@@ -44,6 +44,10 @@ pub trait Protocol {
     fn fault(&self, x: &Exec) -> Option<Fault>;
     /// Let the server end queries after this time in ms; 0 = no limit.
     async fn limit_time(&mut self, ms: u64) -> Result<()>;
+    /// Let the server report only changes of the session that matter. See `Exec::unexplained`.
+    async fn only_changes(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Wait until the client sends something, or closes the connection: 0. Cancel-safe.
     async fn client_input(&mut self) -> std::io::Result<usize>;
     /// Run a query on the server and pass the response to the client.
@@ -85,6 +89,11 @@ pub struct Core {
     /// Start of the keys: the same, but with the group if users share results.
     pub keyer: blake3::Hasher,
     pub generation: u64,
+    /// `Changes::lost` when the privileges of this session were compared last.
+    pub lost: u64,
+    /// The user has lost privileges since the login, which the session may still have. So it shares results only with
+    /// others from the same period.
+    pub outdated: Option<u64>,
     pub policy: Arc<Policy>,
     /// How PostgreSQL finds tables and functions.
     names: Option<Names>,
@@ -187,6 +196,8 @@ impl Core {
             ctx: 0,
             keyer: blake3::Hasher::new(),
             generation: 0,
+            lost: 0,
+            outdated: None,
             names: None,
             plans: HashMap::new(),
             guess: 0,
@@ -214,6 +225,10 @@ impl Core {
         state(&mut put);
         if reads && !self.app.cfg.reads.share_results {
             put(b"replica");
+        }
+        if let Some(p) = self.outdated {
+            put(b"outdated");
+            put(&p.to_le_bytes());
         }
         put(b"");
         let mut ctx = h.clone();
@@ -447,7 +462,7 @@ impl Core {
                 table.into_iter().for_each(|i| self.app.changes.spoiled(&tables[i]));
             }
             Some(Old::Unconfirmed) => inc(&t.unconfirmed),
-            None => {}
+            Some(Old::Revoked) | None => {}
         }
     }
 
@@ -646,6 +661,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
     let young = |x: &Stored| x.expires.min(x.created + grant.ttl_ms) > now_ms() && x.created > floor;
     // Found, but the data has changed since.
     let (changes, tables, mins) = (&app.changes, &r.plan.reads.tables, &r.plan.mins);
+    let me = s.q().user.clone();
     let old = Mutex::new(None);
     let current = |x: Result<(), Old>| match x {
         Ok(()) => true,
@@ -654,7 +670,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             false
         }
     };
-    let fresh = |e: &Entry| young(&e.s) && current(changes.check_entry(e, tables, mins));
+    let fresh = |e: &Entry| young(&e.s) && current(changes.check_entry(e, &me, tables, mins));
     if r.digest.ttl_ms.load(Relaxed) != grant.ttl_ms {
         r.digest.ttl_ms.store(grant.ttl_ms, Relaxed);
     }
@@ -670,6 +686,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
                 (Some(e), _) if e.s.created <= floor => "own write or flush",
                 (_, Some(Old::Changed(..))) => "changed",
                 (_, Some(Old::Unconfirmed)) => "unconfirmed",
+                (_, Some(Old::Revoked)) => "privileges",
                 (Some(_), None) => "expired",
             });
         }
@@ -691,7 +708,9 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
                     break; // waiting would most likely be for nothing
                 }
                 match tokio::time::timeout_at(deadline.into(), wait(w.rx)).await {
-                    Ok(Outcome::Done(e)) if e.s.created > floor && changes.check_entry(&e, tables, mins).is_ok() => {
+                    Ok(Outcome::Done(e))
+                        if e.s.created > floor && changes.check_entry(&e, &me, tables, mins).is_ok() =>
+                    {
                         return reply(s, &e, Source::Waited).await;
                     }
                     Ok(Outcome::Error(b)) => {
@@ -723,7 +742,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         if early {
             s.q().remark("evicted");
         }
-        let good = |x: &Stored| young(x) && current(changes.check(x, tables, mins));
+        let good = |x: &Stored| young(x) && current(changes.check(x, &me, tables, mins));
         let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
             Acquired::Hit(x) => {
                 let e = Entry::new(r.key, x, spec);
@@ -744,11 +763,16 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         if !enter_database(s, r.frame, Some(r.digest), r.since).await? {
             return Ok(());
         }
+        if r.digest.unexplained.load(Relaxed) {
+            s.only_changes().await?;
+        }
         let started = now_ms();
         // Waiting took time, in which the replica can have fallen further behind.
         let behind = s.q().behind_ms().unwrap_or(behind + started.saturating_sub(asked));
         let created = started.saturating_sub(behind);
         let from = (created, changes.position(created, behind));
+        // After the number was read: what is lost from now on ends this result.
+        let same_rights = s.q().names.is_some() || changes.lost() == s.q().lost;
         // Shared between the callback for oversized results and the normal end.
         let mut hold = Some((flight, lease));
         let mut too_large = || {
@@ -769,6 +793,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         }
         if let Some((flight, lease)) = hold {
             match (storable(&x, from, grant.ttl_ms, started), fault, x.wire) {
+                _ if !same_rights => flight.finish(Outcome::Abandoned),
                 (Some(x), ..) => {
                     r.digest.not_cacheable.store(0, Relaxed);
                     let e = Entry::new(r.key, x, spec);
@@ -785,6 +810,8 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
                 // Interrupted by KILL or a time limit: says nothing about the query itself.
                 (None, Some(Fault::TimeLimit | Fault::Interrupted), _) => flight.finish(Outcome::Abandoned),
                 (None, Some(_), Some(w)) => flight.finish(Outcome::Error(w)),
+                // Asks better next time.
+                _ if x.unexplained && !r.digest.unexplained.swap(true, Relaxed) => flight.finish(Outcome::NotShareable),
                 _ => {
                     local.skip.insert(r.key, now_ms() + grant.ttl_ms);
                     r.digest.not_cacheable.fetch_add(1, Relaxed);
