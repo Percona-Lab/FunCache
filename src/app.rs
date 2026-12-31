@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// A refresh handed to an idle client session.
 pub struct Job {
@@ -175,7 +175,7 @@ pub struct App {
     /// What functions of PostgreSQL do.
     pub functions: Arc<crate::pgsql::names::Functions>,
     pub sched: Scheduler,
-    pub refresh_slots: Arc<Semaphore>,
+    pub refreshes: crate::prefetch::Queue,
     /// Sessions that can run refreshes, by session state.
     pub sessions: DashMap<u128, HashMap<u64, Arc<Handle>>>,
     /// By the connection ids given to clients.
@@ -228,7 +228,7 @@ impl App {
             pg_dedicated: Default::default(),
             functions: Default::default(),
             sched: Default::default(),
-            refresh_slots: Arc::new(Semaphore::new(cfg.prefetch.concurrency)),
+            refreshes: crate::prefetch::Queue::new(&cfg.prefetch),
             sessions: DashMap::new(),
             conn_ids: DashMap::new(),
             change_lock: Mutex::new(()),

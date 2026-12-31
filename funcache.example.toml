@@ -161,7 +161,13 @@ min_hits = 2
 # After this long without a client running the query, let it expire once, so that a client runs it with its
 # current privileges.
 max_age = "10m"
-concurrency = 8
+# How many refreshes may run at once. FunCache starts with 4 and uses more while many are waiting and the database keeps
+# its speed. The most useful run first: those with the most requests × run time.
+concurrency = 32
+# Fewer again if queries take longer the more of them run: 0 = no influence on each other, 1 = twice as many take twice
+# as long. Or if refreshes take this many times as long as the best run of the same query.
+max_saturation = 0.5
+max_slowdown = 2.0
 # Queries that took up to this long may be refreshed on an idle client connection of the same user.
 borrow_max = "250ms"
 # For slower queries: an account with SELECT rights that refreshes on its own connections. Do not set it if

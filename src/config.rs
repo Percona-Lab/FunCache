@@ -415,7 +415,12 @@ section!(Prefetch {
     min_hits: u32 = 2,
     /// After this long, let it expire once so a client runs the query with its own current privileges.
     max_age: Ms = Ms(600_000),
-    concurrency: usize = 8,
+    /// At most this many at once. How many really run follows the speed of the database.
+    concurrency: usize = 32,
+    /// Fewer at once when queries take this much longer than usual.
+    max_slowdown: f64 = 2.0,
+    /// Fewer at once when queries take longer the more of them run: 0 = no influence, 1 = twice as many take twice as long.
+    max_saturation: f64 = 0.5,
     /// An idle client connection may be borrowed for queries that took up to this long.
     borrow_max: Ms = Ms(250),
     /// Optional account used to run refreshes on dedicated connections.

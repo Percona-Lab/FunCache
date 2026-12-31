@@ -1081,6 +1081,26 @@ def prefetch_with_account(P):
     assert sum(l > 0.2 for l in lat) == 0, f"slow answers: {[round(l, 3) for l in lat[-5:]]}"
 
 
+@test("prefetchuser")
+def prefetch_many_at_once(P):
+    """70 results that take 0.1 s each second need more connections than a refresh starts with."""
+    v = table("pfm", rows=1, slow=0.1); lat, end = [], time.time() + 8
+
+    def go(n):
+        c = P.connect()
+        while time.time() < end:
+            for i in range(n, 70, 10):
+                t = time.time(); q(c, f"/* sqlcache: ttl=1s */ select u, {i} from {v}"); lat.append((t, time.time() - t))
+            time.sleep(0.02)
+    parallel(20, lambda i: go(i % 10))
+    late = [x for t, x in lat if t > end - 3]
+    m = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+    allowed = [float(l.split()[-1]) for l in m.splitlines() if l.startswith("funcache_refresh_queue") and 'state="allowed"' in l][0]
+    assert allowed > 4, m
+    assert sum(x > 0.05 for x in late) < 0.02 * len(late), f"{sum(x > 0.05 for x in late)} of {len(late)} waited, {allowed} at once"
+    return f"{allowed:.0f} at once"
+
+
 @test("pool")
 def prefetch_on_pooled_connection(P):
     # 0.4 s is too slow for borrowing, so only a pooled connection can do it.

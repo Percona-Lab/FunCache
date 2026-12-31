@@ -119,7 +119,9 @@ pub async fn exchange(
     request: &[u8],
     mut want: Want<'_>,
 ) -> Result<(Exec, Seen)> {
-    let _busy = back.server.clone().map(Busy::new);
+    let busy = back.server.clone().map(Busy::new);
+    let running = || busy.as_ref().map_or(0.0, |b| b.all());
+    let before = running();
     let t0 = Instant::now();
     let mut us = 0;
     back.send(request).await.context("server connection lost")?;
@@ -219,6 +221,7 @@ pub async fn exchange(
         hash: if want.hash { hash.digest() } else { 0 },
         bytes,
         us,
+        load: (before + running()) / 2.0,
         behind_ms: 0,
         client_lost: lost,
         unexplained: false,

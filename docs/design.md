@@ -134,6 +134,27 @@ Every stored result gets a refresh time: 10% of the TTL before expiry, earlier f
 At that time the proxy refreshes it if it was used at least `min_hits` times. A miss costs one query per TTL as well,
 so refreshing popular results adds little load. A result nobody uses is not refreshed again.
 
+If more refreshes are due than may run at once, they wait in a queue. First comes the one with the highest *requests per second × run time*: so many
+clients would be waiting if the result were missing, and so much waiting does each second of database time save. A refresh that does not get its turn in time
+is dropped, and the next client runs the query.
+
+How many run at once follows the database, between 4 and `concurrency` (32). There is no way to know beforehand what a database can do, so FunCache compares each refresh with
+the run before of the same query. If queries take longer whenever more of them run, the database is busy, and more at once would only make everybody
+wait: the number goes down by 30%. Otherwise it goes up by about one per round, but only while others are waiting. This does not need to know how fast the database is when it
+has little to do. As a second sign, refreshes that take twice as long as the best run of the same query lately lower the number as well. That one also works if other proxies cause the load.
+
+Measured with MySQL 8.4 and 160 clients, against the version before, which ran up to 8 refreshes at once in the order in which they were due. Averages of the time that clients waited:
+
+| | Before | Now |
+|---|---|---|
+| 500 results of 100 ms each, a TTL of 2 s, a database with room for more | 8.2 ms; 10% of requests waited | 1.2 ms; 1.3% waited |
+| Database with two CPU threads, almost fully used: 12 queries of 60 ms | 0.3 to 18 ms, 9 runs | 0.2 to 1.4 ms, 4 runs |
+| The same runs: 900 queries of 3 ms | 0.3 to 0.9 ms | 0.6 to 3.0 ms |
+| Database with much more to do than it can, from the clients alone | 272 to 367 ms, 4 runs | 314 to 333 ms, 2 runs |
+
+So the expensive queries gain, the cheap ones lose a little when the database is full, and nothing helps a database that is too small. The same database with 32
+at once and without this control: 39 ms for the expensive queries.
+
 ## Server groups and roles of servers
 
 A group is one `App`: servers, rules, sessions, statistics. `Common` holds what all groups in a process share. Every result

@@ -17,7 +17,7 @@ proxies share. FoundationDB is optional.
   is not required, a minimum TTL keeps results of busy tables useful.
 - **Runs a query once** when many clients ask for the same missing result. The others wait for that one answer,
   also across proxies.
-- **Refreshes popular results before they expire**, so nobody pays for the miss.
+- **Refreshes popular results before they expire**, so nobody pays for the miss. Those that save the most waiting come first, and only as many at once as the database takes.
 - **Knows no passwords.** Logins are checked by the server itself, so new users and changed passwords need no
   work on the proxy.
 - **Shows whether it helps**: database time saved, response times, what each tier and each refresh contributed, and

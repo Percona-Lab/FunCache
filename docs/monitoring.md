@@ -49,7 +49,7 @@ For queries where asking takes longer than it saves, FunCache [leaves the shared
 - *unused*, if nobody did. Its database time was wasted. Other proxies that share the cache may have used it; one proxy
   cannot see that.
 
-*Missed* are popular results that expired without a refresh, for example because no connection was free, with
+*Missed* are popular results that expired without a refresh, for example because no connection was free or the database was too busy, with
 the time their queries take. "Returned the same result" close to 100% means that a longer TTL would save work.
 
 **Changes in the database** is there if FunCache [follows the binary log](invalidation.md). It counts the queries that were asked again because the
@@ -111,6 +111,8 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_shared_lookups_total{result}` | `found`, `missing`, `busy` |
 | `funcache_shared_lookup_seconds{found}` | histogram |
 | `funcache_refreshed_results_total{used}`, `funcache_refreshed_results_seconds_total{used}` | were refreshes useful, and their database time |
+| `funcache_refresh_queue{state}` | refreshes now: `running`, `waiting`, and how many are `allowed` at once, which follows the speed of the database |
+| `funcache_refresh_saturation`, `funcache_refresh_slowdown` | why: do queries take longer the more of them run (0 to 1), and how much longer than their best run do refreshes take |
 | `funcache_refresh_missed_seconds_total` | query time of popular results that expired without a refresh |
 | `funcache_not_cached_total{reason}` | why queries could not use the cache |
 | `funcache_changes_followed` | 1 if the binary log is being followed and up to date |

@@ -989,6 +989,7 @@ mod tests {
             runtime_us: 0,
             client_run: 0,
             status_at: vec![],
+            load: 0.0,
             wire: Default::default(),
         }
     }

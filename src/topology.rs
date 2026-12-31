@@ -152,6 +152,10 @@ impl Busy {
         s.active.fetch_add(1, Relaxed);
         Busy(s)
     }
+    /// How many queries run on the server now, this one included.
+    pub fn all(&self) -> f32 {
+        self.0.active.load(Relaxed) as f32
+    }
 }
 impl Drop for Busy {
     fn drop(&mut self) {

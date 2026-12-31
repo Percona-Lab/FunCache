@@ -86,6 +86,9 @@ pub struct Stored {
     pub client_run: u64,
     /// Offsets of the two-byte server status in `wire`.
     pub status_at: Vec<u32>,
+    /// See `Exec::load`.
+    #[serde(skip)]
+    pub load: f32,
     /// Compressed if `Entry::packed`.
     #[serde(skip)]
     pub wire: Bytes,
@@ -103,6 +106,8 @@ pub struct Entry {
     /// `hits` when the quota of the tenant was enforced last.
     seen: AtomicU32,
     pub spec: Arc<Spec>,
+    /// The shortest time that this query took lately, with the same values.
+    pub best_us: u64,
     /// Not touched by changes up to this number.
     pub checked: AtomicU64,
     /// To be refreshed before it expires, if popular.
@@ -172,17 +177,18 @@ pub const STATUS_SESSION: u16 = STATUS_IN_TRANS | STATUS_AUTOCOMMIT | STATUS_IN_
 
 impl Entry {
     pub fn new(key: Key, s: Stored, spec: Arc<Spec>) -> Arc<Self> {
-        Self::make(key, s, spec, false)
+        Self::make(key, s, spec, None)
     }
-    pub fn refreshed(key: Key, s: Stored, spec: Arc<Spec>) -> Arc<Self> {
-        Self::make(key, s, spec, true)
+    pub fn refreshed(key: Key, s: Stored, spec: Arc<Spec>, best_us: u64) -> Arc<Self> {
+        Self::make(key, s, spec, Some(best_us))
     }
-    fn make(key: Key, mut s: Stored, spec: Arc<Spec>, refreshed: bool) -> Arc<Self> {
+    fn make(key: Key, mut s: Stored, spec: Arc<Spec>, refreshed: Option<u64>) -> Arc<Self> {
         s.wire = exact(&s.wire);
         s.status_at.shrink_to_fit();
         Arc::new(Entry {
             key,
             checked: AtomicU64::new(s.pos),
+            best_us: refreshed.unwrap_or(s.runtime_us),
             s,
             raw: 0,
             since: now_ms(),
@@ -190,7 +196,7 @@ impl Entry {
             seen: AtomicU32::new(0),
             spec,
             wanted: AtomicBool::new(false),
-            refreshed: AtomicBool::new(refreshed),
+            refreshed: AtomicBool::new(refreshed.is_some()),
             kept: AtomicBool::new(false),
             replaced: AtomicBool::new(false),
         })
@@ -205,6 +211,7 @@ impl Entry {
             hits: self.hits.clone(),
             seen: AtomicU32::new(self.seen.load(Relaxed)),
             spec: self.spec.clone(),
+            best_us: self.best_us,
             checked: AtomicU64::new(self.checked.load(Relaxed)),
             wanted: AtomicBool::new(self.wanted.load(Relaxed)),
             // Only one of them counts.
@@ -240,6 +247,10 @@ impl Entry {
         let n = self.hits.load(Relaxed) as f64;
         // Not at once: with a single use after a millisecond, the average would say little.
         n >= per_second.max(2.0) && n * 1000.0 >= per_second * now_ms().saturating_sub(self.since) as f64
+    }
+    /// How often it is asked for. Since it came, but for at least a second, since a short time says little.
+    pub fn per_second(&self) -> f64 {
+        self.hits.load(Relaxed) as f64 * 1000.0 / now_ms().saturating_sub(self.since).max(1000) as f64
     }
     /// About to go into the local tier.
     fn keep(&self) {
@@ -581,6 +592,7 @@ mod tests {
                 runtime_us: 1,
                 client_run: now_ms(),
                 status_at: vec![],
+                load: 0.0,
             };
             l.insert(&Entry::new(k, s, spec.clone()));
         };

@@ -468,6 +468,8 @@ pub struct Exec {
     pub hash: u64,
     pub bytes: u64,
     pub us: u64,
+    /// How many queries of this proxy ran on the server meanwhile, this one included. 0 = unknown.
+    pub load: f32,
     /// How old the data may have been already: the lag of a replica.
     pub behind_ms: u64,
     /// The client went away; the response was still read to the end for others.
@@ -488,7 +490,9 @@ pub async fn exchange(
     caps: u32,
     mut want: Want<'_>,
 ) -> Result<Exec> {
-    let _busy = back.server.clone().map(Busy::new);
+    let busy = back.server.clone().map(Busy::new);
+    let running = || busy.as_ref().map_or(0.0, |b| b.all());
+    let before = running();
     let t0 = Instant::now();
     let mut us = 0;
     back.command(cmd).await.context("server connection lost")?;
@@ -592,6 +596,7 @@ pub async fn exchange(
         hash: if want.hash { hash.digest() } else { 0 },
         bytes,
         us,
+        load: (before + running()) / 2.0,
         behind_ms: 0,
         client_lost: lost,
         unexplained: sc.unexplained,

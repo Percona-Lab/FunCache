@@ -177,7 +177,7 @@ async fn trace_status(One(a): One) -> Out {
             "in_transaction": format!("{:?}", c.cache.in_transaction),
             "read_your_writes": c.cache.read_your_writes,
             "prefetch": { "enabled": c.prefetch.enabled, "min_hits": c.prefetch.min_hits, "max_age_ms": c.prefetch.max_age.0,
-                "concurrency": c.prefetch.concurrency, "borrow_max_ms": c.prefetch.borrow_max.0, "account": c.prefetch.user.is_some() },
+                "concurrency": c.prefetch.concurrency, "max_slowdown": c.prefetch.max_slowdown, "max_saturation": c.prefetch.max_saturation, "borrow_max_ms": c.prefetch.borrow_max.0, "account": c.prefetch.user.is_some() },
             "invalidation": { "enabled": a.changes.on, "min_ttl_ms": c.invalidation.min_ttl.0, "fallback_ttl_ms": c.invalidation.fallback_ttl.0 },
             "shared": a.shared.is_some().then(|| json!({ "share": format!("{:?}", c.fdb.share), "min_ttl_ms": c.fdb.min_ttl.0, "lookup_us": latency })),
             "pool": c.pool.enabled,
@@ -1169,6 +1169,26 @@ fn metrics_of(a: &App, p: &mut Page) {
         "counter",
         "Time these queries take on the database.",
         secs(t.refresh_missed_us),
+    );
+
+    let (running, allowed, waiting) = a.refreshes.state();
+    p.split(
+        "refresh_queue",
+        "state",
+        "Refreshes now. allowed: how many may run at once, which follows the speed of the database.",
+        &[("running", running as f64), ("allowed", allowed as f64), ("waiting", waiting as f64)],
+    );
+    p.one(
+        "refresh_slowdown",
+        "gauge",
+        "How long refreshes take lately, compared with the best run of the same queries: 1 = the database is quiet.",
+        a.refreshes.slowdown(),
+    );
+    p.one(
+        "refresh_saturation",
+        "gauge",
+        "Do queries take longer the more of them run? 0 = no, 1 = twice as many take twice as long: the database is full.",
+        a.refreshes.saturation(),
     );
 
     let c = connections(a);

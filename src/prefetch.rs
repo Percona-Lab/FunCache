@@ -6,14 +6,15 @@ use crate::config::Compress;
 use crate::limiter::Work;
 use crate::mysql::backend::{BackConn, Exec, replay, rerun, reset};
 use crate::mysql::wire::status;
+use crate::sharing::Avg;
 use crate::stats::{add, inc, now_ms};
 use crate::trace::Event;
 use anyhow::Result;
 use parking_lot::Mutex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Time-ordered list of results to look at: at their refresh time or at expiry.
 #[derive(Default)]
@@ -47,7 +48,160 @@ impl Scheduler {
     }
 }
 
+/// A refresh that is due.
+struct Due {
+    /// How many clients would wait at once if the result were missing: its requests per second × the seconds it takes.
+    /// Also the waiting that a second of database time saves.
+    value: f64,
+    since: Instant,
+    /// When the result was created.
+    created: u64,
+    key: Key,
+}
+impl Ord for Due {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.value.total_cmp(&o.value).then(o.since.cmp(&self.since))
+    }
+}
+impl PartialOrd for Due {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl PartialEq for Due {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
+    }
+}
+impl Eq for Due {}
+
+/// Refreshes that wait for their turn, the most useful first, and how many may run at once.
+///
+/// That number follows the database: it grows as long as queries take as long as usual, and shrinks when they do not.
+pub struct Queue {
+    q: Mutex<Waiting>,
+    most: usize,
+    max_slowdown: f64,
+    max_saturation: f64,
+    /// The time of the latest refreshes, and what they would have taken if each had been as fast as the best run of the
+    /// same query lately. Their ratio shows how busy the database is.
+    took: Avg,
+    best: Avg,
+    /// Does a query take longer when more run at once? Sums for the slope of a line through the pairs of runs, both on a
+    /// logarithmic scale.
+    more: Avg,
+    longer: Avg,
+}
+struct Waiting {
+    due: BinaryHeap<Due>,
+    /// In `due`.
+    keys: HashSet<(Key, u64)>,
+    running: usize,
+    limit: f64,
+    /// So many that are still to end have run with a higher limit, and say nothing about the present one.
+    old: usize,
+}
+
+/// To start with, and at least: what is not refreshed in time, clients run themselves, so waiting longer saves nothing.
+const FEW: f64 = 4.0;
+
+impl Queue {
+    pub fn new(c: &crate::config::Prefetch) -> Self {
+        let most = c.concurrency.max(1);
+        let w = Waiting {
+            due: Default::default(),
+            keys: Default::default(),
+            running: 0,
+            limit: FEW.min(most as f64),
+            old: 0,
+        };
+        Queue {
+            q: Mutex::new(w),
+            most,
+            max_slowdown: c.max_slowdown.max(1.0),
+            max_saturation: c.max_saturation,
+            took: Avg::default(),
+            best: Avg::default(),
+            more: Avg::default(),
+            longer: Avg::default(),
+        }
+    }
+    fn push(&self, d: Due) {
+        let mut q = self.q.lock();
+        if q.keys.insert((d.key, d.created)) {
+            q.due.push(d);
+        }
+    }
+    /// The next one, if another may run now.
+    fn take(&self) -> Option<Due> {
+        let mut q = self.q.lock();
+        if q.running >= q.limit as usize {
+            return None;
+        }
+        let d = q.due.pop()?;
+        q.keys.remove(&(d.key, d.created));
+        q.running += 1;
+        Some(d)
+    }
+    /// Compare a run with the one before and the best one of the same query. Returns the best one for the next time.
+    fn compare(&self, x: &Exec, before: &Entry) -> u64 {
+        // A fraction of a millisecond says nothing about the load.
+        const NOISE: f64 = 300.0;
+        let (us, last, best) = (x.us, before.s.runtime_us, before.best_us);
+        self.took.add(us as f64 + NOISE, 32.0);
+        self.best.add(best as f64 + NOISE, 32.0);
+        if x.load > 0.0 && before.s.load > 0.0 {
+            let more = (x.load as f64 / before.s.load as f64).ln();
+            let longer = ((us as f64 + NOISE) / (last as f64 + NOISE)).ln();
+            self.more.add(more * more, 64.0);
+            self.longer.add(more * longer, 64.0);
+        }
+        // Slowly forgotten: the data may have grown.
+        us.min(best + best / 20 + 1)
+    }
+    /// 0 = queries do not get in each other's way, 1 = twice as many take twice as long: the database does not get more
+    /// done. This needs no knowledge of how fast it is when it has little to do.
+    pub fn saturation(&self) -> f64 {
+        // As if there had been a few pairs that show nothing.
+        self.more.get().zip(self.longer.get()).map_or(0.0, |(m, l)| (l / (m + 0.02)).clamp(0.0, 1.0))
+    }
+    fn overloaded(&self) -> bool {
+        self.saturation() > self.max_saturation || self.slowdown() > self.max_slowdown
+    }
+    /// How much longer refreshes take than they would on a quiet database.
+    pub fn slowdown(&self) -> f64 {
+        self.took.get().zip(self.best.get()).map_or(1.0, |(t, b)| t / b)
+    }
+    /// One has ended. `ran`: on the database.
+    fn done(&self, ran: bool, overloaded: bool) {
+        let mut q = self.q.lock();
+        q.running -= 1;
+        if !ran {
+            return;
+        }
+        if overloaded {
+            if q.old == 0 {
+                // From what really ran: a limit out of reach would not change anything.
+                let now = q.limit.min(q.running as f64 + 1.0).max(1.0);
+                (q.old, q.limit) = (now as usize, (now * 0.7).max(FEW.min(self.most as f64)));
+            } else {
+                q.old -= 1;
+            }
+        } else if !q.due.is_empty() {
+            q.old = q.old.saturating_sub(1);
+            // Only if more are waiting: otherwise nothing is known about a higher number.
+            q.limit = (q.limit + 1.0 / q.limit).min(self.most as f64);
+        }
+    }
+    /// Now running, allowed, waiting.
+    pub fn state(&self) -> (usize, usize, usize) {
+        let q = self.q.lock();
+        (q.running, q.limit as usize, q.due.len())
+    }
+}
+
 /// How long before expiry the refresh starts: enough for a few runs of the query, at most half the TTL.
+/// Not earlier when many are waiting: each result would be refreshed more often, and even more would wait.
 fn lead(s: &Stored) -> u64 {
     let ttl = s.expires.saturating_sub(s.created);
     (ttl / 10).max(3 * s.runtime_us / 1000 + 10).min(ttl / 2)
@@ -112,26 +266,48 @@ pub async fn run(app: Arc<App>) {
                 && e.hits.load(Relaxed) >= app.cfg.prefetch.min_hits
                 && now.saturating_sub(e.s.client_run) < app.cfg.prefetch.max_age.0
             {
-                match app.refresh_slots.clone().try_acquire_owned() {
-                    Ok(slot) => {
-                        let app = app.clone();
-                        tokio::spawn(async move {
-                            let next = refresh(&app, &e).await;
-                            drop(slot);
-                            if let Next::Retry = next {
-                                let pause = (lead(&e.s) / 8).max(TICK_MS);
-                                app.sched.at((now_ms() + pause).min(e.s.expires), &e);
-                            } else if let Next::LetExpire = next {
-                                app.sched.at(e.s.expires, &e);
-                            }
-                        });
-                    }
-                    Err(_) => app.sched.at((now + TICK_MS).min(e.s.expires), &e),
-                }
+                // Its turn may never come.
+                app.sched.at(e.s.expires, &e);
+                let value = e.per_second() * e.s.runtime_us as f64 / 1e6;
+                app.refreshes.push(Due { value, since: Instant::now(), created, key });
             } else {
                 app.sched.at(e.s.expires, &e);
             }
         }
+        dispatch(&app);
+    }
+}
+
+/// Start refreshes, as many as may run now.
+fn dispatch(app: &Arc<App>) {
+    while let Some(d) = app.refreshes.take() {
+        let turn = Turn { app: app.clone(), ran: false };
+        let e = app.local().peek(&d.key).filter(|e| e.s.created == d.created && e.s.expires > now_ms());
+        let Some(e) = e else { continue };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut turn = turn;
+            let next = refresh(&app, &e, &mut turn.ran).await;
+            drop(turn);
+            if let Next::Retry = next {
+                let pause = (lead(&e.s) / 8).max(TICK_MS);
+                app.sched.at((now_ms() + pause).min(e.s.expires), &e);
+            }
+            // Not only at the next tick.
+            dispatch(&app);
+        });
+    }
+}
+
+/// Ends a turn, whatever happens.
+struct Turn {
+    app: Arc<App>,
+    ran: bool,
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let q = &self.app.refreshes;
+        q.done(self.ran, q.overloaded());
     }
 }
 
@@ -141,7 +317,7 @@ enum Next {
     LetExpire,
 }
 
-async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
+async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
     let no = |why: &'static str| app.reg.stripes.trace.add(e.key, || Event::NoRefresh { key: e.key, why });
     let spec = &e.spec;
     let policy = app.policy.load_full();
@@ -198,6 +374,8 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
             return Next::LetExpire;
         }
     };
+    *ran = true;
+    let best = app.refreshes.compare(&x, e);
     held.into_iter().for_each(|h| h.done(x.us));
     // From a replica: older by its lag.
     let created = created.saturating_sub(x.behind_ms);
@@ -207,7 +385,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>) -> Next {
         inc(&app.reg.t().refresh_failed);
         return Next::LetExpire;
     };
-    let new = Entry::refreshed(e.key, stored, spec.clone());
+    let new = Entry::refreshed(e.key, stored, spec.clone(), best);
     let (t, c, same) = (app.reg.t(), &spec.digest.c, (new.s.wire == e.plain()) as u64);
     app.reg.backend(&spec.digest, x.us, x.bytes, false);
     inc(&t.refresh);
@@ -239,6 +417,7 @@ pub fn storable(x: &Exec, (created, pos): (u64, u64), ttl_ms: u64, client_run: u
         runtime_us: x.us,
         client_run,
         status_at: x.status_at.clone(),
+        load: x.load,
         wire,
     })
 }
@@ -311,5 +490,32 @@ mod tests {
         let due = s.due(99 * TICK_MS);
         assert_eq!((due.len(), s.len()), (200, 800));
         assert!(due.iter().all(|i| i.0 <= 99));
+    }
+
+    #[test]
+    fn queue() {
+        let q = Queue::new(&crate::config::Prefetch { concurrency: 16, ..Default::default() });
+        let due = |value, key| Due { value, since: Instant::now(), created: 0, key };
+        for k in 0..40u128 {
+            q.push(due((k * 7 % 40) as f64, k));
+            q.push(due(100.0, k)); // already waiting
+        }
+        let first: Vec<f64> = std::iter::from_fn(|| q.take()).map(|d| d.value).collect();
+        assert_eq!((first, q.state()), (vec![39.0, 38.0, 37.0, 36.0], (4, 4, 36)));
+        // As fast as usual: more, up to the maximum. Not for turns without a query.
+        (0..4).for_each(|_| q.done(false, false));
+        assert_eq!(q.state().1, 4);
+        let round = |slow| {
+            let n = std::iter::from_fn(|| q.take()).count();
+            (0..n).for_each(|_| q.done(true, slow));
+            (0..40).for_each(|k| q.push(due(1.0, 100 + k)));
+            q.state().1
+        };
+        // About one more per round.
+        assert_eq!([round(false), round(false), round(false)], [4, 5, 6]);
+        assert_eq!((0..20).fold(0, |_, _| round(false)), 16);
+        // Too slow: less, one step per round, but always a few.
+        assert_eq!([round(true), round(true), round(true), round(true)], [11, 7, 4, 4]);
+        assert_eq!([round(false), round(false)], [4, 5]);
     }
 }
