@@ -557,6 +557,8 @@ pub struct Registry {
     pub stripes: Arc<Stripes>,
     /// Client connections now. One counter, because the limit is checked against it.
     pub open: AtomicU64,
+    /// With those of other proxies.
+    pub peak: crate::usage::Peak,
     tries: Cache<u128, Tries>,
     /// Follow one statement in this many; 0 = none.
     sample: u64,
@@ -572,6 +574,7 @@ impl Registry {
             digests: DashMap::new(),
             stripes: Default::default(),
             open: AtomicU64::new(0),
+            peak: Default::default(),
             tries: Cache::new(if sample == 0 { 1 } else { 50_000 }),
             sample,
         }

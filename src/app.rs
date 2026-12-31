@@ -405,6 +405,7 @@ impl App {
 
     /// Add what was used since the last time to the records.
     pub async fn account(&self) {
+        let _one = self.ledger.one.lock().await;
         let shared = |b: Option<&AtomicU64>| b.map_or(0, |b| b.load(Relaxed));
         let t = self.reg.stripes.totals();
         let hits = t.hit_local + t.hit_shared + t.coalesced;
@@ -413,7 +414,7 @@ impl App {
         let whole = Used {
             sums: [t.queries, hits, t.backend_us, t.refresh_us, t.saved_us, sent, t.waited_us, refused, t.units],
             shared_bytes: shared(self.shared.as_ref().map(|s| &s.bytes)),
-            connections: self.reg.open.load(Relaxed) + self.elsewhere.load(Relaxed),
+            connections: self.reg.peak.get(self.reg.open.load(Relaxed) + self.elsewhere.load(Relaxed)),
         };
         let mut all = vec![(String::new(), whole)];
         for t in &self.tenants.all {
@@ -429,11 +430,19 @@ impl App {
                 u.refused,
                 u.units,
             ];
-            let connections = t.open.load(Relaxed) + t.elsewhere.load(Relaxed);
+            let connections = t.peak.get(t.open.load(Relaxed) + t.elsewhere.load(Relaxed));
             all.push((t.name.clone(), Used { sums, shared_bytes: shared(Some(&t.shared_bytes)), connections }));
         }
+        let peaks: Vec<_> = all.iter().map(|(name, u)| (name.clone(), u.connections)).collect();
         if let Err(e) = self.ledger.write(self.state.as_ref(), hour(now_ms()), all).await {
             tracing::debug!("recording usage: {e:#}");
+            return;
+        }
+        for (name, n) in peaks {
+            match name.as_str() {
+                "" => self.reg.peak.written(n),
+                _ => _ = self.tenants.all.get(&name).map(|t| t.peak.written(n)),
+            }
         }
     }
 
@@ -447,7 +456,9 @@ impl App {
             mine.insert(crate::dbload::DEMAND.into(), self.db.slots.demand());
         }
         let others = s.connections(&self.node, &mine, 6 * self.cfg.fdb.exchange_interval.0).await?;
-        self.elsewhere.store(others.iter().filter_map(|(_, n)| n.get("")).sum(), Relaxed);
+        let n = others.iter().filter_map(|(_, n)| n.get("")).sum();
+        self.elsewhere.store(n, Relaxed);
+        self.reg.peak.see(n + self.reg.open.load(Relaxed));
         self.db.slots.set_elsewhere(&self.node, &others, "");
         self.tenants.set_elsewhere(&self.node, &others);
         Ok(())

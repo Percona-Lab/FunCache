@@ -1723,10 +1723,14 @@ def limits_while_running(P, Q):
 
     # Usage by hour: from both proxies, exact, and still there after a restart.
     total = lambda: {x["user"]: x for x in json.loads(P.ctl("usage", "--users", "--since", "2h", "--json"))}
+    # The most connections at one time counts even if it lasted only a moment.
+    rush = [at("lim_b") for _ in range(20)]
+    [c.close() for c in rush]
     assert "default" in Q.ctl("usage")
     x, y = total(), [use(p) for p in (P, Q)]
     for u in ("lim_a", "lim_b"):
         eq(x[u]["queries"], sum(z[u]["queries"] for z in y), u)
+    assert x["lim_b"]["max_connections"] >= 20, x["lim_b"]
     assert x["lim_a"]["max_connections"] >= 7 and x["lim_a"]["request_units"] > 1000 and x["lim_a"]["waited_ms"] > 5000, x
     P.p.send_signal(signal.SIGTERM); P.p.wait(10); P.start()
     time.sleep(1)

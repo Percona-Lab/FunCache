@@ -59,6 +59,8 @@ pub struct Tenant {
     pub open: AtomicU64,
     /// Connections to other proxies, as of a few seconds ago.
     pub elsewhere: AtomicU64,
+    /// The most, here and there.
+    pub peak: crate::usage::Peak,
     /// In the shared tier, all proxies together.
     pub shared_bytes: AtomicU64,
     /// On their way there.
@@ -80,6 +82,7 @@ impl Tenant {
             usage: Default::default(),
             open: AtomicU64::new(0),
             elsewhere: AtomicU64::new(0),
+            peak: Default::default(),
             shared_bytes: AtomicU64::new(0),
             storing: Default::default(),
             shared_full: AtomicBool::new(false),
@@ -213,7 +216,9 @@ impl Tenants {
     /// What the other proxies have, by proxy.
     pub fn set_elsewhere(&self, me: &str, others: &[(String, HashMap<String, u64>)]) {
         for t in &self.all {
-            t.elsewhere.store(others.iter().filter_map(|(_, n)| n.get(&t.name)).sum(), Relaxed);
+            let n = others.iter().filter_map(|(_, n)| n.get(&t.name)).sum();
+            t.elsewhere.store(n, Relaxed);
+            t.peak.see(n + t.open.load(Relaxed));
             t.db.slots.set_elsewhere(me, others, &t.name);
         }
     }
@@ -234,6 +239,7 @@ impl Tenants {
             inc(&seat.0.u().refused);
             return Err(if full { Refused::TooMany } else { Refused::Suspended });
         }
+        seat.0.peak.see(before + 1);
         Ok(seat)
     }
 

@@ -379,3 +379,4 @@ This adds up all proxies and survives their restart: units, queries, share from 
 time, time saved, bytes sent, time that queries waited, and the highest size in the shared cache and number of connections. `--json` is for billing and
 the like; hours are in UTC. The records are kept for 400 days in FoundationDB. Without it, each proxy remembers its own last 48 hours.
 Proxies add to them every 10 seconds. If one is killed, its last seconds are missing.
+The number of connections is the most at one time, even if that lasted only a moment.

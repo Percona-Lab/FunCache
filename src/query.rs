@@ -154,8 +154,12 @@ impl Member {
     pub fn full(&self) -> bool {
         let r = &self.0;
         let n = r.reg.open.load(Relaxed) + r.elsewhere.load(Relaxed);
-        r.reg.open.load(Relaxed) > r.cfg.max_connections as u64
-            || r.quota.load().max_connections.is_some_and(|m| n > m as u64)
+        let full = r.reg.open.load(Relaxed) > r.cfg.max_connections as u64
+            || r.quota.load().max_connections.is_some_and(|m| n > m as u64);
+        if !full {
+            r.reg.peak.see(n);
+        }
+        full
     }
 }
 impl Drop for Member {

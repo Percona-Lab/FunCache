@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Only ever added to.
 pub const FIELDS: usize = 9;
@@ -25,6 +26,25 @@ impl Used {
         self.sums.iter_mut().zip(o.sums).for_each(|(a, b)| *a += b);
         self.shared_bytes = self.shared_bytes.max(o.shared_bytes);
         self.connections = self.connections.max(o.connections);
+    }
+}
+
+/// The most connections at one time since it was last written down, so that a short rush is not missed.
+#[derive(Default)]
+pub struct Peak(AtomicU64);
+impl Peak {
+    pub fn see(&self, n: u64) {
+        self.0.fetch_max(n, Relaxed);
+    }
+    pub fn get(&self, now: u64) -> u64 {
+        self.0.load(Relaxed).max(now)
+    }
+    /// `n` is written down. A higher one that came since then stays.
+    pub fn written(&self, n: u64) {
+        let seen = self.0.load(Relaxed);
+        if seen <= n {
+            let _ = self.0.compare_exchange(seen, 0, Relaxed, Relaxed);
+        }
     }
 }
 
@@ -58,6 +78,8 @@ pub struct Ledger {
     last: Mutex<HashMap<String, (u32, Used)>>,
     memory: Mutex<Hours>,
     cleaned: Mutex<u32>,
+    /// Held from reading the counters until they are written: otherwise two at once would write the same twice.
+    pub one: tokio::sync::Mutex<()>,
 }
 
 impl Ledger {
@@ -126,6 +148,18 @@ mod tests {
         assert_eq!(hour_text(hour(1_709_210_096_000)), "2024-02-29 12:00");
         assert_eq!(hour_text(hour(1_798_761_599_000)), "2026-12-31 23:00");
         assert_eq!(hour_text(hour(4_107_542_400_000)), "2100-03-01 00:00");
+    }
+
+    #[test]
+    fn peak() {
+        let p = Peak::default();
+        [3, 9, 4].iter().for_each(|n| p.see(*n));
+        assert_eq!((p.get(2), p.get(12)), (9, 12));
+        p.see(10);
+        p.written(9);
+        assert_eq!(p.get(2), 10, "came while the other one was written");
+        p.written(10);
+        assert_eq!(p.get(2), 2);
     }
 
     #[tokio::test]
