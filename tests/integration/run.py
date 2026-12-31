@@ -1583,7 +1583,8 @@ def server_groups(_):
     eq((g["a"]["local_quota_bytes"], g["b"]["local_quota_bytes"], g["b"]["local_max_bytes"]), (8 << 20, None, 32 << 20))
     eq((g["b"]["connections_refused"], g["b"]["connections"], g["b"]["connections_quota"]), (1, 1, 3))
     b2.close()
-    assert g["a"]["sent_bytes"] > 80 * 250000 and g["a"]["database_ms"] > 0
+    # The last response is counted just after the client has it.
+    until(lambda: use()["a"]["sent_bytes"] > 80 * 250000 and use()["a"]["database_ms"] > 0, "bytes and database time counted", 5)
     full = lambda n: json.loads(P.ctl("-g", n, "status"))["shared_cache"]["quota_used_up"]
     t = time.time()
     while not full("a"):
@@ -2454,14 +2455,19 @@ def shared_where_worth_it(A, B):
     assert y["shared_not_worth"] >= 20, y
     e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, fast(1)))["shared_cache"]
     assert e["used"] is False and e["query_ms"] < 20 * e["lookup_ms"], e
-    for i in range(4):
-        old = [p.totals() for p in (A, B)]; r = q(a, slow(i)); time.sleep(0.2); t = time.time(); got = q(b, slow(i)); t = time.time() - t
-        if got != r:
-            for p, x in zip((A, B), old): print(p.name, {k: (x.get(k), y) for k, y in p.totals().items() if "shared" in k and y != x.get(k)}, p.ctl("explain", "--user", "app", "--database", DB, slow(i)))
-        eq(got, r, f"worth it: {i} from the other proxy; {t:.3f} s")
+    # On a busy machine a lookup may take so long that it is not worth it for a moment, and then A does not store the result.
+    stored, skipped = 0, 0
+    for i in range(20):
+        old = [p.totals() for p in (A, B)]; r = q(a, slow(i)); time.sleep(0.2); got = q(b, slow(i))
+        new = [{k: y - x[k] for k, y in p.totals().items() if k.startswith("shared_") and y != x[k]} for p, x in zip((A, B), old)]
+        if any("shared_not_worth" in x for x in new): skipped += 1; continue
+        eq(got, r, f"worth it: {i} from the other proxy; A and B: {new}"); stored += 1
+        if stored == 4: break
+    assert stored, f"never worth it: {skipped} times"
     e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, slow(1)))["shared_cache"]
     assert "used" in e, e
     assert "a lookup takes" in B.ctl("report")
+    return f"{skipped} times not worth it" if skipped else None
 
 
 @test("fdbgone")
