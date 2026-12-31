@@ -45,7 +45,7 @@ FunCache follows the primary. It never promotes a server: something else must do
 
 ## Share results between proxies
 
-1. A FoundationDB cluster, on three machines if it should survive the loss of one: `configure new double ssd`, then `coordinators auto`. It stays small. Never run `configure new` on a cluster that is in use: it is for an empty one.
+1. A FoundationDB cluster, on three machines if it should survive the loss of one: `configure new double ssd`, then `coordinators auto`. It stays small. Never run `configure new` on a cluster that is in use: it is for an empty one. For three copies, which survive the loss of two machines: five machines and `triple`; see "More copies in FoundationDB" in `docs/shared-cache.md`.
 2. **At least one cache node**, or nothing is shared: `funcache node -c node.toml`, see `contrib/cache-node/`:
 
    ```toml

@@ -55,6 +55,7 @@ fdbcli --exec "coordinators auto"
 ```
 
 Each member needs about 4 GB of memory by default. We have tested with less: `-m 2GiB --cache-memory 256MiB`. A single FoundationDB server works too. Without it, all go on with the nodes and rules they know, but [nothing new can be agreed on](#when-foundationdb-is-away).
+This keeps two copies of the rules and the list of nodes. [More are possible](#more-copies-in-foundationdb).
 
 **2. A cache node** on each. Ready to copy: [node.toml](../contrib/cache-node/node.toml) and [funcache-node.service](../contrib/cache-node/funcache-node.service) for systemd.
 
@@ -78,6 +79,39 @@ funcache status | jq .shared_cache.nodes
 ```
 
 **Without a cache node, nothing is shared** except rules and limits, and each proxy uses its local cache only.
+
+### More copies in FoundationDB
+
+How many copies there are is a setting of FoundationDB. FunCache needs no change for it.
+
+| Mode | Copies | Machines | Goes on without |
+|---|---|---|---|
+| `single` | 1 | 1 | none |
+| `double` | 2 | 3 | any one |
+| `triple` | 3 | 5 | any two |
+
+We have tested `single` and `double` with FunCache, not `triple`.
+
+For a **new** cluster with three copies, on five machines:
+
+```sh
+fdbcli --exec "configure new triple ssd"
+fdbcli --exec "coordinators auto"
+```
+
+**To change a cluster that is in use**, first add machines until there are five: install FoundationDB on each, copy `fdb.cluster` from a member, and restart the service. Then, without the word `new`, which is for empty clusters only:
+
+```sh
+fdbcli --exec "configure triple"
+fdbcli --exec "coordinators auto"
+fdbcli --exec "status"
+```
+
+FoundationDB makes the additional copies while it is running. When it is done, `status` shows `Fault Tolerance - 2 machines` and 5 coordinators. `coordinators auto` is needed: a majority of the coordinators must be there, so with only three
+of them the cluster stops when two of their machines are lost. It also changes `fdb.cluster`, so FunCache and the cache nodes must be allowed to write to that file and its directory.
+
+**Two copies are enough for most.** The copies are of rules, limits, usage and the list of nodes. Results are kept once in the cache nodes in any case, and while FoundationDB is away, [proxies and nodes go on](#when-foundationdb-is-away).
+Three help if a machine may fail while another one is down for maintenance.
 
 ### Settings
 
