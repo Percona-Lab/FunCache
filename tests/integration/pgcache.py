@@ -271,7 +271,8 @@ def rules(X):
         assert not same(c, q)
         c.execute("set search_path = s2, s1, public"); assert not same(c, q), "s1.* has a rule, but the table is in public"
         admin.execute(f"create view s1.{w} as select 4 id, gen_random_uuid()::text u")
-        c.execute("create table s1.nothing(i int)"); assert same(c, q), "now it is in s1"
+        # A result that starts in the same millisecond as the session's own change could be older than it, and is not used.
+        c.execute("create table s1.nothing(i int)"); time.sleep(0.002); assert same(c, q), "now it is in s1"
         admin.execute(f"drop view s1.{w}"); c.execute("drop table s1.nothing"); X.http("POST", "/v1/flush", {"table": f"shop.s1.{w}"}); time.sleep(0.1); assert not same(c, q)
         X.http("PUT", "/v1/rules/queries/" + X.explain(q)["id"], {"ttl": "60s"}); time.sleep(0.1)
         assert same(c, q) and same(c, q.replace("4", "5")), "rule for the pattern"
@@ -280,6 +281,22 @@ def rules(X):
             try: X.http("PUT", f"/v1/rules/tables/{bad}", {"ttl": "1s"}); raise AssertionError(bad)
             except urllib.error.HTTPError as e: eq(e.code, 400)
         a = one(c, q); X.http("POST", "/v1/flush", {"table": f"shop.public.{w}"}); time.sleep(0.1); ne(one(c, q), a)
+
+
+@test
+def rules_while_others_change_tables(X):
+    """The rule is for a schema that is searched, but the table is in another one. DDL makes FunCache forget at any moment what it knows about that."""
+    v = table("amid"); admin.execute("create schema s3; grant all on schema s3 to public"); X.http("PUT", "/v1/rules/tables/shop.s3.*", {"ttl": "60s"}); time.sleep(0.1)
+    q, end = f"select u from {v} where id = 4", time.time() + 5
+    def ddl(i):
+        with X.connect() as d:
+            while time.time() < end: d.execute(f"create table s2.amid{i}(a int)"); d.execute(f"drop table s2.amid{i}")
+    def ask(_):
+        with X.connect() as c:
+            c.execute("set search_path = s2, s3, public"); n = 0
+            while time.time() < end: ne(one(c, q), one(c, q), f"cached without a rule, after {n}"); n += 1
+            return n
+    with ThreadPoolExecutor(6) as x: d = [x.submit(ddl, i) for i in range(3)]; a = [x.submit(ask, i) for i in range(3)]; [f.result() for f in d]; assert min(f.result() for f in a) > 50
 
 
 @test
@@ -585,8 +602,8 @@ def main():
         except Exception: e = traceback.format_exc()
         print(f"{'ok    ' if not e else 'FAILED'} {t.__name__} {time.time() - t0:.1f} s" + (f"\n{e}" if e else ""), flush=True)
         return e
-    # Those that measure times are alone.
-    timed = {"shared_tier", "same_query_at_the_same_time", "refreshes_by_idle_sessions", "refreshes_with_an_account", "limits"}
+    # Those that measure times, or disturb others, are alone.
+    timed = {"rules_while_others_change_tables", "shared_tier", "same_query_at_the_same_time", "refreshes_by_idle_sessions", "refreshes_with_an_account", "limits"}
     with ThreadPoolExecutor(4) as x: r = list(x.map(run, [t for t in chosen if t.__name__ not in timed]))
     r += [run(t) for t in chosen if t.__name__ in timed]
     for p in procs:

@@ -326,16 +326,17 @@ impl Policy {
         }
         let (mut soft_cap, mut hard_cap, mut all_listed) = (u64::MAX, u64::MAX, true);
         for (i, names) in reads.each().enumerate() {
-            let mut listed = false;
             // A rule for a table that hides behind the same name does not permit anything, but it can limit.
+            // If it is not known which one is meant, all need a rule.
             let real = reads.real.as_ref().and_then(|r| names.get(r[i] as usize));
+            let mut listed = real.is_none() && !names.is_empty() && names.iter().all(|t| self.table_rule(t).is_some());
             for (t, r) in names.iter().filter_map(|t| Some((t, self.table_rule(t)?))) {
                 let ttl = r.ttl.unwrap_or(0);
                 soft_cap = soft_cap.min(ttl);
                 if r.hard {
                     hard_cap = hard_cap.min(ttl);
                 }
-                listed |= real.is_none_or(|r| r == t);
+                listed |= real == Some(t);
             }
             all_listed &= listed;
         }

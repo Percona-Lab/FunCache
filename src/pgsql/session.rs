@@ -567,7 +567,7 @@ impl Session {
     fn name(&mut self) {
         let functions = self.q.app.functions.clone();
         self.epoch = functions.epoch.load(Relaxed);
-        self.q.set_names(Names { path: self.path(), functions });
+        self.q.set_names(Names { path: self.path(), functions, unknown: VOLATILE | READS });
     }
 
     /// Ask the server for what has to be known about a statement, once.
@@ -579,8 +579,9 @@ impl Session {
         if self.state == b'I' && new && self.conforming() {
             let all = d.shape.functions.iter().chain(&self.unsure).filter(|n| !known(n, &self.q.db));
             let names: Vec<String> = all.cloned().collect::<BTreeSet<_>>().into_iter().collect();
+            let moment = app.functions.moment();
             match ask(&mut self.back, &Functions::question(&names)).await? {
-                Ok(rows) => app.functions.learn(&self.q.db, &names, &rows),
+                Ok(rows) => app.functions.learn(&self.q.db, &names, &rows, moment),
                 Err(e) => {
                     tracing::debug!("asking about functions: {e}");
                     names.iter().for_each(|n| app.functions.put(&self.q.db, n, VOLATILE | READS | ANYTHING));
@@ -630,7 +631,7 @@ impl Session {
         let writes = d.shape.kind != Kind::Select && (ruled || self.q.registered || known);
         if self.state != b'E' && self.conforming() && (writes || ruled && (self.q.has_written() || !self.q.planned(d)))
         {
-            let names = Names { path: self.path(), functions: app.functions.clone() };
+            let names = Names { path: self.path(), functions: app.functions.clone(), unknown: 0 };
             let differ = |t: &String| names.table(&self.q.db, t).is_some_and(|v| self.q.policy.differ(&v));
             let new = |t: &&String| {
                 (writes || known || self.q.has_written() || !t.contains('.') && differ(t))
@@ -639,8 +640,9 @@ impl Session {
             let new: BTreeSet<String> = d.shape.tables.iter().filter(new).map(|t| last_part(t).to_string()).collect();
             if !new.is_empty() {
                 let new: Vec<String> = new.into_iter().collect();
+                let moment = app.functions.moment();
                 if let Ok(rows) = ask(&mut self.back, &Functions::question_tables(&new)).await? {
-                    app.functions.learn_tables(&self.q.db, &new, &rows);
+                    app.functions.learn_tables(&self.q.db, &new, &rows, moment);
                 }
                 self.name();
             }
@@ -957,7 +959,9 @@ impl Session {
         if let Some(d) = &last {
             let fault = self.fault(&x);
             self.q.ran(d, &x, fault);
-            if ["create ", "alter ", "drop "].iter().any(|p| d.text.starts_with(p)) {
+            // Temporary tables say nothing about those of others.
+            let temp = items.last().is_some_and(|i| i.fx.iter().any(|x| matches!(x, Fx::Temp(_))));
+            if !temp && ["create ", "alter ", "drop "].iter().any(|p| d.text.starts_with(p)) {
                 self.q.app.functions.forget_tables();
             }
         } else {
@@ -1224,7 +1228,7 @@ impl Session {
     /// Which tables this writes to; None = any.
     fn tables_of(&self, x: &Fx) -> Vec<Option<String>> {
         let Fx::Write(t) = x else { return vec![] };
-        let names = Names { path: self.path(), functions: self.q.app.functions.clone() };
+        let names = Names { path: self.path(), functions: self.q.app.functions.clone(), unknown: 0 };
         let list = |ts: &Vec<String>| -> Option<Vec<String>> {
             let alone = |t: &String| self.q.app.functions.tables(&self.q.db, last_part(t)).is_some_and(|t| !t.spreads);
             if !ts.iter().all(alone) {

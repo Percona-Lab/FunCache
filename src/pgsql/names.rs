@@ -7,7 +7,10 @@ use crate::sql::Scan;
 use crate::stats::{Digest, now_ms};
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 
 /// Returns something else each time.
 pub const VOLATILE: u8 = 1;
@@ -24,8 +27,10 @@ pub struct Functions {
     schemas: DashMap<(String, String), (bool, u64)>,
     /// Tables by database and name.
     tables: DashMap<(String, String), (Arc<Tables>, u64)>,
-    /// Increases with each change.
+    /// Increases with each change, also when something is forgotten.
     pub epoch: AtomicU64,
+    /// How often something has been forgotten.
+    forgotten: AtomicU64,
 }
 
 /// All tables with the same name.
@@ -101,7 +106,11 @@ impl Functions {
              and n.nspname !~ '^pg_(toast|temp)'"
         )
     }
-    pub fn learn_tables(&self, db: &str, asked: &[String], rows: &[Vec<Option<String>>]) {
+    /// To be read before the server is asked. Its answer is worth nothing if definitions change meanwhile.
+    pub fn moment(&self) -> u64 {
+        self.forgotten.load(SeqCst)
+    }
+    pub fn learn_tables(&self, db: &str, asked: &[String], rows: &[Vec<Option<String>>], moment: u64) {
         for n in asked {
             let mut t = Tables::default();
             for r in rows.iter().filter(|r| r.len() == 4 && r[0].as_ref() == Some(n)) {
@@ -112,16 +121,22 @@ impl Functions {
             t.schemas.sort();
             self.put_table(db, n, t);
         }
+        if self.moment() != moment {
+            asked.iter().for_each(|n| drop(self.tables.remove(&(db.to_string(), n.clone()))));
+        }
     }
     /// Definitions have changed.
     pub fn forget(&self) {
-        self.forget_tables();
         self.all.clear();
+        self.forget_tables();
     }
     /// After changes of tables or schemas.
     pub fn forget_tables(&self) {
+        // First the number, for those who ask just now, then the epoch, for those who have used old knowledge.
+        self.forgotten.fetch_add(1, SeqCst);
         self.schemas.clear();
         self.tables.clear();
+        self.epoch.fetch_add(1, SeqCst);
     }
     /// The question for the server. Its answer has one row for each name that is a function of interest.
     pub fn question(names: &[String]) -> String {
@@ -136,7 +151,7 @@ impl Functions {
              and (p.provolatile = 'v' or l.lanname not in ('internal', 'c')) group by 1"
         )
     }
-    pub fn learn(&self, db: &str, asked: &[String], rows: &[Vec<Option<String>>]) {
+    pub fn learn(&self, db: &str, asked: &[String], rows: &[Vec<Option<String>>], moment: u64) {
         for n in asked {
             let is = |r: &[Option<String>], i: usize| r.get(i).is_some_and(|v| v.as_deref() == Some("1"));
             let mut flags = 0;
@@ -144,6 +159,9 @@ impl Functions {
                 flags |= (is(r, 1) as u8 * VOLATILE) | (is(r, 2) as u8 * READS) | (is(r, 3) as u8 * ANYTHING);
             }
             self.put(db, n, flags);
+        }
+        if self.moment() != moment {
+            asked.iter().for_each(|n| drop(self.all.remove(&(db.to_string(), n.clone()))));
         }
     }
 }
@@ -154,6 +172,8 @@ pub struct Names {
     /// Schemas to search. None = not known now.
     pub path: Option<Arc<[String]>>,
     pub functions: Arc<Functions>,
+    /// What to take functions for that are not known, for example because definitions changed a moment ago.
+    pub unknown: u8,
 }
 
 /// search_path as the server writes it, with the current user in place of "$user".
@@ -200,7 +220,7 @@ impl Names {
     }
     /// Everything that is known about these functions.
     pub fn flags(&self, db: &str, functions: &[String]) -> u8 {
-        functions.iter().fold(0, |f, n| f | self.functions.get(db, n).unwrap_or(0))
+        functions.iter().fold(0, |f, n| f | self.functions.get(db, n).unwrap_or(self.unknown))
     }
     pub fn reads(&self, d: &Digest, db: &str) -> Reads {
         let f = self.flags(db, &d.shape.functions);
@@ -239,8 +259,13 @@ impl Names {
 pub fn understand(app: &App, q: &[u8], user: &str, db: &str) -> (Scan, Digest, Reads) {
     let sc = sql::scan(q, false);
     let d = Digest::with(q, &sc, sql::shape(q, &sc));
-    let names = Names { path: Some(path("\"$user\", public", user)), functions: app.functions.clone() };
-    let reads = names.reads(&d, db);
+    let names = Names { path: Some(path("\"$user\", public", user)), functions: app.functions.clone(), unknown: 0 };
+    let mut reads = names.reads(&d, db);
+    // Where nobody has asked yet, it is most likely the table in public, which comes last.
+    if let Some(n) = &reads.names {
+        let known = |i: usize| reads.real.as_ref().map(|r| r[i]).filter(|r| *r != u16::MAX);
+        reads.real = Some((0..n.len()).map(|i| known(i).unwrap_or(n[i].saturating_sub(1))).collect());
+    }
     (sc, d, reads)
 }
 
@@ -259,9 +284,20 @@ mod tests {
     fn meanings() {
         let f = Arc::new(Functions::default());
         let row = |n: &str, f: [&str; 3]| [n, f[0], f[1], f[2]].map(|x| Some(x.to_string())).to_vec();
-        f.learn("Shop", &["f".into(), "g".into(), "h".into()], &[row("f", ["1", "1", "1"]), row("g", ["0", "1", "0"])]);
+        f.learn(
+            "Shop",
+            &["f".into(), "g".into(), "h".into()],
+            &[row("f", ["1", "1", "1"]), row("g", ["0", "1", "0"])],
+            f.moment(),
+        );
+        // Definitions have changed while the server was asked.
+        let before = f.moment();
+        f.forget_tables();
+        f.learn("Shop", &["late".into()], &[], before);
+        f.learn_tables("Shop", &["late".into()], &[], before);
+        assert!(f.get("Shop", "late").is_none() && f.tables("Shop", "late").is_none());
         assert_eq!(["f", "g", "h", "i"].map(|n| f.get("Shop", n)), [Some(7), Some(2), Some(0), None]);
-        let n = Names { path: Some(path("\"$user\", public", "joe")), functions: f };
+        let n = Names { path: Some(path("\"$user\", public", "joe")), functions: f, unknown: 0 };
         let reads = |q: &str| {
             let sc = sql::scan(q.as_bytes(), false);
             n.reads(&Digest::with(q.as_bytes(), &sc, sql::shape(q.as_bytes(), &sc)), "Shop")
