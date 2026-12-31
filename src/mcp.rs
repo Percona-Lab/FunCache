@@ -327,6 +327,11 @@ const DOCS: &[(&str, &str, &str)] = &[
     ("monitoring", "How to read the report and the metrics", include_str!("../docs/monitoring.md")),
     ("deployment", "Where to run it: application servers with a shared tier", include_str!("../docs/deployment.md")),
     (
+        "shared-cache",
+        "Results shared by proxies: cache nodes, setup, adding, removing and losing them",
+        include_str!("../docs/shared-cache.md"),
+    ),
+    (
         "server-groups",
         "Replicas, failover, server groups, users, limits, usage",
         include_str!("../docs/server-groups.md"),

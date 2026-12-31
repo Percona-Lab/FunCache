@@ -2309,6 +2309,7 @@ def cache_nodes_come_and_go(A, B):
     z.start(); both(3, "started again at the same address"); eq(found(B, b, fresh()), N)
     page = urllib.request.urlopen(f"http://127.0.0.1:{A.admin}/metrics").read().decode()
     eq([l.rsplit(" ", 1)[1] for l in page.splitlines() if l.startswith("funcache_cache_node_available{")], ["1"] * 3)
+    assert re.search(r"^funcache_foundationdb_available\{.*\} 1$", page, re.M) and "\nfuncache_cache_node_moved_results_total" in page
     # Who does not know the secret, or speaks something else, gets nowhere and does no harm.
     for bad in (b"\0" * 100, b"GET / HTTP/1.1\r\n\r\n"):
         c = socket.create_connection(("127.0.0.1", w.port)); c.sendall(bad); c.settimeout(8); c.recv(100); c.close()
@@ -2342,6 +2343,8 @@ def start_without_foundationdb(P):
     v = table("nofdb"); c = P.connect(); s = f"/* sqlcache: ttl=60s */ select u from {v} where id=1"
     ne(one(c, s), one(c, s), "not cached"); eq(P.totals()["not_cached"].get("rules_unknown"), 2)
     assert "rules_unknown" in P.ctl("explain", "--user", "app", "--database", DB, s) or "rules could not be read" in P.ctl("explain", "--user", "app", "--database", DB, s)
+    page = lambda: urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode()
+    until(lambda: re.search(r"^funcache_foundationdb_available\{.*\} 0$", page(), re.M), "the metrics say so", 10)
 
 
 @test("one1", "one2")

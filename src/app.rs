@@ -177,6 +177,8 @@ pub struct App {
     pub sessions: DashMap<u128, HashMap<u64, Arc<Handle>>>,
     /// By the connection ids given to clients.
     pub conn_ids: DashMap<u32, Open>,
+    /// Did FoundationDB answer the last time?
+    pub state_answers: AtomicBool,
     change_lock: Mutex<()>,
 }
 
@@ -230,6 +232,7 @@ impl App {
             refreshes: crate::prefetch::Queue::new(&cfg.prefetch),
             sessions: DashMap::new(),
             conn_ids: DashMap::new(),
+            state_answers: AtomicBool::new(true),
             change_lock: Mutex::new(()),
             cfg,
         };
@@ -828,7 +831,9 @@ pub fn start_tasks(app: &Arc<App>) {
         let mut i = 0;
         loop {
             i = (i + 1) % 4;
-            if let Err(e) = a.count_connections().await {
+            let r = a.count_connections().await;
+            a.state_answers.store(r.is_ok(), Relaxed);
+            if let Err(e) = r {
                 tracing::debug!("counting connections: {e:#}");
             }
             if i == 0 {

@@ -110,8 +110,10 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_evicted_too_early_total{found}` | asked again; found in `shared`, or had to ask the `database` |
 | `funcache_shared_lookups_total{result}` | `found`, `missing`, `busy` |
 | `funcache_shared_lookup_seconds{found}` | histogram |
+| `funcache_foundationdb_available` | 1 if it answers. Without it, rules and the list of cache nodes stay as they are |
 | `funcache_cache_node_available{cache_node}` | 1 if this proxy can reach it |
 | `funcache_cache_node_bytes`, `funcache_cache_node_max_bytes`, `funcache_cache_node_entries`, `funcache_cache_node_evicted_total` | the memory of each cache node. The same in all proxies, so use `max by (cache_node)` |
+| `funcache_cache_node_moved_results_total` | results found at their former node after nodes came or went |
 | `funcache_refreshed_results_total{used}`, `funcache_refreshed_results_seconds_total{used}` | were refreshes useful, and their database time |
 | `funcache_refresh_queue{state}` | refreshes now: `running`, `waiting`, and how many are `allowed` at once, which follows the speed of the database |
 | `funcache_refresh_saturation`, `funcache_refresh_slowdown` | why: do queries take longer the more of them run (0 to 1), and how much longer than their best run do refreshes take |
@@ -142,7 +144,7 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 
 Query texts contain no values: these are replaced by `?`.
 
-Alerts that are usually worth having: `funcache_shared_cache_available == 0`, `funcache_cache_node_available == 0`, and with a monitoring user
+Alerts that are usually worth having: `funcache_shared_cache_available == 0`, `funcache_cache_node_available == 0`, `funcache_foundationdb_available == 0`, and with a monitoring user
 `sum by (instance, db_cluster) (funcache_server_primary) == 0` and `funcache_server_up == 0`.
 When following changes also `funcache_changes_followed == 0`.
 

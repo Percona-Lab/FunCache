@@ -984,7 +984,7 @@ fn metrics_of(a: &App, p: &mut Page) {
             p.hist("response_seconds", &[("source", s)], h);
         }
         if a.shared.is_some() {
-            p.head("shared_lookup_seconds", "histogram", "Time of one lookup in the shared cache. If nothing is found, it includes taking the right to run the query.");
+            p.head("shared_lookup_seconds", "histogram", "Time of one lookup in the shared cache.");
             p.hist("shared_lookup_seconds", &[("found", "yes")], &times.found);
             p.hist("shared_lookup_seconds", &[("found", "no")], &times.missing);
         }
@@ -1099,6 +1099,14 @@ fn metrics_of(a: &App, p: &mut Page) {
         "Queries whose result had been evicted from the local cache although still valid, by where the answer came from instead.",
         &[("shared", t.early_shared as f64), ("database", t.early_miss as f64)],
     );
+    if a.state.is_some() {
+        p.one(
+            "foundationdb_available",
+            "gauge",
+            "1 if FoundationDB answers, which holds rules, limits and the list of cache nodes.",
+            a.state_answers.load(Relaxed) as u8 as f64,
+        );
+    }
     if let Some(s) = &a.shared {
         p.one(
             "shared_cache_available",
@@ -1120,6 +1128,12 @@ fn metrics_of(a: &App, p: &mut Page) {
         each("cache_node_evicted_total", "counter", "Valid results that made room for others.", &|n| {
             n.stats.load().evicted as f64
         });
+        p.one(
+            "cache_node_moved_results_total",
+            "counter",
+            "Results found at the node where they were before nodes came or went, for all server groups together.",
+            s.cluster.moved_results.load(Relaxed) as f64,
+        );
         p.one(
             "shared_cache_bytes",
             "gauge",
@@ -1355,7 +1369,7 @@ fn metrics_of(a: &App, p: &mut Page) {
             (
                 "shared_not_stored_total",
                 "counter",
-                "Results kept out of the shared cache because it is full.",
+                "Results kept out of the shared cache because the quota is used up.",
                 |u, _| u.not_stored as f64,
             ),
             ("connections_open", "gauge", "Client connections.", |_, t| t.open.load(Relaxed) as f64),

@@ -9,7 +9,7 @@ use quick_cache::OptionsBuilder;
 use quick_cache::sync::Cache;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use tokio::sync::oneshot;
 
 type Key = u128;
@@ -27,6 +27,8 @@ pub struct Item {
     pub expires: u64,
     pub data: Bytes,
     pub owner: Arc<Owner>,
+    /// By a newer result, so it does not end for lack of room.
+    replaced: AtomicBool,
 }
 impl Item {
     /// The entry, the index by expiry and the allocator take about 200 bytes besides the result.
@@ -48,7 +50,7 @@ impl quick_cache::Weighter<Key, Arc<Item>> for Weigh {
     }
 }
 
-/// Counts valid results that had to go. A result that a newer one replaces ends here too.
+/// Counts valid results that had to make room. A result that a newer one replaces ends here too, and does not count.
 #[derive(Clone, Default)]
 struct Evicted {
     n: Arc<AtomicU64>,
@@ -64,7 +66,8 @@ impl quick_cache::Lifecycle<Key, Arc<Item>> for Evicted {
     }
     fn end_request(&self, s: Self::RequestState) {
         let now = now_ms();
-        self.n.fetch_add(s.iter().filter(|(_, i)| i.expires > now).count() as u64, Relaxed);
+        self.n
+            .fetch_add(s.iter().filter(|(_, i)| i.expires > now && !i.replaced.load(Relaxed)).count() as u64, Relaxed);
     }
 }
 
@@ -161,15 +164,19 @@ impl Store {
     pub fn put(&self, key: Key, group: &str, user: &str, created: u64, expires: u64, data: Bytes) -> Answer {
         let owner = self.owner(group, user);
         let version = self.version.fetch_add(1, Relaxed) + 1;
-        let item = Item { version, created, expires, data, owner };
+        let item = Item { version, created, expires, data, owner, replaced: AtomicBool::new(false) };
         item.owner.bytes.fetch_add(item.weight(), Relaxed);
         let (size, item, now) = (item.weight(), Arc::new(item), now_ms());
-        let old = self.map.peek(&key).filter(|o| o.created > created && o.expires > now);
+        let there = self.map.peek(&key);
+        let old = there.clone().filter(|o| o.created > created && o.expires > now);
         let (answer, result) = match old {
             Some(o) => (Answer::Newer, Some(o)),
             None if size > self.map.shard_capacity() => (Answer::TooLarge, None),
             None if expires <= now => (Answer::Stored { size: 0 }, None),
             None => {
+                if let Some(o) = there {
+                    o.replaced.store(true, Relaxed);
+                }
                 self.map.insert(key, item.clone());
                 self.due.lock().entry(expires / 1000 + 1).or_default().push((key, version));
                 (Answer::Stored { size }, Some(item))
@@ -290,9 +297,9 @@ mod tests {
         assert_eq!(t.users, [("u".to_string(), t.bytes)]);
         assert!(matches!(put(&s, 1000, 1, 60_000, 2 << 20), Answer::TooLarge));
         // The same key again takes no more space.
-        let n = s.stats("g").entries;
+        let (n, e) = (s.stats("g").entries, s.stats("g").evicted);
         (0..50).for_each(|i| drop(put(&s, 499, i + 2, 60_000, 5_000)));
-        assert_eq!(s.stats("g").entries, n);
+        assert_eq!((s.stats("g").entries, s.stats("g").evicted), (n, e));
         let s = Store::new(1 << 20, 10 << 10);
         put(&s, 1, 1, 60_000, 100);
         put(&s, 2, 1, 1, 100);

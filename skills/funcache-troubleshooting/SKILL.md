@@ -61,8 +61,11 @@ that old: ask first. If nothing is cached longer than 10 s, look for a `PROBLEM`
   only thing FunCache can do.
 - `usage` shows `waiting` queries: a limit of request units was reached. They wait instead of failing. The same for
   limits of the database, in `users` and `groups` under *Limits of the database*. Raise the limit if it is not intended.
-- A result is not found in the shared cache although another proxy has it: probably not worth it, see `shared_cache` in `explain`.
-- Slow answers from the shared cache: FoundationDB is far away or busy. `overview` says if it does not answer; the proxy then goes on without it.
+- A result is not found in the shared cache although another proxy has it: probably not worth it, see `shared_cache` in `explain`. If that says there are no cache nodes, start one: `funcache node`.
+- Slow answers from the shared cache: the cache node is far away or busy. `overview` names nodes that do not answer; others take their place, after at most `shared.timeout` (0.2 s) for queries that were
+  asking just then. If only some proxies cannot reach a node, look at the network and the firewall.
+- More queries on the database for a while: was a cache node lost, or were all restarted at once? Their results have to be made again.
+- `FoundationDB does not answer`: queries and cache nodes go on, but rules cannot be changed, and new nodes are not found. If changes are followed, results are used for `fallback_ttl` only.
 - Slow login: the proxy opens a connection to the server for each client. Use a connection pool in the application, or `[pool]` in FunCache.
 
 ## Connections

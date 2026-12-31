@@ -1,6 +1,6 @@
 ---
 name: funcache-operations
-description: Install, configure and run the FunCache proxy for MySQL and MariaDB. Configuration file, monitoring user, replicas and failover, several databases (server groups), limits for users and groups, FoundationDB as shared cache, Prometheus and Grafana, large numbers of connections. Use when asked to set up or change a FunCache deployment.
+description: Install, configure and run the FunCache proxy for MySQL and MariaDB. Configuration file, monitoring user, replicas and failover, several databases (server groups), limits for users and groups, cache nodes (a cache that proxies share), FoundationDB, Prometheus and Grafana, large numbers of connections. Use when asked to set up or change a FunCache deployment.
 license: Apache-2.0
 metadata:
   source: https://github.com/Percona-Lab/FunCache
@@ -33,8 +33,8 @@ does not start with unknown ones.
 
 | Question | Answer |
 |---|---|
-| Where to run it | On each application server, with a Unix socket and FoundationDB as the shared tier for expensive queries: `contrib/app-server/`, `docs/deployment.md`. Or a few central ones |
-| With FoundationDB? | With several proxies: they share results, rules and limits, and results survive a restart. With one proxy, local memory and a rules file are enough |
+| Where to run it | On each application server, with a Unix socket, and cache nodes that share the results of expensive queries: `contrib/app-server/`, `docs/deployment.md`. Or a few central ones |
+| With FoundationDB and cache nodes? | With several proxies. FoundationDB holds rules, limits and the list of nodes; the results are on the cache nodes. With one proxy, local memory and a rules file are enough |
 | `cache.local_size` | As much as the results in use need, plus about 1 KB for each. `report` says if results had to be removed too early |
 | Replicas | List all servers in `backend.address`, give `[monitor]` an account, and set `[reads] listen` for a port that reads from replicas. For PostgreSQL the account needs `pg_monitor` |
 | Several databases | One `[[group]]` each, with its own port. Rules, results and figures are separate |
@@ -42,6 +42,27 @@ does not start with unknown ones.
 | Limits | None by default. Look at `funcache usage --since 7d` first; then `funcache set quota --user '*' --max-connections 100` |
 
 FunCache follows the primary. It never promotes a server: something else must do the failover. Clients connect again after it.
+
+## Share results between proxies
+
+1. A FoundationDB cluster, on three machines if it should survive the loss of one: `configure new double ssd`, then `coordinators auto`. It stays small. Never run `configure new` on a cluster that is in use: it is for an empty one.
+2. **At least one cache node**, or nothing is shared: `funcache node -c node.toml`, see `contrib/cache-node/`:
+
+   ```toml
+   [fdb]
+   cluster_file = "/etc/foundationdb/fdb.cluster"
+   [node]
+   listen = "10.0.0.5:3390"    # reachable for all proxies, and for nobody else
+   size = "8GB"
+   ```
+3. In the proxies, `[fdb]` with the same `cluster_file` (and `prefix`, if set). They find the nodes by themselves: `funcache status`, under `shared_cache.nodes`.
+
+- **Add a node:** start it. **Remove or restart one:** stop it with SIGTERM, one at a time; it hands its results to the others first (`node.leave_time`). Nothing is lost.
+- **A node that is lost** costs its part of the results, 1/n with n nodes of the same size. Nothing has to be done.
+- Who can read FoundationDB can read all shared results: limit access to both ports.
+- **Builds until December 2026** kept results in FoundationDB, without cache nodes. Settings for them moved from `[fdb]` to `[shared]`; the log names those that have no effect any more.
+
+Details: `docs/shared-cache.md`, or the MCP resource `funcache://docs/shared-cache`.
 
 ## Follow changes in the database
 
@@ -79,8 +100,8 @@ It speaks plain HTTP. Across untrusted networks, use a tunnel or a proxy with TL
 
 ## Watch it
 
-- Prometheus: `GET /metrics`, dashboard in `contrib/grafana/funcache.json`.
-- Alert on: no primary server, changes not followed, FoundationDB not answering, shared cache full, queries waiting for a limit, database time saved near zero or negative.
+- Prometheus: `GET /metrics`, dashboard in `contrib/grafana/funcache.json`. Its second row counts what is broken now.
+- Alert on: no primary server, changes not followed, FoundationDB or a cache node not answering, queries waiting for a limit, database time saved near zero or negative.
 - After every change: `funcache report --since 10m`.
 
 ## Many connections

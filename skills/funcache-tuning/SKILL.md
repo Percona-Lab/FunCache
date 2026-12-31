@@ -65,8 +65,8 @@ what was done in vain, and how the same requests would have gone with other sett
 - A negative value, or many *unused* refreshes: turn refreshing off for that query (`prefetch: false`) or lengthen its TTL.
 - "Returned the same result as before" near 100%: a longer TTL would save work without a visible difference.
 - "Asked for a result that had been removed": `cache.local_size` is too small.
-- The shared cache is asked only for patterns where that saves time (`fdb.share = "auto"`): `explain` shows `shared_cache` with the measured times and the reason. It pays off with
-  several proxies and slow queries, hardly for queries of 1 ms on a database nearby. `share = "always"` if it should take load off the database whatever the latency.
+- The shared cache is asked only for patterns where that saves time (`shared.share = "auto"`): `explain` shows `shared_cache` with the measured times and the reason. It pays off with
+  several proxies and slow queries, hardly for queries of 1 ms on a database nearby. It needs at least one cache node (`funcache node`). `share = "always"` if it should take load off the database whatever the latency.
 - Queries "not cacheable" have a reason with them. `no_rule` can be changed here; others need a change in the application, see
   the skill `funcache-in-code`.
 - One proxy measures its own traffic. Use `all_proxies` (`--all-nodes`) to add them up.
