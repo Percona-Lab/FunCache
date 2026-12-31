@@ -79,6 +79,17 @@ impl Slots {
         l.waiting.push_back(tx);
         Err(rx)
     }
+    /// A slot, if one is free and nobody waits for it.
+    fn enter_if_free(self: &Arc<Self>) -> Option<Slot> {
+        let mut l = self.line.lock();
+        let all = l.running + 1;
+        if !l.waiting.is_empty() || l.running >= self.room(&l, all) {
+            return None;
+        }
+        l.peak = l.peak.max(all);
+        l.running = all;
+        Some(Slot(self.clone()))
+    }
     /// Let in as many as there is room for.
     fn wake(self: &Arc<Self>) {
         loop {
@@ -195,13 +206,9 @@ impl DbLimits {
         } else if self.trial() {
             h.queries = self.queries.would(1000).await.then_some(1000);
             h.time = self.time.would(guess).await.then_some(guess);
-            let full = self.slots.on() && {
-                let l = self.slots.line.lock();
-                l.running >= self.slots.room(&l, l.running + 1)
-            };
-            w.would = h.queries.is_none() || h.time.is_none() || full;
-            // Of those that would wait, none runs yet.
-            h.slot = (self.slots.on() && !full).then(|| self.slots.enter(true).ok()).flatten();
+            // Of those that would wait, none holds a slot.
+            h.slot = self.slots.on().then(|| self.slots.enter_if_free()).flatten();
+            w.would = h.queries.is_none() || h.time.is_none() || self.slots.on() && h.slot.is_none();
         } else {
             let q = self.quota.load_full();
             let until = Some(self.wait_ms()).filter(|ms| *ms > 0);
@@ -253,13 +260,13 @@ impl DbLimits {
 
     /// For a refresh: only if there is room right now.
     pub async fn enter_if_free(self: &Arc<Self>) -> Option<Held> {
-        if self.slots.on() && !self.trial() {
-            let l = self.slots.line.lock();
-            if !l.waiting.is_empty() || l.running >= self.slots.room(&l, l.running + 1) {
-                return None;
-            }
-        }
-        self.enter(Instant::now(), 0, true).await.ok().map(|x| x.0)
+        let slot = match self.slots.on() {
+            true if self.trial() => self.slots.enter(true).ok(),
+            // Several refreshes at once must not take the same one.
+            true => Some(self.slots.enter_if_free()?),
+            false => None,
+        };
+        Some(Held { of: self.clone(), queries: Some(0), time: Some(0), slot, start: Some(Instant::now()) })
     }
 }
 

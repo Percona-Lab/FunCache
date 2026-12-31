@@ -1478,7 +1478,8 @@ def server_groups(_):
         time.sleep(0.3)
     eq(full("b"), False)
     # 20 MB of new results against a limit of 2 MB.
-    assert 1_700_000 < use()["a"]["shared_bytes"] < 2_600_000, use()["a"]
+    n = use()["a"]["shared_bytes"]
+    assert 1_700_000 < n < 2_600_000, f"{n} bytes in the shared cache"
     for text in ("server group", "8.0 MB", "of 3"):
         assert text in P.ctl("groups"), P.ctl("groups")
     P.ctl("-g", "a", "flush", "--all")
@@ -2136,7 +2137,9 @@ def prefetch_seen_in_a_capture(P):
     text = p.communicate(timeout=30)[0]
     eq(p.returncode, 0, text)
     raw = gzip.open(out, "rt").read()
-    for x in ("secret-value", RP if len(RP) > 6 else "", "binlog-pw", f":{P.port}"): assert not x or x not in raw, x
+    for x in ("secret-value", RP if len(RP) > 6 else "", "binlog-pw"): assert not x or x not in raw, x
+    # Not after a quote: a number can have the same digits.
+    assert not re.search(rf'[^"]:{P.port}\b', raw), "address"
     assert "select n, ? from cap where id = ?" in raw and ".cap" in raw
     tool = lambda *a: subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools/capture.py"), *a], capture_output=True, text=True, check=True).stdout
     j = json.loads(tool(out, "--json")); m = j["misses"]
@@ -2335,7 +2338,8 @@ def shared_where_worth_it(A, B):
     e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, fast(1)))["shared_cache"]
     assert e["used"] is False and e["query_ms"] < 20 * e["lookup_ms"], e
     for i in range(4):
-        r = q(a, slow(i)); time.sleep(0.2); eq(q(b, slow(i)), r, "worth it: from the other proxy")
+        before = B.totals(); r = q(a, slow(i)); time.sleep(0.2); t = time.time(); got = q(b, slow(i))
+        eq(got, r, f"worth it: {i} from the other proxy; {time.time() - t:.3f} s, {[(k, x, before.get(k)) for k, x in B.totals().items() if x != before.get(k)]}")
     e = json.loads(B.ctl("explain", "--user", "app", "--database", DB, slow(1)))["shared_cache"]
     assert "used" in e, e
     assert "a lookup takes" in B.ctl("report")

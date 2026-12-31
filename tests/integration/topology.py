@@ -180,9 +180,10 @@ class Follower:
     def reset_log(self, to):
         """Somebody resets the binary log: what is read from it then can't be continued. MariaDB refuses this while the log is being read."""
         c = self.P.connect()
-        for i in range(8):
+        # Mostly one change before and one after it: then the log looks the same as before.
+        for i in range(16):
             one(c, SQL)
-            for _ in range(i % 4 + 1):
+            for _ in range((1, 1, 4, 1, 2)[i % 5]):
                 self.write(to)
             to.run("reset binary logs and gtids")
             time.sleep(i % 3 * 0.3)

@@ -360,6 +360,9 @@ pub struct Place {
     /// Identifies the server.
     server: String,
     pos: Position,
+    /// How often somebody had reset something on the server.
+    #[serde(default)]
+    resets: u64,
 }
 
 /// Take in what is new.
@@ -552,7 +555,7 @@ impl Announcer {
         let (now, end) = kind.position(&mut side).await?;
         let known = self.place.as_ref().filter(|p| {
             // Without GTIDs, and on Galera with MariaDB, positions mean something on one server only.
-            now.reached(&p.pos) && (p.server == kind.id || !kind.local)
+            now.reached(&p.pos) && if p.server == kind.id { p.resets == kind.resets } else { !kind.local }
         });
         let start = known.map_or(&now, |p| &p.pos).clone();
         let reset = known.is_none();
@@ -567,7 +570,7 @@ impl Announcer {
 
         // Announced again later: a change can be in the log before others see it. (when, tables, position)
         let mut again: VecDeque<(Instant, Vec<String>, Position)> = VecDeque::new();
-        let place = |pos: &Position| Some(Place { server: kind.id.clone(), pos: pos.clone() });
+        let place = |pos: &Position| Some(Place { server: kind.id.clone(), pos: pos.clone(), resets: kind.resets });
         if reset {
             tracing::info!("{}: following the binary log of {} from now on", app.cfg.cluster, server.address);
             let b = Batch { end, ..Default::default() };
@@ -697,6 +700,12 @@ async fn ask(c: &mut BackConn, q: &str) -> Result<Vec<Row>> {
     tokio::time::timeout(Duration::from_secs(20), rows(c, q)).await.map_err(|_| anyhow!("no answer"))?
 }
 
+/// The number of RESET statements that the server has run.
+async fn resets(c: &mut BackConn) -> Result<u64> {
+    let r = ask(c, "show global status like 'Com_reset'").await?;
+    Ok(r.first().and_then(|r| get(r, "value").parse().ok()).unwrap_or(0))
+}
+
 /// What can be done with this server.
 struct Kind {
     id: String,
@@ -708,6 +717,9 @@ struct Kind {
     margins: Vec<Duration>,
     /// Where the log of this server was when we looked last. It never goes back, unless somebody resets it.
     seen: Mutex<Vec<Position>>,
+    /// How many RESET statements the server has run. After a reset of the log and as many new changes as before, everything
+    /// else looks the same. RESET REPLICA counts too, and FLUSH STATUS may; then we start over for nothing, which is harmless.
+    resets: u64,
 }
 
 impl Kind {
@@ -743,6 +755,8 @@ impl Kind {
             gtid: maria || v("gtid_mode") == "ON",
             local: maria && galera,
             margins: vec![],
+            // Before the first look at the position.
+            resets: resets(c).await?,
             seen: Default::default(),
         };
         let s = k.status(c).await?;
@@ -784,8 +798,10 @@ impl Kind {
     async fn position(&self, c: &mut BackConn) -> Result<(Position, Option<Position>)> {
         let (now, file) = self.end(c).await?;
         let new: Vec<_> = [Some(now.clone()), file.clone()].into_iter().flatten().collect();
+        // After the position: a reset in between is found the next time.
+        let same = resets(c).await? == self.resets;
         let mut seen = self.seen.lock();
-        if !new.iter().zip(&*seen).all(|(n, s)| n.reached(s)) {
+        if !same || !new.iter().zip(&*seen).all(|(n, s)| n.reached(s)) {
             return Err(Reset("the binary log has been reset".into()).into());
         }
         *seen = new;
