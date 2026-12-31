@@ -214,7 +214,7 @@ The other proxies get the tables through FoundationDB, several writes in one ste
 
 `cache/room.rs`, for local memory and cache nodes alike. The usual order, what was used least recently or least often leaves first, counts hits. But a result that took 2 s to compute is worth more than one that took 0.2 ms.
 So each result has a value: how often it was used × what a miss would cost ÷ its size, plus the level at which the last ones left. The lowest value leaves first, and since the level rises, a result that nobody asks for any more gets there in the end, however
-expensive it was. This is known as GreedyDual-Size with frequency. The idea to look at the cost comes from ReadySet. There is nothing to set.
+expensive it was. How often a result was used is remembered for a while after it had to leave. This is known as GreedyDual-Size with frequency. The idea to look at the cost comes from ReadySet. There is nothing to set.
 
 The cost is the time that the database took. In local memory, if the shared cache is worth asking, it is the time of a lookup there, plus that of the database as often as the result is not found.
 
@@ -222,13 +222,13 @@ Simulated in a unit test (`saves_more_time_than_the_usual_order`), with some res
 
 | | Order before (the library `quick_cache`, looks at uses only) | Now |
 |---|---|---|
-| Costs differ widely between queries | 40% | **18%** |
-| All cost the same | 45% | 44% |
-| Costs differ, and half of the requests are for something asked only once | 72% | **64%** |
-| All cost the same, half asked only once | 76% | 78% |
+| Costs differ widely between queries | 34% | **20%** |
+| Costs differ, and half of the requests are for something asked only once | 69% | **64%** |
+| All cost the same | 38% | 39% |
+| All cost the same, half asked only once | 73% | 76% |
 
-These are simulations, not measurements of an application. The share of queries answered from the cache can fall a little while the time saved rises, 62% to 57% in one of them. That is intended.
-It costs about 120 bytes more for each result, and when a full cache changes a lot it is slower: 8 to 9 million operations per second, one in ten of them a new result, instead of 9 to 15, on 8 cores. Both are far more than a proxy handles. Mere lookups are faster than before.
+These are simulations, not measurements of an application. The share of queries answered from the cache can fall a little while the time saved rises, 62% to 58% in the first of them. That is intended.
+It costs about 150 bytes more for each result, and when a full cache changes a lot it is slower: 8 to 9 million operations per second, one in ten of them a new result, instead of 9 to 15, on 8 cores. Both are far more than a proxy handles. Mere lookups are faster than before.
 
 ## Memory
 
