@@ -282,11 +282,11 @@ mod tests {
         assert_eq!((s.stats("g").entries, s.stats("g").evicted), (n, e));
         let s = Store::new(1 << 20, 10 << 10);
         put(&s, 1, 1, 60_000, 100);
-        put(&s, 2, 1, 1, 100);
+        put(&s, 2, 1, 200, 100);
         std::thread::sleep(std::time::Duration::from_millis(2_100));
         s.sweep();
         assert_eq!(s.stats("g").entries, 1);
-        put(&s, 1, 3, 1, 100);
+        put(&s, 1, 3, 200, 100);
         std::thread::sleep(std::time::Duration::from_millis(2_100));
         s.sweep();
         assert!(s.stats("g").users.is_empty() && s.stats("g").bytes == 0);
