@@ -371,7 +371,7 @@ def own_writes_and_transactions(X):
         with c.cursor().copy("copy ow(id, a) from stdin") as cp: cp.write_row((100, 1))
         eq(one(c, q), 78, "after COPY")
         with c.pipeline(): c.execute("insert into ow values (101, 1)"); admin.execute("update ow set a = 79 where id = 1")
-        eq(one(c, q), 79, "after a pipeline")
+        eq(one(c, q), 79, "after a pipeline"); time.sleep(0.01)
         one(c, q); admin.execute("update ow set a = 80 where id = 1")
         with c.transaction(): eq(one(c, q), 80, "in a transaction")
         eq(one(c, q), 79)

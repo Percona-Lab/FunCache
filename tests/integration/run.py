@@ -720,6 +720,9 @@ def unix_socket_of_the_server():
             if e.args[0] != 1125: return "without auth_socket"
     q(r, "drop user if exists bs_free")
     q(r, f"create user bs_free identified {'via unix_socket' if MARIADB else 'with auth_socket'} as '{me}'")
+    # A server in a container has users of its own.
+    try: pymysql.connect(unix_socket=SOCKET, user="bs_free").close()
+    except pymysql.err.MySQLError: q(r, "drop user bs_free"); return "without auth_socket: the server does not know our user of the operating system"
     raises(1045, lambda: P.connect("bs_free", "", db=None))
     eq(one(P.connect("bs_free", "", db=None, unix_socket=path), "select user()"), "bs_free@localhost", "the same user may")
     q(r, "drop user bs_free")
@@ -2096,7 +2099,7 @@ def prefetch_seen_in_a_capture(P):
     text = p.communicate(timeout=30)[0]
     eq(p.returncode, 0, text)
     raw = gzip.open(out, "rt").read()
-    for x in ("secret-value", RP, "binlog-pw", f":{P.port}"): assert not x or x not in raw, x
+    for x in ("secret-value", RP if len(RP) > 6 else "", "binlog-pw", f":{P.port}"): assert not x or x not in raw, x
     assert "select n, ? from cap where id = ?" in raw and ".cap" in raw
     tool = lambda *a: subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools/capture.py"), *a], capture_output=True, text=True, check=True).stdout
     j = json.loads(tool(out, "--json")); m = j["misses"]

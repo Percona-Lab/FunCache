@@ -164,9 +164,14 @@ class Follower:
         """Everybody sees what is written now, and then it comes from the cache again."""
         for port in (False, True) if reads else (False,):
             c = self.P.connect(port)
+            def seen():
+                nonlocal c
+                try: return one(c, SQL) == self.n
+                except pymysql.err.Error:  # A switch can end the session. Clients connect again then.
+                    c = self.P.connect(port); raise
             for _ in range(3):
                 self.write(to)
-                wait(lambda: one(c, SQL) == self.n, limit, f"change {self.n} seen, reads={port}")
+                wait(seen, limit, f"change {self.n} seen, reads={port}")
             h = self.hits()
             wait(lambda: (one(c, SQL), self.hits() > h + 5)[1], 10, "cached again")
             eq(one(c, SQL), self.n, "result")
