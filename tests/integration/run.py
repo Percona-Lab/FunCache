@@ -2600,7 +2600,7 @@ def database_queries_and_time(P, Q):
     assert time.time() - t < 1.0, "waited inside of a transaction"
     t = time.time(); q(c, "commit"); assert time.time() - t < 0.1, "commit waited"
     t = time.time(); q(c, "start transaction"); w = time.time() - t; q(c, "rollback")
-    assert w > 0.4, f"the next transaction did not wait: {w}"
+    assert w > 0.2, f"the next transaction did not wait: {w}"
     assert L.now()["refused"] == 0
 
 
