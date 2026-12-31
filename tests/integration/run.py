@@ -2493,7 +2493,7 @@ def database_timeout(P):
 @test("load1")
 def database_trial(P):
     """Nothing waits or fails, but it is counted."""
-    L = Load(P); v = table("slowtr", rows=1, slow=0.2)
+    L = Load(P); v = table("slowtr", rows=1, slow=0.5)
     L.limit(database_running=1, database_timeout="100ms", database_wait="1ms", database_trial="true")
     cs = [L.at() for _ in range(4)]
     t = time.time(); parallel(4, lambda i: one(cs[i], f"select u from {v}")); assert time.time() - t < 0.65

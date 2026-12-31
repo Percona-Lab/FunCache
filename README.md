@@ -50,7 +50,7 @@ mysql -h 127.0.0.1 -P 3307 -u app -p
 Nothing is cached until a rule or a comment says so.
 
 **For several application servers**: a small FunCache on each, reached through a Unix socket, answers fast queries from its own memory. A FoundationDB cluster behind them shares the results of expensive queries, and each of those runs once for
-all servers. FunCache finds out by itself which ones are worth it. [How to set it up, and what to expect](docs/deployment.md).
+all servers. FunCache finds out by itself which ones are worth it. [How to set it up, and what to expect](docs/deployment.md). A query that is not in the cache takes about 0.03 ms longer: [measured beside other proxies](docs/latency.md).
 
 ## Choosing what to cache
 
@@ -229,6 +229,6 @@ The [test suites of MySQL and MariaDB](tests/suites/README.md) also run through 
 
 The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
 
-More: [where to run it](docs/deployment.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
+More: [where to run it](docs/deployment.md), [what it adds to a query](docs/latency.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
 
 Licensed under [Apache 2.0](LICENSE).
