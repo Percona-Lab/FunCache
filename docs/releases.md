@@ -41,6 +41,7 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 - **`SHOW WARNINGS` and `@@warning_count` after a result from the cache** could give the warnings of an older statement of the same connection. This also holds for a query of a client whose idle connection was used for a refresh in between.
 - **Clients that read slowly held up others that wanted the same large result.** If a result turns out too large to be cached, the waiting clients run the query themselves, at most `max_same_query` at a time. Each now counts only until its answer begins, not until its client has read everything.
 - **With `invalidation.writes`, an outdated result after a write:** if several clients wrote to the same table within about a millisecond on a busy machine, a result from just before one of these writes could be used again, until the next write to the table or the end of its time to live. 27.1.1 has this fault. Following the log of the server (`invalidation.enabled`) is not affected.
+- **Deleted rows in results after `DELETE FROM a USING t AS a ...`** (MySQL, MariaDB): FunCache took the alias for the table. With `invalidation.writes`, results of the table stayed until the end of their time to live; with the log, the session that deleted could still get them for a moment. 27.1.1 has this fault.
 
 ## 27.1.1 (2027-01-01)
 
