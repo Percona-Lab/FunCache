@@ -1,7 +1,7 @@
 //! One client connection and its server connection.
 
 use super::bson::{self, Build, elems};
-use super::cursors::{Parts, Plan, Source, store};
+use super::cursors::{Parts, Plan, Source, like_ours, store};
 use super::exchange::{ask, exchange, rerun};
 use super::login::{self, User};
 use super::wire::{Msg, failure, length};
@@ -477,6 +477,10 @@ impl Session {
             let x = self.run(&raw, Want { finished, ..Default::default() }).await?;
             let fault = self.fault(&x);
             self.q.ran(&d, &x, fault);
+            // CursorNotFound
+            if x.error == Some(43) && key == b"getMore" && self.now.command().int().is_some_and(like_ours) {
+                self.q.app.mongo.cursors.strange();
+            }
             // Not allowed, or no such command: then it has done nothing.
             if matches!(x.error, Some(13 | 59)) {
                 wrote.clear();

@@ -2,11 +2,12 @@
 //!
 //! The monitoring user only looks. Nothing here changes a server; failover is somebody else's job.
 
-use crate::config::{Config, Monitor, Protocol};
+use crate::config::{Addresses, Config, Monitor, Protocol};
 use crate::live::Live;
 use crate::log_in;
 use crate::mongo;
 use crate::mysql::backend::{BackConn, Backend, ServerInfo, rows};
+use crate::names;
 use crate::pgsql::{auth, topology as pg};
 use crate::stats::now_ms;
 use anyhow::{Context, Result};
@@ -25,6 +26,8 @@ type Row = HashMap<String, Option<String>>;
 
 pub struct Server {
     pub address: String,
+    /// The address in the configuration whose name leads here, among others.
+    pub origin: Option<String>,
     /// Named in the configuration, as opposed to found.
     configured: AtomicBool,
     /// For TLS.
@@ -101,6 +104,7 @@ pub struct View {
 
 /// The settings that are needed here.
 struct Settings {
+    addresses: Addresses,
     monitor: Monitor,
     reader: Option<crate::secrets::Login>,
     max_lag: u64,
@@ -108,6 +112,7 @@ struct Settings {
 impl Settings {
     fn of(cfg: &Config) -> Self {
         Settings {
+            addresses: cfg.backend.address.clone(),
             monitor: cfg.monitor.clone(),
             reader: cfg.invalidation.enabled.then(|| cfg.invalidation_account("")),
             max_lag: cfg.reads.max_lag.0,
@@ -119,6 +124,9 @@ pub struct Topology {
     cfg: Live<Settings>,
     /// Who asks which server.
     watchers: Mutex<Vec<(Arc<Server>, AbortHandle)>>,
+    /// Looks for the addresses behind names, and what it has found.
+    finder: Mutex<Option<AbortHandle>>,
+    behind: Mutex<HashMap<String, Vec<String>>>,
     pub servers: ArcSwap<Vec<Arc<Server>>>,
     pub view: watch::Sender<Arc<View>>,
     /// The last primary, also while there is none.
@@ -144,17 +152,20 @@ enum Look {
 const ROUNDING_MS: u64 = 1_000;
 const MAX_SERVERS: usize = 64;
 const FORGET_MS: u64 = 600_000;
+/// So long we remember a primary that is gone, also from the names. Until then a writable replica is no replacement.
+const FORGET_PRIMARY_MS: u64 = 60_000;
 
 /// For a Unix socket there is no name, and no TLS.
 pub fn name_of(address: &str) -> Option<ServerName<'static>> {
     let host = address.rsplit_once(':').map_or(address, |x| x.0).trim_matches(['[', ']']).to_string();
     ServerName::try_from(host).ok()
 }
-fn server(address: &str, configured: bool) -> Arc<Server> {
+fn server(address: &str, configured: bool, origin: Option<&str>) -> Arc<Server> {
     Arc::new(Server {
         address: address.into(),
+        origin: origin.map(String::from),
         configured: AtomicBool::new(configured),
-        name: name_of(address),
+        name: name_of(origin.unwrap_or(address)),
         info: Default::default(),
         seen: Default::default(),
         sessions: AtomicU64::new(0),
@@ -210,6 +221,10 @@ impl Server {
     pub fn configured(&self) -> bool {
         self.configured.load(Relaxed)
     }
+    /// As it is called in the configuration, for example where it has an account of its own.
+    pub fn named(&self) -> &str {
+        self.origin.as_deref().unwrap_or(&self.address)
+    }
     /// How old the data here can be, at most. None = unknown.
     pub fn behind_ms(&self) -> Option<u64> {
         let s = self.seen.load();
@@ -221,13 +236,15 @@ impl Server {
 
 impl Topology {
     pub fn new(cfg: &Config) -> Self {
-        let servers: Vec<_> = cfg.backend.address.0.iter().map(|a| server(a, true)).collect();
+        let servers: Vec<_> = cfg.backend.address.0.iter().map(|a| server(a, true, None)).collect();
         let first = servers[0].clone();
         let fixed = !cfg.monitor.on() && cfg.protocol != Protocol::Mongodb;
         let view = View { kind: "single", primary: fixed.then(|| first.clone()), ..Default::default() };
         Topology {
             cfg: Live::new(Settings::of(cfg)),
             watchers: Default::default(),
+            finder: Default::default(),
+            behind: Default::default(),
             servers: ArcSwap::from_pointee(servers),
             view: watch::Sender::new(Arc::new(view)),
             last: Mutex::new(fixed.then_some(first)),
@@ -278,13 +295,107 @@ impl Topology {
     /// Watch the servers for as long as the process runs.
     pub fn start(self: &Arc<Self>, b: &Arc<Backend>) {
         if self.monitored() {
-            self.servers.load().iter().for_each(|s| self.watch(b, s.clone()));
+            self.watch_all(b);
+            self.find(b);
+        }
+    }
+
+    /// Except for those of which we do not know yet whether the name means several servers.
+    fn watch_all(self: &Arc<Self>, b: &Arc<Backend>) {
+        for s in self.servers.load().iter().filter(|s| s.origin.is_some() || !names::is_name(&s.address)) {
+            self.watch(b, s.clone());
+        }
+    }
+
+    /// Look up the names in the configuration now, and then again and again.
+    fn find(self: &Arc<Self>, b: &Arc<Backend>) {
+        let (me, b) = (self.clone(), b.clone());
+        let task = names::any(&self.cfg.addresses).then(|| {
+            tokio::spawn(async move {
+                loop {
+                    let all: Vec<_> = me.cfg.addresses.0.iter().filter(|a| names::is_name(a)).cloned().collect();
+                    for name in all {
+                        let found = names::look_up(&name).await;
+                        me.found(&b, &name, found.unwrap_or_default());
+                    }
+                    tokio::time::sleep(names::AGAIN).await;
+                }
+            })
+            .abort_handle()
+        });
+        if let Some(old) = std::mem::replace(&mut *self.finder.lock(), task) {
+            old.abort();
+        }
+    }
+
+    /// The servers behind a name. Empty = unknown.
+    fn found(self: &Arc<Self>, b: &Arc<Backend>, name: &str, all: Vec<String>) {
+        let mut last = self.last.lock();
+        let old = self.servers.load_full();
+        let mut servers = Vec::clone(&old);
+        let mine = |s: &Arc<Server>| s.origin.as_deref() == Some(name);
+        let several = all.len() > 1 || !all.is_empty() && old.iter().any(mine);
+        if several && self.cfg.addresses.0.iter().any(|a| a == name) {
+            let mut twins = self.twins.lock();
+            let before = self.behind.lock().insert(name.into(), all.clone()).unwrap_or_default();
+            // Another server can get an address that became free. And with no server left, a second way to one is welcome.
+            let none = !old.iter().any(|s| s.seen.load().facts.is_some());
+            for a in before.iter().filter(|a| none || !all.contains(a)) {
+                twins.remove(a);
+            }
+            servers.retain(|s| {
+                let seen = s.seen.load();
+                let recent = || seen.down_since + FORGET_PRIMARY_MS > now_ms();
+                let remembered = last.as_ref().is_some_and(|l| Arc::ptr_eq(l, s)) && recent();
+                match () {
+                    _ if mine(s) => all.contains(&s.address) || seen.facts.is_some() || remembered,
+                    // Found by other means before.
+                    _ if all.contains(&s.address) => s.configured(),
+                    _ => s.address != name,
+                }
+            });
+            for a in all.iter().filter(|a| !twins.contains(*a)) {
+                if servers.len() < MAX_SERVERS && !servers.iter().any(|s| s.address == *a) {
+                    servers.push(server(a, false, Some(name)));
+                }
+            }
+        }
+        let here = |s: &Arc<Server>, all: &[Arc<Server>]| all.iter().any(|x| Arc::ptr_eq(x, s));
+        let new: Vec<_> = servers.iter().filter(|s| !here(s, &old)).collect();
+        let gone: Vec<_> = old.iter().filter(|s| !here(s, &servers)).collect();
+        if !new.is_empty() || !gone.is_empty() {
+            let list = |v: &[&Arc<Server>]| v.iter().map(|s| s.address.as_str()).collect::<Vec<_>>().join(", ");
+            let gone: Vec<_> = gone.into_iter().filter(|s| s.address != name).collect();
+            if !new.is_empty() {
+                tracing::info!("{name} leads to {}", list(&new));
+            }
+            if !gone.is_empty() {
+                tracing::info!("{name} does not lead to {} any more", list(&gone));
+            }
+            self.watchers.lock().retain(|(s, w)| {
+                let stays = here(s, &servers);
+                if !stays {
+                    w.abort();
+                }
+                stays
+            });
+            if last.as_ref().is_some_and(|l| !here(l, &servers)) {
+                *last = None;
+            }
+            self.servers.store(Arc::new(servers.clone()));
+            self.decide(&mut last, &servers);
+        }
+        for s in servers.iter().filter(|s| s.named() == name) {
+            self.watch(b, s.clone());
         }
     }
 
     /// Nobody asks the servers any more.
     pub fn stop(&self) {
         self.watchers.lock().drain(..).for_each(|w| w.1.abort());
+        if let Some(f) = self.finder.lock().take() {
+            f.abort();
+        }
     }
 
     /// Other servers, or another way to look at them. Sessions on servers that remain are not touched.
@@ -295,7 +406,7 @@ impl Topology {
         let same = format!("{:?}", new.monitor) == format!("{:?}", self.cfg.monitor) && new.reader == self.cfg.reader;
         self.cfg.set(new);
         let old = self.servers.load_full();
-        let named = |s: &Arc<Server>| all.backend.address.0.contains(&s.address);
+        let named = |s: &Arc<Server>| all.backend.address.0.iter().any(|a| a == s.named());
         let peers: HashSet<String> = (old.iter().filter(|s| named(s)))
             .filter_map(|s| s.seen.load().facts.clone())
             .flat_map(|f| f.peers.into_iter().map(|p| p.0.to_lowercase()))
@@ -304,9 +415,15 @@ impl Topology {
         let stays = |s: &&Arc<Server>| {
             named(s) || found && (!s.configured() || peers.contains(&s.address.to_lowercase())) && old.iter().any(named)
         };
-        let of = |a: &String| old.iter().find(|s| s.address == *a).cloned().unwrap_or_else(|| server(a, true));
-        let mut servers: Vec<_> = all.backend.address.0.iter().map(of).collect();
-        servers.iter().for_each(|s| s.configured.store(true, Relaxed));
+        let monitored = self.monitored();
+        let of = |a: &String| {
+            // Without somebody who asks the servers, a name is one server, whatever it leads to.
+            let known = |s: &&Arc<Server>| s.named() == a && (monitored || s.origin.is_none());
+            let known: Vec<_> = old.iter().filter(known).cloned().collect();
+            if known.is_empty() { vec![server(a, true, None)] } else { known }
+        };
+        let mut servers: Vec<_> = all.backend.address.0.iter().flat_map(of).collect();
+        servers.iter().for_each(|s| s.configured.store(s.origin.is_none(), Relaxed));
         for s in old.iter().filter(stays).filter(|s| !named(s)) {
             s.configured.store(false, Relaxed);
             servers.push(s.clone());
@@ -331,23 +448,25 @@ impl Topology {
         self.servers.store(Arc::new(servers.clone()));
         if !self.monitored() {
             servers.iter().for_each(|s| s.seen.store(Default::default()));
+            self.finder.lock().take().iter().for_each(|f| f.abort());
             *last = Some(servers[0].clone());
             self.view.send_replace(Arc::new(View { kind: "single", primary: last.clone(), ..Default::default() }));
             return;
         }
-        for s in &servers {
-            if !self.watchers.lock().iter().any(|w| Arc::ptr_eq(&w.0, s)) {
-                self.watch(b, s.clone());
-            }
-        }
+        self.watch_all(b);
+        self.find(b);
         self.decide(&mut last, &servers);
     }
 
+    /// Unless somebody does already.
     fn watch(self: &Arc<Self>, b: &Arc<Backend>, s: Arc<Server>) {
+        if self.watchers.lock().iter().any(|w| Arc::ptr_eq(&w.0, &s) && !w.1.is_finished()) {
+            return;
+        }
         let (me, b) = (self.clone(), b.clone());
         let server = s.clone();
         let task = tokio::spawn(async move {
-            let account = me.cfg.monitor.login(&s.address);
+            let account = me.cfg.monitor.login(s.named());
             let mut conn: Option<Look> = None;
             let mut failed = 0;
             loop {
@@ -472,8 +591,10 @@ impl Topology {
         }
         // The same server under another address, or found once and gone for long.
         if let Some(me) = servers.iter().position(|x| Arc::ptr_eq(x, s)).filter(|_| !s.configured()) {
-            let twin = id(me).is_some() && (0..servers.len()).any(|i| i != me && id(i) == id(me));
-            let gone = seen[me].down_since > 0 && seen[me].down_since + FORGET_MS < now_ms();
+            // An address behind a name of the configuration is better than one that we have found.
+            let better = |i: usize| s.origin.is_none() || servers[i].configured() || servers[i].origin.is_some();
+            let twin = id(me).is_some() && (0..servers.len()).any(|i| i != me && id(i) == id(me) && better(i));
+            let gone = s.origin.is_none() && seen[me].down_since > 0 && seen[me].down_since + FORGET_MS < now_ms();
             if twin {
                 self.twins.lock().insert(s.address.to_lowercase());
             }
@@ -491,7 +612,7 @@ impl Topology {
                 let new = !twin && !known.contains(&a.to_lowercase()) && id.is_none_or(|i| !ids.contains(&i));
                 if new && servers.len() < MAX_SERVERS && !servers.iter().any(|x| x.address == a) {
                     tracing::info!("found server {a} through {}", s.address);
-                    let n = server(&a, false);
+                    let n = server(&a, false, None);
                     servers.push(n.clone());
                     self.watch(b, n);
                 }

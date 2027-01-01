@@ -26,6 +26,7 @@ max_connections = 10000
 
 [backend]
 # One server, or a list of the servers of a replication group: ["db1:3306", "db2:3306"]. The list needs [monitor].
+# With it, a name that leads to several addresses, such as a headless Service of Kubernetes, is such a list as well.
 # The path of a Unix socket works, too: "/var/run/mysqld/mysqld.sock". See docs/connections.md.
 address = "127.0.0.1:3306"
 # disabled, preferred, required (both encrypt without checking the certificate), or verify (needs ca).

@@ -80,6 +80,22 @@ connect, with the port of the primary. If that does not fit, list the servers in
 reachable from the proxy. `discover = false` uses the listed servers only.
 Other programs that read the binary log can show up as a server that does not answer. It is never used, and does no harm.
 
+**A name with several addresses,** such as a headless Service of Kubernetes: with `[monitor]`, and always with MongoDB, each address is a server, as if all of them were in the list. So one name is enough, and nobody has to change the configuration when servers come and go:
+
+```toml
+[backend]
+address = "db-nodes.shop.svc:3306"
+```
+
+- FunCache looks the name up again every 5 seconds. A new address is a new server. An address that is gone is dropped as soon as its server does not answer any more; while it still answers, it stays. If the lookup fails, everything stays as it is.
+- With `tls = "verify"`, the certificate of each server must be valid for the name in the configuration. Servers that FunCache finds by other means are checked against the address by which it has found them.
+- `[monitor.servers."db-nodes.shop.svc:3306"]` counts for all servers behind the name.
+- If a name has IPv4 and IPv6 addresses, FunCache uses one kind: the one with more addresses, otherwise IPv4.
+- `funcache servers` shows the name behind each address; in `/v1/servers` and `/v1/state` it is `configured_as`.
+- The name should lead to servers of one cluster only, and not to a balancer that chooses among them.
+
+Without `[monitor]`, FunCache knows nothing about roles and treats the name as one server, as before: each connection goes to the first address that answers.
+
 ## Reading from replicas
 
 ```toml

@@ -29,7 +29,7 @@ use dashmap::DashMap;
 use futures_util::future::{Either, OptionFuture, select};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -101,7 +101,9 @@ pub struct Common {
     pub cancel: DashMap<Bytes, (Arc<App>, Arc<Server>)>,
     /// Client connections of all groups.
     pub open: AtomicU64,
-    next_conn: AtomicU32,
+    pub ids: crate::elsewhere::Ids,
+    /// How many requests to cancel with an unknown key are passed on at the same time.
+    pub strangers: tokio::sync::Semaphore,
     pub ending: crate::drain::Ending,
 }
 
@@ -133,7 +135,8 @@ impl Common {
             pg_tls: ArcSwapOption::new(acceptor(&cfg.tls, Some("postgresql"))?.map(Arc::new)),
             cancel: DashMap::new(),
             open: AtomicU64::new(0),
-            next_conn: AtomicU32::new(0),
+            ids: crate::elsewhere::Ids::new(cfg.fdb.cluster_file.is_some()),
+            strangers: tokio::sync::Semaphore::new(8),
             ending: Default::default(),
             groups: Default::default(),
             reload: Default::default(),
@@ -172,7 +175,13 @@ impl Common {
     }
 
     pub fn conn_id(&self) -> u32 {
-        FIRST_CONN_ID | self.next_conn.fetch_add(1, Relaxed) & 0x7fff_ffff
+        let groups = self.groups.load();
+        loop {
+            let id = self.ids.next();
+            if !groups.iter().any(|g| g.conn_ids.contains_key(&id)) {
+                return id;
+            }
+        }
     }
 }
 
@@ -244,9 +253,6 @@ pub struct Made {
 const GONE_MS: u64 = 5_000;
 /// Sessions stay this long on a replica that is not good enough any more.
 const READS_GRACE_MS: u64 = 2_000;
-
-/// Client connection ids start here, far above the ids a server hands out.
-pub const FIRST_CONN_ID: u32 = 0x8000_0000;
 
 fn pattern_key(id: u64) -> String {
     format!("{PATTERN}{id:016x}")

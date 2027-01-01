@@ -1252,7 +1252,10 @@ pub fn servers_text(v: &Value) -> String {
         };
         t.push(vec![
             s(&r["server_group"]),
-            s(&r["address"]),
+            match r["configured_as"].as_str().filter(|n| r["address"] != *n) {
+                Some(n) => format!("{} ({n})", s(&r["address"])),
+                None => s(&r["address"]),
+            },
             s(&r["role"]),
             f["lag_ms"].as_u64().map_or("-".into(), |l| d(l as f64)),
             n(r["sessions"].as_u64().unwrap_or(0)),

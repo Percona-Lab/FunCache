@@ -94,8 +94,8 @@ pub async fn connect(b: &Backend, s: &Arc<Server>) -> Result<Conn> {
 
 /// What clients may know of the server. Drivers ask for the addresses of all members and would then connect to those,
 /// past the proxy. A `mongos` has no such list, and drivers use all features with it: transactions, sessions, and
-/// repeating writes. A server without replication stays what it is.
-pub fn present(doc: &[u8]) -> Vec<u8> {
+/// repeating writes. A server without replication stays what it is. `by`: this proxy, if clients need to know.
+fn present(doc: &[u8], by: Option<&str>) -> Vec<u8> {
     let member = get(doc, "setName").is_some();
     let keep: &[&[u8]] = &[
         b"helloOk",
@@ -121,6 +121,9 @@ pub fn present(doc: &[u8]) -> Vec<u8> {
         let old = get(doc, "ismaster").is_some();
         b = b.bool(if old { "ismaster" } else { "isWritablePrimary" }, true).str("msg", "isdbgrid");
     }
+    if let Some(node) = by {
+        b = b.object_id("serviceId", &blake3::hash(node.as_bytes()).as_bytes()[..12]);
+    }
     let all = elems(doc).filter(|e| if member { keep.contains(&e.key) } else { !aside.contains(&e.key) });
     all.fold(b, |b, e| b.raw(e.raw)).end()
 }
@@ -132,10 +135,14 @@ pub fn is_login(m: &Msg) -> bool {
     matches!(m.command().key, b"saslStart" | b"saslContinue" | b"authenticate")
 }
 
+/// The option of drivers for several servers behind one address. They then stay on one connection for a cursor and for
+/// a transaction, and insist on hearing with whom they speak.
+const LOAD_BALANCED: &[u8] = b"loadBalanced";
+
 /// Pass it on without what the proxy does not do.
 pub async fn forward(back: &mut Conn, m: &Msg) -> Result<Msg> {
     let aside: [&[u8]; 3] = [b"compression", b"topologyVersion", b"maxAwaitTimeMS"];
-    let all = elems(&m.body).filter(|e| !(is_hello(m) && aside.contains(&e.key)));
+    let all = elems(&m.body).filter(|e| !(is_hello(m) && (aside.contains(&e.key) || e.key == LOAD_BALANCED)));
     let body = all.fold(Build::default(), |b, e| b.raw(e.raw)).end();
     back.send(&m.with(&body)).await.context("server connection lost")?;
     let r = message(back).await?.context("server connection lost")?;
@@ -191,7 +198,8 @@ pub async fn step(
             true => spec.is_some_and(|s| get(s, "done").is_some_and(|d| d.yes()) || get(s, "dbname").is_some()),
             false => m.command().key == b"authenticate" || r.get("done").is_some_and(|d| d.yes()),
         };
-    let body = if is_hello(m) { present(&r.body) } else { r.body.to_vec() };
+    let by = m.get("loadBalanced").is_some_and(|l| l.yes()).then_some(app.common.node.as_str());
+    let body = if is_hello(m) { present(&r.body, by) } else { r.body.to_vec() };
     let answer = m.answer(&body);
     if done {
         return Ok(Some((identity(back).await?, answer)));
@@ -231,13 +239,16 @@ mod tests {
             let b = if set { b.str("setName", "rs").str("me", "db1:27017") } else { b };
             b.double("ok", 1.0).end()
         };
-        let r = present(&d(true));
+        let r = present(&d(true), None);
         assert_eq!(get(&r, "msg").unwrap().str(), Some("isdbgrid"));
         assert!(get(&r, "isWritablePrimary").unwrap().yes() && get(&r, "maxWireVersion").is_some());
         for k in ["me", "setName", "topologyVersion"] {
             assert!(get(&r, k).is_none(), "{k}");
         }
-        let r = present(&d(false));
+        let r = present(&d(true), Some("00aa"));
+        assert!(get(&r, "serviceId").is_some_and(|i| i.val.len() == 12));
+        let r = present(&d(false), None);
+        assert!(get(&r, "serviceId").is_none());
         assert!(get(&r, "msg").is_none() && !get(&r, "isWritablePrimary").unwrap().yes());
         assert!(get(&r, "topologyVersion").is_none());
     }

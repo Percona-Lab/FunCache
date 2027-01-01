@@ -323,7 +323,7 @@ fn group_of(a: &App) -> Value {
             "primary" => Some(0),
             _ => seen.facts.as_ref().and_then(|f| f.lag_ms),
         };
-        json!({ "address": s.address, "up": up, "role": role, "lag_ms": lag })
+        json!({ "address": s.address, "configured_as": s.named(), "up": up, "role": role, "lag_ms": lag })
     };
     json!({
         "name": a.cfg.cluster, "protocol": a.cfg.protocol,

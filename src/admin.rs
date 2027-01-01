@@ -632,7 +632,9 @@ fn servers_of(a: &App) -> Vec<Value> {
         json!({
             "server_group": a.cfg.cluster,
             "address": s.address,
-            "found": !s.configured(),
+            // The address in the configuration, if its name leads to several servers.
+            "configured_as": s.origin.as_ref().or(s.configured().then_some(&s.address)),
+            "found": !s.configured() && s.origin.is_none(),
             "role": role_of(&v, s),
             "version": s.info.load().as_ref().map(|i| i.version.clone()),
             "sessions": s.sessions.load(Relaxed),

@@ -126,7 +126,7 @@ pub async fn read(me: &mut Announcer) -> Result<Infallible> {
     me.place = None;
     let mut servers = app.backend.servers.view.subscribe();
     let server = app.backend.servers.primary(Duration::from_secs(5)).await?;
-    let account = app.cfg.invalidation_account(&server.address);
+    let account = app.cfg.invalidation_account(server.named());
     me.beat.server = server.address.clone();
     let chosen = &app.cfg.invalidation.databases;
     me.logs_in(&server);

@@ -10,6 +10,7 @@ mod cache;
 mod config;
 mod dbload;
 mod drain;
+mod elsewhere;
 mod health;
 mod invalidate;
 mod keys;
@@ -20,6 +21,7 @@ mod memory;
 mod mirror;
 mod mongo;
 mod mysql;
+mod names;
 mod net;
 mod owned;
 mod pack;
@@ -594,6 +596,9 @@ async fn serve(cfg: config::Config, file: Option<reload::File>) -> Result<()> {
                 let _ = s.forget_node(&app.node).await;
             }
         }
+        if let Some(s) = &common.state {
+            let _ = s.free_numbers().await;
+        }
     };
     tokio::select! {
         _ = end => {}
@@ -632,6 +637,7 @@ async fn start(cfg: config::Config, file: Option<reload::File>, health: &Arc<hea
     memory::collect_at_most(common.cfg.cache.local_size.0);
     memory::watch(&common, node.as_ref().map(|n| n.me.store.clone()));
     state::watch(&common, None);
+    elsewhere::start(&common);
     let all = common.clone();
     let _ = health.metrics.set(Box::new(move || admin::metrics_text(&all.groups.load())));
     health.done("starting");
@@ -935,7 +941,7 @@ fn without_addresses(v: &mut Value) {
     match v {
         Value::Object(o) => {
             for (k, v) in o.iter_mut() {
-                if ["address", "node", "host", "source"].contains(&k.as_str()) && v.is_string() {
+                if ["address", "configured_as", "node", "host", "source"].contains(&k.as_str()) && v.is_string() {
                     let h = blake3::hash(v.as_str().unwrap_or("").as_bytes()).to_hex();
                     *v = json!(format!("#{}", &h[..8]));
                 } else {

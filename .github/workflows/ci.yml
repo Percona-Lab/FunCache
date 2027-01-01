@@ -53,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [classic, mariadb, group, galera]
+        kind: [classic, mariadb, group, galera, names]
     steps:
       - uses: actions/checkout@v4
       # Ports that tests give to servers: no outgoing connection may take one.

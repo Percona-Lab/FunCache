@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests with several real servers in Docker: following the primary, reading from replicas.
 
-  topology.py classic|mariadb|group|galera    needs Docker and the binary target/debug/funcache (or FUNCACHE=...)
+  topology.py classic|mariadb|group|galera|names    needs Docker and the binary target/debug/funcache (or FUNCACHE=...)
 
 The servers can be reached from this machine only and get a random root password. They are removed at the end.
 """
@@ -13,26 +13,31 @@ PW = secrets.token_hex(12)
 KIND = sys.argv[1]
 MARIADB = KIND in ("galera", "mariadb")
 IMAGE = "mariadb:12.3" if MARIADB else "mysql:8.4"
-BASE = {"classic": 3410, "group": 3420, "galera": 3430, "mariadb": 3440}[KIND]
+BASE = {"classic": 3410, "group": 3420, "galera": 3430, "mariadb": 3440, "names": 3450}[KIND]
 NET, SUBNET = f"fctopo-{KIND}", {"galera": "172.30.3", "mariadb": "172.30.4"}.get(KIND)
 T0 = time.time()
 MON = "[monitor]\nuser = \"funcache_mon\"\npassword = \"mon-pw\"\ninterval = \"500ms\"\n"
 
 
 def sh(*a, **kw):
-    return subprocess.run(a, check=True, capture_output=True, text=True, **kw).stdout
+    r = subprocess.run(a, capture_output=True, text=True, **kw)
+    if r.returncode:
+        raise subprocess.CalledProcessError(r.returncode, a, r.stdout, r.stderr[-500:])
+    return r.stdout
 
 
 class Server:
     def __init__(self, n, *args):
-        self.n, self.port, self.name = n, BASE + n, f"fctopo-{KIND}-{n}"
+        # Behind a name, all have the same port.
+        self.n, self.port, self.name = n, BASE + (0 if KIND == "names" else n), f"fctopo-{KIND}-{n}"
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
         env = ["MARIADB_ROOT_PASSWORD=" + PW, "MARIADB_ROOT_HOST=%"] if MARIADB else ["MYSQL_ROOT_PASSWORD=" + PW, "MYSQL_ROOT_HOST=127.0.0.1"]
         own = [] if MARIADB else ["--mysqlx=0", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
         # MariaDB's image cannot initialize itself with the network of the host.
-        self.host = f"{SUBNET}.{10 + n}" if MARIADB else "127.0.0.1"
+        self.host = f"{SUBNET}.{10 + n}" if MARIADB else f"127.0.5.{n}" if KIND == "names" else "127.0.0.1"
         net = [NET, "--ip", self.host] if MARIADB else ["host"]
-        sh("docker", "run", "-d", "--name", self.name, "--network", *net, "--tmpfs", "/var/lib/mysql", *[x for e in env for x in ("-e", e)], IMAGE,
+        files = ["-v", f"{TMP}/certs:/certs:ro"] if KIND == "names" else []
+        sh("docker", "run", "-d", "--name", self.name, "--network", *net, *files, "--tmpfs", "/var/lib/mysql", *[x for e in env for x in ("-e", e)], IMAGE,
            f"--bind-address={self.host}", f"--port={self.port}", f"--server-id={n}", f"--report-host={self.host}", f"--report-port={self.port}",
            "--log-bin=binlog", *(["--binlog-format=ROW", "--log-slave-updates=ON"] if MARIADB else []), "--innodb-buffer-pool-size=64M", *(["--slave-net-timeout=4"] if MARIADB else []), *own, *args)
 
@@ -67,7 +72,7 @@ class Proxy:
         conf = conf.replace("READS", f'"127.0.0.1:{self.reads}"')
         with open(f"{TMP}/{name}.toml", "w") as f:
             f.write(f'listen = "127.0.0.1:{self.port}"\nthreads = 2\n{conf}\n[admin]\nlisten = "127.0.0.1:{self.admin}"\n')
-        self.p = subprocess.Popen([BIN, "serve", "-c", f"{TMP}/{name}.toml"], stderr=open(self.log, "w"), env={**os.environ, "FUNCACHE_LOG": "debug"})
+        self.p = subprocess.Popen([BIN, "serve", "-c", f"{TMP}/{name}.toml"], stderr=open(self.log, "w"), env={**os.environ, "FUNCACHE_LOG": "debug", "FUNCACHE_TEST_HOSTS": TMP + "/hosts"})
         proxies.append(self)
         wait(lambda: socket.create_connection(("127.0.0.1", self.admin), 1), 10, "start of the proxy")
 
@@ -211,7 +216,7 @@ def accounts(s, more=""):
 
 def follow(replica, source):
     replica.run("stop replica", "reset replica all") if replica.run("show replica status") else None
-    replica.run(f"change replication source to source_host='127.0.0.1', source_port={source.port}, source_user='repl', source_password='repl-pw', "
+    replica.run(f"change replication source to source_host='{source.host}', source_port={source.port}, source_user='repl', source_password='repl-pw', "
                 "source_auto_position=1, get_source_public_key=1, source_connect_retry=1", "start replica", "set global super_read_only=1")
 
 
@@ -529,6 +534,88 @@ def galera():
     say("changes are followed on another node")
 
 
+def names():
+    """One name leads to all servers, as with a headless Service of Kubernetes."""
+    d = TMP + "/certs"; os.mkdir(d); os.chmod(TMP, 0o755)
+    ssl = lambda *a: sh("openssl", *a)
+    ssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=test ca", "-keyout", d + "/ca.key", "-out", d + "/ca.crt")
+    ssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=db", "-keyout", d + "/tls.key", "-out", d + "/tls.csr")
+    open(d + "/ext", "w").write("subjectAltName=DNS:db.test")
+    ssl("x509", "-req", "-days", "2", "-in", d + "/tls.csr", "-CA", d + "/ca.crt", "-CAkey", d + "/ca.key", "-CAcreateserial", "-extfile", d + "/ext", "-out", d + "/tls.crt")
+    [os.chmod(f"{d}/{f}", 0o644) for f in os.listdir(d)]
+    tls = ["--ssl-ca=/certs/ca.crt", "--ssl-cert=/certs/tls.crt", "--ssl-key=/certs/tls.key"]
+
+    def hosts(*n, more=""):
+        with open(TMP + "/hosts.new", "w") as f:
+            f.write("".join(f"{x} " + " ".join(f"127.0.5.{i}" for i in n) + "\n" for x in ("db.test", "other.test")) + more)
+        os.rename(TMP + "/hosts.new", TMP + "/hosts")
+
+    s = [Server(n, *tls) for n in (1, 2, 3)]
+    [x.ready() for x in s]
+    a, b, c = s
+    [x.run("reset binary logs and gtids") for x in s]
+    a.run("create user repl@'%' identified by 'repl-pw'", "grant replication slave on *.* to repl@'%'")
+    follow(b, a); follow(c, a)
+    accounts(a, "grant replication slave on *.* to funcache_mon@'%'")
+    wait(lambda: all(x.run("select count(*) from test1.t") for x in (b, c)), 20, "replication")
+    say("servers ready")
+    hosts(1, 2)
+    verify = f'tls = "verify"\nca = "{d}/ca.crt"\n'
+    conf = lambda name, more="": f'[backend]\naddress = "{name}:{BASE}"\nconnect_timeout = "20s"\n{verify}{MON}{more}[reads]\nlisten = READS\n'
+    N = Proxy("names", conf("db.test", "discover = false\n"))
+    D = Proxy("discover", conf("db.test"))
+    # The certificate is for another name.
+    W = Proxy("wrong", conf("other.test"))
+
+    def roles(p):
+        r = {int(a.split(":")[0].rsplit(".", 1)[1]): s["role"] for a, s in p.servers().items()}
+        return next((n for n, x in r.items() if x == "primary"), None), sorted(n for n, x in r.items() if x == "replica")
+
+    at = lambda p, reads=False: one(p.connect(reads), "select @@server_id")
+    wait(lambda: roles(N) == (1, [2]), 10, "roles of those behind the name")
+    eq((at(N), at(N, True)), (1, 2), "sessions")
+    eq({(x["configured_as"], x["found"]) for x in N.servers().values()}, {(f"db.test:{BASE}", False)})
+    assert f"{b.address} (db.test:{BASE})" in N.ctl("servers"), N.ctl("servers")
+    state = json.loads(N.ctl("state"))
+    eq(state["server_groups"][0]["servers"][0]["configured_as"], f"db.test:{BASE}")
+    # Found through the primary, by an address that is in no certificate.
+    wait(lambda: roles(D) == (1, [2]) and "certificate" in (D.servers()[c.address]["error"] or ""), 10, "roles with discovery")
+    wait(lambda: len(W.servers()) == 2 and all(x["error"] and "ertificate" in x["error"] for x in W.servers().values()), 15, "a certificate for another name is refused: " + W.ctl("servers"))
+    say("each address behind the name is a server, and certificates are checked against the name")
+    old = N.connect(); one(old, "select 1")
+    hosts(1, 2, 3)
+    took = wait(lambda: roles(N) == (1, [2, 3]), 12, "a new one")
+    wait(lambda: roles(D) == (1, [2, 3]) and len(D.servers()) == 3, 12, "the same with discovery")
+    # One that still answers stays, also if the name does not lead there, and nothing changes while nobody knows the name.
+    hosts(1, 3); time.sleep(6); eq(roles(N), (1, [2, 3]), "still answers")
+    os.rename(TMP + "/hosts", TMP + "/away"); time.sleep(6); eq(roles(N), (1, [2, 3]), "name unknown"); hosts(1, 3)
+    sh("docker", "rm", "-f", b.name)
+    wait(lambda: len(N.servers()) == 2 and roles(N) == (1, [3]), 15, "one is gone")
+    eq(one(old, "select 2"), 2, "sessions on others stay")
+    say(f"servers come (after {took:.1f} s) and go with the name")
+    # Another one takes over, and the old one is not in the name any more.
+    wait(lambda: c.run("show replica status") and c.run("select count(*) from test1.t"), 5, "replica")
+    t = time.time()
+    sh("docker", "rm", "-f", a.name); hosts(3)
+    c.run("stop replica", "reset replica all", "set global super_read_only=0", "set global read_only=0")
+
+    def write():
+        x = N.connect(); x.query("insert into t values (101, 1)"); x.close()
+        return True
+    wait(write, 30, "writes work again")
+    say(f"writes work again {time.time() - t:.1f} s after the crash of the primary")
+    b = Server(2, *tls); hosts(2, 3); b.ready(); b.run("reset binary logs and gtids"); follow(b, c)
+    wait(lambda: roles(N)[0] == 3 and 2 in roles(N)[1], 30, "a server that comes back under the same address")
+    eq(at(N), 3)
+    # Other settings: the same servers, found at once, and the sessions stay.
+    keep = N.connect(); one(keep, "select 1")
+    text = open(N.conf).read(); open(N.conf, "w").write(text.replace('interval = "500ms"', 'interval = "400ms"')); N.p.send_signal(signal.SIGHUP); time.sleep(2)
+    eq(roles(N), (3, [2])); eq(one(keep, "select 3"), 3)
+    open(N.conf, "w").write(text.replace(f"db.test:{BASE}", c.address).replace('tls = "verify"', 'tls = "required"')); N.p.send_signal(signal.SIGHUP)
+    wait(lambda: list(N.servers()) == [c.address], 5, "an address instead of the name"); eq(at(N), 3)
+    say("back under the same address; other settings while it runs")
+
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get("FUNCACHE", ROOT + "/target/debug/funcache")
 TMP = tempfile.mkdtemp(prefix=f"fctopo-{KIND}-")
@@ -543,7 +630,7 @@ try:
 except BaseException:
     bad = True
     print(f"FAIL  {KIND}\n" + "".join(f"  line {f.lineno}: {f.line}\n" for f in traceback.extract_tb(sys.exc_info()[2]) if f.filename == __file__)
-          + f"  {sys.exc_info()[1]!r}\n  logs in {TMP}", flush=True)
+          + f"  {sys.exc_info()[1]!r} {getattr(sys.exc_info()[1], 'stderr', '') or ''}\n  logs in {TMP}", flush=True)
     for p in proxies:
         try:
             print(p.ctl("servers"))

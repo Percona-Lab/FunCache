@@ -116,6 +116,7 @@ It speaks plain HTTP. Across untrusted networks, use a tunnel or a proxy with TL
 All of it in `docs/running.md` (`funcache://docs/running`). Off by default.
 
 - **Kubernetes, load balancers, supervisors:** `[health] listen`, then `/livez` and `/readyz`, without a token. A proxy stays ready while its database is away: that is on purpose. Do not check the SQL port.
+- **One name for all database servers:** with `[monitor]`, every address behind a name in `backend.address` is a server, looked up again every 5 s. `docs/server-groups.md`.
 - **Replace a proxy without failed transactions:** `[shutdown] delay` (longer than the load balancer needs to notice) and `drain` (longer than the longest transaction), then SIGTERM. Whoever kills the process afterwards must wait `delay` + the longer of `drain` and `node.leave_time` + 5 s.
 - **Passwords from files:** `password_file`, `user_file`, `token_file`, `read_token_file`. New content counts from the next login on.
 - **Change the configuration without a restart:** `funcache check -c FILE`, then `funcache reload` (or SIGHUP). A wrong file changes nothing. `restart_needed` in the answer lists settings that only count at the start. Changed certificates need nothing.

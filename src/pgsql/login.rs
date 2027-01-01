@@ -13,6 +13,7 @@ use crate::topology::Server;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const DENIED: &str = "28000";
@@ -94,11 +95,30 @@ async fn encrypt(port: &Port, client: &mut Conn) -> Result<()> {
 /// A client wants to cancel its query. That comes on a connection of its own, with the key that the server has given.
 async fn cancel(port: &Port, raw: Bytes) -> Result<()> {
     let known = port.groups[0].common.cancel.get(&raw.slice(8..)).map(|x| x.clone());
-    let Some((app, server)) = known else { bail!("cancel request with an unknown key") };
-    let mut c = connect(&app.backend, &server).await?;
-    c.send(&raw).await?;
-    // The server closes when it has done it; the client waits for that.
-    let _ = c.fill().await?;
+    let pass = async |app: &Arc<App>, server: &Arc<Server>| -> Result<()> {
+        let mut c = connect(&app.backend, server).await?;
+        c.send(&raw).await?;
+        // The server closes when it has done it; the client waits for that.
+        let _ = c.fill().await?;
+        Ok(())
+    };
+    if let Some((app, server)) = known {
+        return pass(&app, &server).await;
+    }
+    // It may be a session at another proxy. The server with this key does it, and others ignore it.
+    let _few = port.groups[0].common.strangers.acquire().await?;
+    let servers = port.groups.iter().flat_map(|a| {
+        let all = a.backend.servers.servers.load_full();
+        all.iter().filter(|s| s.seen.load().error.is_none()).map(|s| (a.clone(), s.clone())).collect::<Vec<_>>()
+    });
+    let all = servers.take(64).collect::<Vec<_>>();
+    futures_util::future::join_all(all.iter().map(|(a, s)| async {
+        if let Err(e) = tokio::time::timeout(Duration::from_secs(3), pass(a, s)).await.unwrap_or_else(|e| Err(e.into()))
+        {
+            tracing::debug!("cancel request to {}: {e:#}", s.address);
+        }
+    }))
+    .await;
     Ok(())
 }
 

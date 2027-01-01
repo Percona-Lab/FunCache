@@ -90,6 +90,18 @@ writes = true
 
 Then results end when a write to their collection passes through FunCache. Writes that take another way are not seen.
 
+## Several proxies behind one address
+
+If clients reach several proxies through one address, such as a Service of Kubernetes or another load balancer, set `loadBalanced=true` in their connection string:
+
+```
+mongodb://app:...@funcache.shop.svc:27017/shop?loadBalanced=true
+```
+
+The driver then stays on one connection for a result in several parts and for a transaction. This is the option that MongoDB asks for with several `mongos` behind a load balancer, and the reason is the same: the next part of a result is at the proxy that has sent the first. Without it, such results fail now and then with `CursorNotFound`: in our test, 6 to 8 of 24 large cached results with three proxies, and none with the option. FunCache says so in its log when it happens.
+
+Without a load balancer, name all proxies in the connection string instead: `mongodb://proxy1:27017,proxy2:27017/shop`. The driver then spreads its load over them, and the option is not needed.
+
 ## Replica sets: failover and secondaries
 
 FunCache finds the other members and the primary by itself. That needs no account: MongoDB tells its role to everybody. The names of the members in the configuration of the replica set must lead to them from the proxy, too; name at least two of them in `backend.address`, so that it can start while one is down.

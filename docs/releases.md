@@ -44,6 +44,9 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 - **Rules for queries by their text** instead of the id: `funcache set query --sql "…" --database shop`.
 - **`funcache export`, `import` and `purge`:** keep rules in a file, and remove what FoundationDB has of a server group that is gone, so that a new one with its name starts empty. [More](managed-rules.md#when-a-server-group-is-gone).
 - **`GET /v1/state`**, also `funcache state`: the state of a proxy or cache node for programs, in a form that stays, with codes for what is wrong. The metric `funcache_problems` has the same codes for alerts. [More](running.md#state-for-programs).
+- **A database name with several addresses,** such as a headless Service of Kubernetes: with `[monitor]`, each address is a server, and servers come and go without a change of the configuration. [More](server-groups.md#the-monitoring-user).
+- **Ctrl-C and query timeouts work behind a load balancer:** a proxy that gets a `KILL` or a cancel request for a connection of another proxy passes it on; for MySQL and MariaDB with FoundationDB. [More](connections.md#ending-queries-with-several-proxies).
+- **MongoDB: `loadBalanced=true`** in the connection string, which clients need if several proxies are behind one address. [More](mongodb.md#several-proxies-behind-one-address).
 - **Proxies can have a name:** `name` or `--name`, by default that of the host.
 - **`funcache status` shows the versions of FoundationDB,** of the library and of the servers.
 - **A cluster file of FoundationDB that is read-only:** FunCache uses a copy in `fdb.state_dir`. [More](running.md#the-cluster-file-of-foundationdb).
@@ -57,6 +60,8 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 
 ### Changed
 
+- **With `[monitor]`, a name in `backend.address` that leads to several addresses** means several servers now; before, each connection went to the first that answered. So it must not lead to servers of different clusters.
+- **Connection ids** that MySQL clients get begin at a random number, and with FoundationDB they are unique among all proxies.
 - **Results with warnings are cached** (MySQL, MariaDB), if the warnings only depend on the data and the query, such as a truncated value or a division by zero. Until now they never were, although you had asked for it. `SHOW WARNINGS` gives the right ones after a hit. To switch it off: `with_warnings = false` in `[cache]`. [Which ones, and how](design.md#warnings).
 - **PostgreSQL: less processor time for results from the cache,** in our test about 21 to 22 µs instead of 25 µs for each. What a query may do and where its tables are is no longer worked out again each time, also for MySQL queries with a comment.
 - **Much less memory when many clients read large results slowly:** the large results that are being collected take at most a quarter of `local_size` together. With 250 slow clients and a cache of 64 MB, the process grew by 177 MB instead of 993 MB. What does not fit is passed on without being cached.

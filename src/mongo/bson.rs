@@ -191,6 +191,10 @@ impl Build {
     pub fn binary(self, key: &str, v: &[u8]) -> Self {
         self.put(BINARY, key, &[&(v.len() as i32).to_le_bytes(), &[0], v])
     }
+    /// 12 bytes.
+    pub fn object_id(self, key: &str, v: &[u8]) -> Self {
+        self.put(7, key, &[v])
+    }
     pub fn doc(self, key: &str, v: &[u8]) -> Self {
         self.put(DOC, key, &[v])
     }

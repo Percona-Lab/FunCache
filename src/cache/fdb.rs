@@ -9,9 +9,12 @@
 //!   s/h/<hour><user>       usage: sums; s/m/{s,c}/<hour><user>: highest shared size and connections
 //!   s/i/...                changes in the database, see `follow` and `announce`
 //!   s/n/<node>             proxies      s/q/<node>/<digest> their statistics
-//! For all groups, below `<prefix>//`: m/n/<name> cache nodes, m/v version of this list, m/k their secret.
+//! For all groups, below `<prefix>//`: m/n/<name> cache nodes, m/v version of this list, m/k their secret,
+//!   p/n/<number>           which proxy has this number, see `elsewhere`
+//!   p/q/<number><request>  questions for it    p/v/<number> how many, watched by it    p/a/<request> its answer
 //! Versions up to 0.1 kept results in e/, l/, x/ and c/.
 
+use crate::elsewhere::{Found, Question};
 use crate::invalidate::News;
 use crate::limiter::{Rate, Savings};
 use crate::policy::{Change, Flushes, Rules};
@@ -48,6 +51,22 @@ mod stub {
             match *self {}
         }
         pub async fn join_list(&self, _: &mut Record) -> Result<()> {
+            match *self {}
+        }
+        pub async fn claim_number(&self, _: u32) -> Result<u32> {
+            match *self {}
+        }
+        pub async fn free_numbers(&self) -> Result<()> {
+            match *self {}
+        }
+        pub async fn ask_proxy(&self, _: u32, _: &Question, _: std::time::Duration) -> Result<Option<Found>> {
+            match *self {}
+        }
+        pub async fn answer_proxies(
+            &self,
+            _: u32,
+            _: &(dyn Fn(&Question) -> Option<Found> + Send + Sync),
+        ) -> Result<Changed> {
             match *self {}
         }
         pub async fn set_node(&self, _: &Record, _: bool) -> Result<bool> {
@@ -185,8 +204,9 @@ mod real {
     unsafe extern "C" {
         fn fdb_get_client_version() -> *const std::ffi::c_char;
     }
-    /// Of the library that the system has loaded.
+    /// Of the library that the system has loaded. None if it is not used: it crashes if asked before it is set up.
     pub fn client_version() -> Option<String> {
+        NETWORK.get()?;
         // Like "7.4.11,<commit>,<protocol>".
         let v = unsafe { std::ffi::CStr::from_ptr(fdb_get_client_version()) };
         Some(v.to_string_lossy().split(',').next()?.into())
@@ -323,6 +343,107 @@ mod real {
                     tr.set(&k, &new);
                 }
                 Ok(old.unwrap_or(new))
+            })
+        }
+        /// A number for this proxy that no other one has: the same as before, if possible. 0 = all are taken.
+        pub async fn claim_number(&self, old: u32) -> Result<u32> {
+            use crate::elsewhere::{LEASE_MS, NUMBERS};
+            let all = self.group("");
+            let key = |n: u32| all.k("p/n/", &(n as u16).to_be_bytes());
+            let mut some = [0; 4];
+            aws_lc_rs::rand::fill(&mut some).ok().context("random numbers")?;
+            let some = u32::from_be_bytes(some);
+            let now = now_ms();
+            let taken = |v: &[u8]| v.len() == 16 && v[..8] != self.node.to_be_bytes() && number(&v[8..]) > now_ms();
+            retry!(self, tr, {
+                let mut n = old;
+                if n == 0 || tr.get(&key(n), false).await?.is_some_and(|v| taken(&v)) {
+                    let rows = self.range(&tr, all.k("p/n/", b""), all.k("p/n0", b""), 0).await?;
+                    let used: std::collections::HashSet<_> =
+                        rows.iter().filter(|r| taken(&r.1)).map(|r| r.0.clone()).collect();
+                    let free = (0..NUMBERS - 1).map(|i| 1 + (some.wrapping_add(i)) % (NUMBERS - 1));
+                    n = free.into_iter().find(|n| !used.contains(&key(*n))).unwrap_or(0);
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    // Of two proxies that choose the same, one tries again.
+                    tr.get(&key(n), false).await?;
+                    let of = |n: u32| all.k("p/q/", &(n as u16).to_be_bytes());
+                    tr.clear_range(&of(n), &of(n + 1));
+                }
+                let v = [self.node.to_be_bytes(), (now + LEASE_MS).to_be_bytes()].concat();
+                tr.set(&key(n), &v);
+                // Answers that nobody has waited for.
+                for (k, v) in self.range(&tr, all.k("p/a/", b""), all.k("p/a0", b""), 100).await? {
+                    if number(v.get(..8).unwrap_or_default()) + LEASE_MS < now {
+                        tr.clear(&k);
+                    }
+                }
+                Ok(n)
+            })
+        }
+        /// Those of this proxy.
+        pub async fn free_numbers(&self) -> Result<()> {
+            let all = self.group("");
+            retry!(self, tr, {
+                for (k, v) in self.range(&tr, all.k("p/n/", b""), all.k("p/n0", b""), 0).await? {
+                    if v.get(..8) == Some(&self.node.to_be_bytes()) {
+                        tr.clear(&k);
+                    }
+                }
+                Ok(())
+            })
+        }
+        /// Where does the proxy with this number have a connection? None = it has no such connection, or does not exist.
+        pub async fn ask_proxy(&self, n: u32, q: &Question, wait: std::time::Duration) -> Result<Option<Found>> {
+            let all = self.group("");
+            let n = (n as u16).to_be_bytes();
+            let mut request = [0; 8];
+            aws_lc_rs::rand::fill(&mut request).ok().context("random numbers")?;
+            let (ask, told) = (all.k("p/q/", &[&n[..], &request].concat()), all.k("p/a/", &request));
+            let q = serde_json::to_vec(q)?;
+            let watch = retry!(self, tr, {
+                let holder = tr.get(&all.k("p/n/", &n), true).await?;
+                if holder.is_none_or(|v| v.len() != 16 || number(&v[8..]) < now_ms()) {
+                    return Ok(None);
+                }
+                tr.set(&ask, &q);
+                tr.atomic_op(&all.k("p/v/", &n), &1u64.to_le_bytes(), MutationType::Add);
+                Ok(Some(tr.watch(&told)))
+            })?;
+            let Some(watch) = watch else { return Ok(None) };
+            let _ = tokio::time::timeout(wait, watch).await;
+            let answer = retry!(self, tr, {
+                let v = tr.get(&told, false).await?;
+                tr.clear(&told);
+                tr.clear(&ask);
+                Ok(v.map(|v| v.to_vec()))
+            })?;
+            Ok(answer.and_then(|v| serde_json::from_slice(v.get(8..)?).ok()?))
+        }
+        /// Answer what others ask the proxy with this number. The returned future resolves when there are more questions.
+        pub async fn answer_proxies(
+            &self,
+            n: u32,
+            answer: &(dyn Fn(&Question) -> Option<Found> + Send + Sync),
+        ) -> Result<Changed> {
+            let all = self.group("");
+            let n = (n as u16).to_be_bytes();
+            let (from, to) = (all.k("p/q/", &n), all.k("p/q/", &[&n[..], &[0xff; 9]].concat()));
+            retry!(self, tr, {
+                for (k, v) in self.range(&tr, from.clone(), to.clone(), 0).await? {
+                    let found = serde_json::from_slice(&v).ok().and_then(|q| answer(&q));
+                    let text = serde_json::to_vec(&found).unwrap_or_default();
+                    tr.set(&all.k("p/a/", &k[from.len()..]), &[&now_ms().to_be_bytes()[..], &text].concat());
+                    tr.clear(&k);
+                }
+                let w = tr.watch(&all.k("p/v/", &n));
+                let w: Changed = Box::pin(async move {
+                    if w.await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                });
+                Ok(w)
             })
         }
         /// Add a cache node to the list. It takes the place of another process with the same name.

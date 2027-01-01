@@ -163,7 +163,7 @@ In our tests with versions 14 and 18 (three servers, one of them cascading, `mon
 
 ## Also needed
 
-Built: cancelling a query (it arrives on a new connection and must reach the right server; not if a load balancer sends it to another proxy), TLS negotiation including the direct one of version 17, notices and notifications at any time,
+Built: cancelling a query (it arrives on a new connection and must reach the right server, also [if a load balancer sends it to another proxy](connections.md#ending-queries-with-several-proxies)), TLS negotiation including the direct one of version 17, notices and notifications at any time,
 `COPY`, pipelines, replication connections (not tested).
 
 Not built: the PROXY protocol, compression towards the server.

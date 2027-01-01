@@ -9,7 +9,7 @@
 Every execution on the server is visible to the tests: they read views that contain UUID(), so two answers
 with the same id came from one execution.
 """
-import base64, concurrent.futures as cf, hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
+import base64, concurrent.futures as cf, hashlib, json, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
 import faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
 from ports import free_port
@@ -3480,6 +3480,49 @@ def check_a_configuration():
 
 
 @test()
+def kill_at_another_proxy():
+    """Each of three proxies can end a query that runs through any of the others; and nobody gets more rights by it."""
+    if not FDB: return print("      not run without FDB_CLUSTER_FILE: kill_at_another_proxy")
+    r = direct(); q(r, "create user killother@'%' identified by 'pw'"); q(r, f"grant select on {DB}.* to killother@'%'")
+    c = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "kill-{RUN}"\n'; Ps = [Proxy(f"kill{i}", c) for i in range(3)]; alone = Proxy("kill-alone")
+    number = lambda id: (id & 0x7fffffff) >> 20
+    def numbered(P):
+        x = P.connect(); n = number(x.thread_id()); x.close(); return n
+    for P in Ps: until(lambda: numbered(P) > 0, "a number")
+    eq(len({numbered(P) for P in Ps}), 3, "numbers")
+    took = []
+    def one_(i, j, how):
+        """A query through proxy i, which proxy j ends."""
+        a, b = Ps[i].connect(), Ps[j].connect(); id = a.thread_id(); said = []
+        def run():
+            t = time.time()
+            try: said.append((one(a, "select sleep(9)"), None))
+            except pymysql.err.MySQLError as e: said.append((e.args[0], None))
+            said.append(time.time() - t)
+        th = threading.Thread(target=run); th.start(); time.sleep(0.5); t = time.time()
+        if how == "command": b._execute_command(0x0c, struct.pack("<I", id)); b._read_ok_packet()
+        else: q(b, f"{how} {id}")
+        took.append((time.time() - t, i, j, how)) if i != j else None
+        th.join(); assert said[1] < 3 and said[0][0] in (1, 1317, 2013, 1927), (i, j, how, said)
+        eq(one(a, "select 5") if how == "kill query" else 5, 5, "the session goes on"); b.close()
+    jobs = [(i, j, how) for i in range(3) for j in range(3) for how in ("kill query", "kill")] + [(i % 3, (i + 1) % 3, "command") for i in range(6 * MARIADB)]  # MySQL has removed it.
+    parallel(len(jobs), lambda k: one_(*jobs[k]))
+    print(f"      asking another proxy: {1000 * statistics.median(t[0] for t in took):.0f} ms, at most {sorted(took)[-4:]}")
+    # With the rights of the one who asks, and as the server says it.
+    a, o = Ps[0].connect(), Ps[1].connect("killother", "pw"); id = a.thread_id()
+    raises(1095, lambda: q(o, f"kill {id}")); eq(one(a, "select 1"), 1)
+    b = Ps[1].connect(); t = time.time(); raises(1094, lambda: q(b, f"kill query {id ^ 0x3ff}")); assert time.time() - t < 1, time.time() - t
+    # A number that nobody has, and a proxy that does not use FoundationDB.
+    free = next(n for n in range(1, 2048) if n not in {numbered(P) for P in Ps}); t = time.time()
+    raises(1094, lambda: q(b, f"kill {0x80000000 | free << 20 | 5}")); assert time.time() - t < 1
+    x, y = alone.connect(), alone.connect(); q(y, f"kill query {x.thread_id()}"); raises(1094, lambda: q(y, f"kill {id}")); eq(one(x, "select 1"), 1)
+    # One that is gone gives its number back; one that crashed is not waited for long.
+    n = numbered(Ps[0]); Ps[0].p.terminate(); Ps[0].p.wait(20); t = time.time(); raises(1094, lambda: q(b, f"kill {id}")); assert time.time() - t < 1
+    id = Ps[2].connect().thread_id(); Ps[2].p.kill(); Ps[2].p.wait(); t = time.time(); raises(1094, lambda: q(b, f"kill {id}")); assert time.time() - t < 4, time.time() - t
+    Ps[1].p.terminate(); alone.p.terminate()
+
+
+@test()
 def state_for_programs():
     """A healthy proxy has no problems; a sick one names each with its code, at once."""
     r = direct(); q(r, "create user statemon@'%' identified by 'right'"); q(r, f"grant {'binlog monitor, slave monitor, replication slave' if MARIADB else 'replication client, replication slave'} on *.* to statemon@'%'"); q(r, "grant select, show view on *.* to statemon@'%'"); direct("statemon", "right").close()
@@ -3488,6 +3531,7 @@ def state_for_programs():
     fdb = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "state-{RUN}"\n' if FDB else ""
     if FDB: n = Node("state", "state-node")
     P = Proxy("state", 'name = "shop-0"\nmax_connections = 77\n' + mon + fdb + "[invalidation]\nenabled = true\n", server=f"127.0.0.1:{R.port}")
+    plain = Proxy("state-plain"); v = http(plain, "GET", "/v1/state")[1]; eq((v["foundationdb"], v["problems"]), ({"configured": False, "available": False, "client": None, "server": None}, [])); plain.p.terminate()
     def state(P=P, token="looks"): t = time.time(); code, v = http(P, "GET", "/v1/state", token=token); assert code == 200 and time.time() - t < 0.5, (code, v); return v
     def until_(f, what, limit=15):
         try: until(f, what, limit)

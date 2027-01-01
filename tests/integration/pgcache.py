@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import asyncpg, psycopg
 from psycopg import sql as _
 from ports import free_port as port
-from balancer import replaced
+from balancer import Balancer, replaced
 
 args = sys.argv[1:]
 IMAGE = args.pop(0) if args and ":" in args[0] else "postgres:18"
@@ -611,6 +611,24 @@ def rules_for_bad_queries(X):
         c.execute("set statement_timeout = '100ms'"); eq(fails(c, s), None); eq(fails(c, "select pg_sleep(0.3)"), "57014"); eq(one(c, "show statement_timeout"), "100ms")
         rule(s, database_timeout=None, database_running=1, database_wait="100ms")
         t = threading.Thread(target=fails, args=(o, s)); t.start(); time.sleep(0.15); eq(fails(o2, s), "53400"); eq(one(o2, "select 1"), 1); t.join(); eq(fails(o2, s), None)
+
+
+@test
+def cancelled_through_a_balancer(_):
+    """A request to cancel comes on a new connection, which mostly leads to another proxy than the query."""
+    # Not cancel(): it stops all threads of Python until it is done, also those of the balancer.
+    def make(i):
+        h = port(); p = Proxy(f"cancel{i}", f'[health]\nlisten = "127.0.0.1:{h}"\n'); p.health = h; return p
+    ps = [make(i) for i in range(3)]; b = Balancer(); [b.add(p.port, p.health) for p in ps]; cs = [connect(b.port) for _ in range(24)]
+    def go(c):
+        t = time.time(); threading.Timer(0.5, c.cancel_safe).start()
+        try: c.execute("select pg_sleep(8)"); return None
+        except psycopg.errors.QueryCanceled: eq(one(c, "select 1"), 1); return time.time() - t
+    with ThreadPoolExecutor(24) as x: times = list(x.map(go, cs))
+    assert all(t and t < 3 for t in times), times
+    # One that nobody has does no harm.
+    with socket.create_connection(("127.0.0.1", b.port), 5) as s: s.sendall(struct.pack(">IIII", 16, 80877102, 1, 2)); s.settimeout(5); eq(s.recv(9), b"")
+    print(f"      cancelled after {max(times) - 0.5:.2f} s at most", flush=True); [c.close() for c in cs]; [p.p.terminate() for p in ps]
 
 
 @test

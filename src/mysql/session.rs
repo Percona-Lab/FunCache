@@ -5,8 +5,9 @@ use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, ex
 use super::packed::Method;
 use super::warnings::{self, Last};
 use super::wire::{self, Conn, Expect, Io, answer, cap, error, frame, len3, parse_error, payload, put_nul, status};
-use crate::app::{App, FIRST_CONN_ID, Handle, Msg, Open};
+use crate::app::{App, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, exact};
+use crate::elsewhere;
 use crate::limiter::Work;
 use crate::net::{Peer, Sock, proxy_header};
 use crate::policy::{No, RunLimit, qualify};
@@ -509,6 +510,7 @@ impl Session {
                 0x03 => self.query(f, p).await,
                 0x04 | 0x1c => self.pass(&f, Expect::Rows).await.map(drop),
                 0x09 => self.pass(&f, Expect::One).await.map(drop),
+                0x0c => self.kill(&f, &p).await,
                 0x11 => self.change_user(&f, &p).await,
                 0x12 | 0x1e => return self.tunnel(&f).await,
                 0x16 => self.prepare(&f, p).await,
@@ -845,16 +847,27 @@ impl Session {
         let fx = sql::effects(&q, &sc);
         if let [Effect::Kill(n)] = fx[..] {
             // Clients know the proxy's connection id, the server its own.
-            let real = u32::try_from(n).ok().filter(|n| *n >= FIRST_CONN_ID).and_then(|n| {
-                self.q.app.conn_ids.get(&n).filter(|o| Arc::ptr_eq(&o.server, &self.back.server)).map(|o| o.id)
-            });
-            if let Some(real) = real {
+            if let Some(real) = self.real_id(n).await {
                 let s = String::from_utf8_lossy(&p).replace(&n.to_string(), &real.to_string());
                 f = frame(0, s.as_bytes());
             }
         }
         let begins = sql::begins(&q, &sc);
         self.write(&f, Some(d), fx, begins).await
+    }
+
+    async fn real_id(&self, n: u64) -> Option<u32> {
+        let n = u32::try_from(n).ok().filter(|n| *n >= elsewhere::FIRST)?;
+        elsewhere::real_id(&self.q.app, &self.back.server, n).await
+    }
+    /// The command for it, of old clients and of PHP.
+    async fn kill(&mut self, f: &Bytes, p: &Bytes) -> Result<()> {
+        let n = p.get(1..5).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        let f = match self.real_id(n.into()).await {
+            Some(real) => frame(0, &[&p[..1], &real.to_le_bytes()].concat()),
+            None => f.clone(),
+        };
+        self.pass(&f, Expect::Result).await.map(drop)
     }
 
     /// Anything but SELECT. SET, COMMIT, KILL and the like never wait.

@@ -767,7 +767,7 @@ impl Announcer {
         }
         let mut servers = app.backend.servers.view.subscribe();
         let server = app.backend.servers.primary(Duration::from_secs(5)).await?;
-        let account = app.cfg.invalidation_account(&server.address);
+        let account = app.cfg.invalidation_account(server.named());
         let login = async || {
             let l = async { log_in!(account, |u, p| app.backend.login(&server, u, p, 0).await) };
             tokio::time::timeout(Duration::from_secs(20), l).await.map_err(|_| anyhow!("no answer to the login"))?

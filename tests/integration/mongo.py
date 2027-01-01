@@ -11,7 +11,7 @@ import bson, pymongo
 from pymongo import errors, monitoring
 from pymongo.write_concern import WriteConcern
 from ports import free_port as port
-from balancer import replaced
+from balancer import Balancer, replaced
 
 args = sys.argv[1:]
 KIND = args.pop(0) if args and args[0] in ("one", "rs", "sharded") else "rs"
@@ -248,6 +248,36 @@ def parts_from_several_connections(p):
             r = d.command("getMore", bson.Int64(n), collection=c.name, batchSize=100, session=s); out += r["cursor"]["nextBatch"]; [t.join() for t in busy]; i += 1
         return [x["_id"] for x in out], i
     a = fetch(); eq(a[0], list(range(1000))); assert a[1] >= 9, a[1]; c.delete_many({}); eq(fetch(), a, "cached")
+
+
+@test
+def behind_a_balancer(_):
+    """Several proxies under one address: with loadBalanced=true, cursors and transactions stay with their proxy."""
+    def make(i):
+        h = port(); q = Proxy(f"lb{i}", f'[health]\nlisten = "127.0.0.1:{h}"\n'); q.health = h; return q
+    ps = [make(i) for i in range(3)]; b = Balancer(); [b.add(q.port, q.health) for q in ps]; c = items(1000)
+    def go(o, k, cl):
+        d = through(c, cl); ids = [x["_id"] for x in d.find({}, batch_size=100, comment=T if k % 2 else None).sort("_id", 1)]; eq(ids, list(range(1000)), str(o))
+        if KIND != "one" and o.get("loadBalanced"):
+            with cl.start_session() as s, s.start_transaction(): [d.update_one({"_id": k * 10 + j}, {"$inc": {"x": 1}}, session=s) for j in range(4)]; eq(d.count_documents({"x": 1, "_id": {"$gte": k * 10, "$lt": k * 10 + 10}}, session=s), 4)
+    def fails(o):
+        cl = connect(b.port, **o); bad = []; gate = threading.Barrier(12)
+        # Started on some connections and continued on any.
+        open_ = [through(c, cl).find({}, batch_size=100, comment=T).sort("_id", 1) for _ in range(12)]; many(12, lambda k: (gate.wait(), next(open_[k])))
+        def rest(k):
+            gate.wait()
+            try: eq(len(list(open_[11 - k])), 999)
+            except errors.PyMongoError as e: bad.append(str(e)[:200])
+        many(12, rest)
+        def one_(k):
+            gate.wait()
+            try: go(o, k, cl)
+            except errors.PyMongoError as e: bad.append(str(e)[:200])
+        many(12, one_); cl.close(); return bad
+    eq(fails({"loadBalanced": True}), [])
+    bad = fails({}); assert all("not found" in x for x in bad), bad
+    if bad: assert any("loadBalanced=true" in open(q.log).read() for q in ps)
+    print("     without the option:", len(bad), "of 24 fail", flush=True); [q.p.terminate() for q in ps]
 
 
 @test

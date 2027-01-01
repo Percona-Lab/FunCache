@@ -73,6 +73,16 @@ For an application on the same machine, this saves the cost of TCP. Results are 
   the one that FunCache runs as. So FunCache refuses these logins, and logins with its own name, unless the client uses a socket too and runs as the same user.
   Run FunCache as a user of its own, not as `root`.
 
+## Ending queries with several proxies
+
+Ctrl-C in `mysql` and `psql`, `setQueryTimeout` in JDBC and the like open a new connection to end the query of another one. Behind a load balancer, this connection often comes to another proxy. FunCache passes the request on:
+
+- **MySQL and MariaDB** with `[fdb]`: the connection ids that clients get contain a number of their proxy. For `KILL`, a proxy asks the other one, through FoundationDB, which connection to the server belongs to the id, and sends the `KILL` itself. So the privileges of the client that asks count, as always. It took 10 to 20 ms longer than without the detour in our test. There is no port to open between proxies.
+- **PostgreSQL**: clients have the key that the server gave them. A proxy that does not know the key passes the request to all servers of its groups, and the one with this key ends the query. It works without FoundationDB. Servers log a line about a request that is not for them.
+- **MongoDB**: drivers use `maxTimeMS` for this. What else has to stay with one proxy is [here](mongodb.md#several-proxies-behind-one-address).
+
+If the other proxy is gone, the answer is the one for an unknown id, after at most 2.5 seconds. Without FoundationDB, `KILL` works only through the proxy that has the connection. The session that sends the `KILL` must be on the same server, so it does not reach sessions on a replica from the normal port. Up to 2,047 proxies can share one FoundationDB prefix that way.
+
 ## Behind a load balancer: PROXY protocol
 
 HAProxy, AWS Network Load Balancer and others can send the address of the client ahead of the connection (`send-proxy` or `send-proxy-v2` in HAProxy).

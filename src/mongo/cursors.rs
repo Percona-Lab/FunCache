@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const IDLE_MS: u64 = 600_000;
 /// Each keeps its result in memory, also after it has left the cache.
 const MAX: usize = 50_000;
+/// The first byte of all our numbers, to know them again. Of those of a server, one in 128 is the same.
+const OURS: i64 = 0x46;
 
 /// What is needed to store a result later.
 pub struct Plan {
@@ -68,8 +70,15 @@ pub struct Cursor {
 pub struct Cursors {
     all: DashMap<i64, Arc<Cursor>>,
     cleaned: AtomicU64,
+    /// When we last complained about a number that nobody knows.
+    complained: AtomicU64,
     /// Bytes of results that are not complete.
     pub held: AtomicU64,
+}
+
+/// Probably from us, or from another proxy.
+pub fn like_ours(id: i64) -> bool {
+    id >> 56 == OURS
 }
 
 impl Cursors {
@@ -87,11 +96,21 @@ impl Cursors {
         loop {
             let mut b = [0u8; 8];
             aws_lc_rs::rand::fill(&mut b).ok()?;
-            let id = i64::from_le_bytes(b) & i64::MAX;
-            if let (1.., dashmap::Entry::Vacant(v)) = (id, self.all.entry(id)) {
+            let id = i64::from_le_bytes(b) & ((1 << 56) - 1) | OURS << 56;
+            if let dashmap::Entry::Vacant(v) = self.all.entry(id) {
                 v.insert(c);
                 return Some(id);
             }
+        }
+    }
+    /// A client has asked for a part of a result that another proxy has, or that is long gone.
+    pub fn strange(&self) {
+        let (now, before) = (now_ms(), self.complained.load(Relaxed));
+        if now > before + 600_000 && self.complained.compare_exchange(before, now, Relaxed, Relaxed).is_ok() {
+            tracing::warn!(
+                "a client has asked for the next part of a result that this proxy does not have. If several proxies \
+                 are behind one address, clients need loadBalanced=true (docs/mongodb.md)"
+            );
         }
     }
     pub fn get(&self, id: i64) -> Option<Arc<Cursor>> {

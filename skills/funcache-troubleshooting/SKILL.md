@@ -91,6 +91,8 @@ short time is normal while large results are on their way. Builds until December
 | 1226 (PostgreSQL 53400) with "query '...': no turn after" | The rule for this pattern allows only `database_running` at the same time |
 | 3118 with "suspended (FunCache)" | An administrator suspended the user or the group, see `list_rules` |
 | Connection lost | Idle connections are closed when another server becomes the primary. Applications must connect again; pools should test connections |
+| `CursorNotFound` (MongoDB) now and then | Several proxies behind one address: clients need `loadBalanced=true` in the connection string |
+| Ctrl-C or a query timeout does not end the query | MySQL with several proxies behind one address needs `[fdb]`, so that a `KILL` finds the proxy with the query |
 | "no local port is free" in the log | More than about 28,000 connections from one address: set `backend.source` |
 | "Too many open files" in the log | The limit for the process is too low, two files are needed per client |
 
