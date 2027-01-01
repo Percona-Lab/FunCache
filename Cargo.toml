@@ -5,7 +5,7 @@ version = "27.1.2"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-description = "Caching proxy for MySQL, MariaDB, PostgreSQL and MongoDB with a local and a shared cache"
+description = "AI-native, multi-tenant, multi-protocol caching tier for MySQL, MariaDB, PostgreSQL and MongoDB"
 repository = "https://github.com/Percona-Lab/FunCache"
 
 [features]

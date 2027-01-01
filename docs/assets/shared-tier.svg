@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 668" width="960" height="668" role="img" aria-label="Three tenants with MySQL, PostgreSQL and MongoDB. Each application server has a FunCache with a local cache; all of them share a tier of cache nodes, in which each tenant has a limit. An AI assistant is connected through MCP."><style>
+text{font:13.5px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.h{font-weight:650;font-size:17px;fill:#0b0b0b}.b{font-weight:600;font-size:14.5px;fill:#0b0b0b}.s{font-size:13px}
+.bg{fill:#fcfcfb}.p{fill:#f1f0ec;stroke:#d6d5cf}.c{fill:#fff;stroke:#c3c2b7}.g{fill:#f1f0ec}.f{fill:#e4e3dd}
+.t1{fill:#2a78d6}.t2{fill:#eb6834}.t3{fill:#1baf7a}.k1{fill:#2a78d622;stroke:#2a78d6}.k2{fill:#eb683422;stroke:#eb6834}.k3{fill:#1baf7a22;stroke:#1baf7a}
+.w{stroke:#6f6e69;stroke-width:1.6;fill:none}.m{fill:#6f6e69}
+@media (prefers-color-scheme:dark){text{fill:#c3c2b7}.h,.b{fill:#fff}.bg{fill:#1a1a19}.p{fill:#262624;stroke:#4a4a47}.c{fill:#1f1f1e;stroke:#4a4a47}.g{fill:#33332f}.f{fill:#3a3a37}
+.t1{fill:#3987e5}.t2{fill:#d95926}.t3{fill:#199e70}.k1{fill:#3987e533;stroke:#3987e5}.k2{fill:#d9592633;stroke:#d95926}.k3{fill:#199e7033;stroke:#199e70}.w{stroke:#9b9a93}.m{fill:#9b9a93}}
+</style><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" class="m"/></marker></defs>
+<rect width="100%" height="100%" rx="10" class="bg"/>
+<rect x="16" y="16" width="770" height="178" rx="12" class="p"/>
+<text x="34" y="44" class="h">Shared caching tier</text>
+<text x="34" y="64">Results of expensive queries: each runs once for all servers. Nodes join and leave while it runs.</text>
+<rect x="34" y="82" width="230" height="92" rx="8" class="c"/>
+<text x="48" y="104" class="b">Cache node 1</text>
+<rect x="48" y="118" width="99.0" height="20" rx="3" class="t1"/>
+<rect x="149.0" y="118" width="24.3" height="20" rx="3" class="t2"/>
+<rect x="175.3" y="118" width="48.5" height="20" rx="3" class="t3"/>
+<rect x="225.8" y="118" width="24.2" height="20" rx="3" class="f"/>
+<text x="48" y="160" class="s">Every tenant up to its limit</text>
+<rect x="286" y="82" width="230" height="92" rx="8" class="c"/>
+<text x="300" y="104" class="b">Cache node 2</text>
+<rect x="300" y="118" width="99.0" height="20" rx="3" class="t1"/>
+<rect x="401.0" y="118" width="24.3" height="20" rx="3" class="t2"/>
+<rect x="427.3" y="118" width="48.5" height="20" rx="3" class="t3"/>
+<rect x="477.8" y="118" width="24.2" height="20" rx="3" class="f"/>
+<text x="300" y="160" class="s">Every tenant up to its limit</text>
+<rect x="538" y="82" width="230" height="92" rx="8" class="c"/>
+<text x="552" y="104" class="b">Cache node 3</text>
+<rect x="552" y="118" width="99.0" height="20" rx="3" class="t1"/>
+<rect x="653.0" y="118" width="24.3" height="20" rx="3" class="t2"/>
+<rect x="679.3" y="118" width="48.5" height="20" rx="3" class="t3"/>
+<rect x="729.8" y="118" width="24.2" height="20" rx="3" class="f"/>
+<text x="552" y="160" class="s">Every tenant up to its limit</text>
+<rect x="26" y="262" width="246" height="232" rx="8" class="c"/>
+<rect x="21" y="267" width="246" height="232" rx="8" class="c"/>
+<rect x="16" y="272" width="244" height="232" rx="8" class="c"/>
+<rect x="16" y="272" width="244" height="6" rx="3" class="t1"/>
+<text x="32" y="302" class="h">Shop</text>
+<text x="244" y="302" class="s" text-anchor="end">application servers</text>
+<rect x="32" y="314" width="212" height="34" rx="6" class="g"/>
+<text x="138" y="336" class="b" text-anchor="middle">Application</text>
+<path d="M138 348L138 371" class="w" marker-end="url(#a)"/>
+<rect x="32" y="372" width="212" height="54" rx="6" class="k1"/>
+<text x="138" y="394" class="b" text-anchor="middle">FunCache, local cache</text>
+<text x="138" y="413" class="s" text-anchor="middle">fastest: same machine</text>
+<text x="32" y="449" class="s">Shared cache: up to 8 GB</text>
+<text x="32" y="468" class="s">Work: 50,000 units/s</text>
+<text x="32" y="487" class="s">Database: 20 queries at once</text>
+<path d="M138 258L138 198" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="148" y="234" class="s">expensive queries</text>
+<path d="M138 508L138 574" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="148" y="546" class="s">not in a cache</text>
+<rect x="16" y="578" width="244" height="52" rx="8" class="c"/>
+<rect x="16" y="578" width="6" height="52" rx="3" class="t1"/>
+<text x="138" y="609" class="b" text-anchor="middle">MySQL or MariaDB</text>
+<rect x="288" y="262" width="246" height="232" rx="8" class="c"/>
+<rect x="283" y="267" width="246" height="232" rx="8" class="c"/>
+<rect x="278" y="272" width="244" height="232" rx="8" class="c"/>
+<rect x="278" y="272" width="244" height="6" rx="3" class="t2"/>
+<text x="294" y="302" class="h">Reports</text>
+<text x="506" y="302" class="s" text-anchor="end">application servers</text>
+<rect x="294" y="314" width="212" height="34" rx="6" class="g"/>
+<text x="400" y="336" class="b" text-anchor="middle">Application</text>
+<path d="M400 348L400 371" class="w" marker-end="url(#a)"/>
+<rect x="294" y="372" width="212" height="54" rx="6" class="k2"/>
+<text x="400" y="394" class="b" text-anchor="middle">FunCache, local cache</text>
+<text x="400" y="413" class="s" text-anchor="middle">fastest: same machine</text>
+<text x="294" y="449" class="s">Shared cache: up to 2 GB</text>
+<text x="294" y="468" class="s">Work: 5,000 units/s</text>
+<text x="294" y="487" class="s">Database: 5 queries at once</text>
+<path d="M400 258L400 198" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="410" y="234" class="s">expensive queries</text>
+<path d="M400 508L400 574" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="410" y="546" class="s">not in a cache</text>
+<rect x="278" y="578" width="244" height="52" rx="8" class="c"/>
+<rect x="278" y="578" width="6" height="52" rx="3" class="t2"/>
+<text x="400" y="609" class="b" text-anchor="middle">PostgreSQL</text>
+<rect x="550" y="262" width="246" height="232" rx="8" class="c"/>
+<rect x="545" y="267" width="246" height="232" rx="8" class="c"/>
+<rect x="540" y="272" width="244" height="232" rx="8" class="c"/>
+<rect x="540" y="272" width="244" height="6" rx="3" class="t3"/>
+<text x="556" y="302" class="h">Mobile</text>
+<text x="768" y="302" class="s" text-anchor="end">application servers</text>
+<rect x="556" y="314" width="212" height="34" rx="6" class="g"/>
+<text x="662" y="336" class="b" text-anchor="middle">Application</text>
+<path d="M662 348L662 371" class="w" marker-end="url(#a)"/>
+<rect x="556" y="372" width="212" height="54" rx="6" class="k3"/>
+<text x="662" y="394" class="b" text-anchor="middle">FunCache, local cache</text>
+<text x="662" y="413" class="s" text-anchor="middle">fastest: same machine</text>
+<text x="556" y="449" class="s">Shared cache: up to 4 GB</text>
+<text x="556" y="468" class="s">Work: 20,000 units/s</text>
+<text x="556" y="487" class="s">Database: 10 queries at once</text>
+<path d="M662 258L662 198" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="672" y="234" class="s">expensive queries</text>
+<path d="M662 508L662 574" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="672" y="546" class="s">not in a cache</text>
+<rect x="540" y="578" width="244" height="52" rx="8" class="c"/>
+<rect x="540" y="578" width="6" height="52" rx="3" class="t3"/>
+<text x="662" y="609" class="b" text-anchor="middle">MongoDB</text>
+<rect x="822" y="272" width="122" height="232" rx="12" class="p"/>
+<text x="883" y="302" class="b" text-anchor="middle">AI assistant</text>
+<text x="883" y="330" class="s" text-anchor="middle">sees what each</text>
+<text x="883" y="349" class="s" text-anchor="middle">tenant uses,</text>
+<text x="883" y="368" class="s" text-anchor="middle">explains why a</text>
+<text x="883" y="387" class="s" text-anchor="middle">query is not</text>
+<text x="883" y="406" class="s" text-anchor="middle">cached, and sets</text>
+<text x="883" y="425" class="s" text-anchor="middle">rules and limits</text>
+<text x="883" y="468" class="s" text-anchor="middle">through the</text>
+<text x="883" y="487" class="s" text-anchor="middle">MCP server</text>
+<path d="M818 388L798 388" class="w" marker-end="url(#a)"/>
+<text x="16" y="655" class="s">One FunCache for all three protocols. Limits are examples; none is set by default.</text>
+</svg>

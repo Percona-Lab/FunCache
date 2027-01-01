@@ -26,6 +26,10 @@ A new version of FunCache ends the connections of the proxy that it replaces, an
 
 Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together; rules and settings stay.
 
+### New
+
+- **[One caching tier for many tenants](tenants.md)**: how applications, teams or customers share a cache, which limits each can have, and what is not separated. Assistants read it as `funcache://docs/tenants`.
+
 ## 27.1.1 (2027-01-01)
 
 The first release with a number, and with programs to [download](https://github.com/Percona-Lab/FunCache/releases). FunCache is experimental: do not put it in front of a production database yet.

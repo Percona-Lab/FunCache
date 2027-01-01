@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-label="Cache limit 64 MB, sizes change all the time: memory of the process; Cache limit 1 GB, the same"><style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-label="Mixed sizes, cache limit 64 MB: memory of the process; Mixed sizes, cache limit 1 GB"><style>
 text{font:13px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.t{font-weight:600;font-size:14px;fill:#0b0b0b}.v{fill:#0b0b0b}
 .s{fill:#fcfcfb}.b{fill:#2a78d6}.a{stroke:#c3c2b7}.l{stroke:#0b0b0b;stroke-dasharray:3 3}
 @media (prefers-color-scheme:dark){text{fill:#c3c2b7}.t,.v{fill:#fff}.s{fill:#1a1a19}.b{fill:#3987e5}.a{stroke:#4a4a47}.l{stroke:#fff}}
-</style><rect class="s" width="100%" height="100%" rx="6"/><text class="t" x="16" y="30">Cache limit 64 MB, sizes change all the time: memory of the process</text>
+</style><rect class="s" width="100%" height="100%" rx="6"/><text class="t" x="16" y="30">Mixed sizes, cache limit 64 MB: memory of the process</text>
 <text x="92" y="58" text-anchor="end">FunCache</text>
 <path class="b" d="M100 45h94.0q4 0 4 4v10q0 4 -4 4h-94.0z"/>
 <text class="v" x="205.0" y="58">83 MB</text>
@@ -18,7 +18,7 @@ text{font:13px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.t{fon
 <line class="a" x1="100" x2="100" y1="42" y2="146"/>
 <line class="l" x1="175.6" x2="175.6" y1="42" y2="146"/>
 <text x="175.6" y="160" text-anchor="middle">limit</text>
-<text class="t" x="16" y="194">Cache limit 1 GB, the same</text>
+<text class="t" x="16" y="194">Mixed sizes, cache limit 1 GB</text>
 <text x="92" y="222" text-anchor="end">FunCache</text>
 <path class="b" d="M100 209h279.4q4 0 4 4v10q0 4 -4 4h-279.4z"/>
 <text class="v" x="390.4" y="222">1,060 MB</text>

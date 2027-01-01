@@ -1,11 +1,17 @@
 # FunCache
 
-A caching proxy for MySQL, MariaDB, PostgreSQL and MongoDB, written in Rust. Applications connect to it as if it were the server.
+**The AI-native, multi-tenant, multi-protocol caching tier.** One cache that all applications of a company can share, for MySQL, MariaDB, PostgreSQL and MongoDB. Applications connect to it as if it were the database. Open source, written in Rust.
 
 **[Website](https://percona-lab.github.io/FunCache/)** · **[Download](https://github.com/Percona-Lab/FunCache/releases)** · **Compared with other proxies:** [MySQL](docs/compare/mysql.md), [PostgreSQL](docs/compare/postgresql.md), [MongoDB](docs/compare/mongodb.md)
 
-Results are kept in two tiers: local memory for the most requested ones, and [cache nodes](docs/shared-cache.md) for what the
-proxies share. If a node is lost, only its part of the results is. Rules and the list of nodes are in FoundationDB. One proxy needs neither.
+![Three tenants with different databases. Each application server has a FunCache with a local cache. All of them share a tier of cache nodes, in which every tenant has a limit. An AI assistant is connected through MCP](docs/assets/shared-tier.svg)
+
+- **Multi-tenant**: teams, applications or customers share one caching tier, and each gets [limits of its own](docs/tenants.md): cache size, query volume, load on the database, connections. What each one uses is always counted.
+- **Two tiers**: a small local cache on each application server for the queries where every microsecond counts, and [cache nodes](docs/shared-cache.md) that share the results of expensive ones.
+- **Multi-protocol**: the same program, rules, limits and cache nodes for MySQL, MariaDB, PostgreSQL and MongoDB.
+- **AI-native**: a built-in [MCP server](docs/mcp.md) with which an assistant finds what is worth caching, explains, and sets rules and limits, and skills that teach it to use the cache in your code.
+
+One FunCache for one database works as well, without cache nodes. The rules and the list of nodes are in FoundationDB when several share them.
 
 This page describes it for MySQL and MariaDB. [PostgreSQL](docs/postgresql.md) and [MongoDB](docs/mongodb.md) have pages of their own; most of this page applies to them as well.
 
@@ -30,7 +36,7 @@ This page describes it for MySQL and MariaDB. [PostgreSQL](docs/postgresql.md) a
   setting nothing but a monitoring account. The lag of a replica counts as part of a result's age.
 - **Handles bad queries without a change in the application**: block a query pattern, limit how many of it run at once, or give it more or less time than
   others. [Rules for queries](docs/query-rules.md), also for AI assistants.
-- **Serves many databases** with one set of proxies: a port, rules, optional quotas and usage figures for each server group,
+- **Serves many [tenants](docs/tenants.md)** with one set of proxies: a port, rules, limits for cache size and query volume, and usage figures for each server group,
   or for each user of a shared server.
 - **Protects the database** from single users or applications: limits for queries at the same time, database time and run time, which
   [MySQL does not have by itself](docs/server-groups.md#limits-of-the-database). Off by default, with a trial mode.

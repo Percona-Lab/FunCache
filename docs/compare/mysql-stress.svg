@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 450" width="720" height="450" role="img" aria-label="Many results used only once: popular results lost; After a restart with an empty cache: requests given up; After the database was slow for 5 s: requests given up"><style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 450" width="720" height="450" role="img" aria-label="Used only once: popular results lost; Restart: failed requests; Slow database: failed requests"><style>
 text{font:13px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.t{font-weight:600;font-size:14px;fill:#0b0b0b}.v{fill:#0b0b0b}
 .s{fill:#fcfcfb}.b{fill:#2a78d6}.a{stroke:#c3c2b7}.l{stroke:#0b0b0b;stroke-dasharray:3 3}
 @media (prefers-color-scheme:dark){text{fill:#c3c2b7}.t,.v{fill:#fff}.s{fill:#1a1a19}.b{fill:#3987e5}.a{stroke:#4a4a47}.l{stroke:#fff}}
-</style><rect class="s" width="100%" height="100%" rx="6"/><text class="t" x="16" y="30">Many results used only once: popular results lost</text>
+</style><rect class="s" width="100%" height="100%" rx="6"/><text class="t" x="16" y="30">Used only once: popular results lost</text>
 <text x="92" y="58" text-anchor="end">FunCache</text>
 <path class="b" d="M100 45h95.8q4 0 4 4v10q0 4 -4 4h-95.8z"/>
 <text class="v" x="206.8" y="58">9.8%</text>
@@ -16,7 +16,7 @@ text{font:13px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.t{fon
 <path class="b" d="M100 123h445.2q4 0 4 4v10q0 4 -4 4h-445.2z"/>
 <text class="v" x="556.2" y="136">44%</text>
 <line class="a" x1="100" x2="100" y1="42" y2="146"/>
-<text class="t" x="16" y="176">After a restart with an empty cache: requests given up</text>
+<text class="t" x="16" y="176">Restart: failed requests</text>
 <text x="92" y="204" text-anchor="end">FunCache</text>
 <path class="b" d="M100 191h0.6q4 0 4 4v10q0 4 -4 4h-0.6z"/>
 <text class="v" x="111.6" y="204">0.75%</text>
@@ -30,7 +30,7 @@ text{font:13px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.t{fon
 <path class="b" d="M100 269h0.0q1.2286384452138948 0 1.2286384452138948 1.2286384452138948v15.542723109572211q0 1.2286384452138948 -1.2286384452138948 1.2286384452138948h-0.0z"/>
 <text class="v" x="108.2" y="282">0.2%</text>
 <line class="a" x1="100" x2="100" y1="188" y2="292"/>
-<text class="t" x="16" y="322">After the database was slow for 5 s: requests given up</text>
+<text class="t" x="16" y="322">Slow database: failed requests</text>
 <text x="92" y="350" text-anchor="end">FunCache</text>
 <path class="b" d="M100 337h0.0q2.581727993842338 0 2.581727993842338 2.581727993842338v12.836544012315324q0 2.581727993842338 -2.581727993842338 2.581727993842338h-0.0z"/>
 <text class="v" x="109.6" y="350">0.48%</text>

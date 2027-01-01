@@ -14,6 +14,7 @@
 - **You need a mature product now:** not FunCache, which is experimental. ProxySQL, MaxScale and Pgpool-II have been in production for many years.
 - **You want results that end when data changes, whoever changes it:** FunCache for all three databases, ReadySet with deep caches for MySQL and PostgreSQL, PgCache for PostgreSQL. MaxScale and Pgpool-II see the writes that pass through them.
 - **You want results to be updated, and not fetched again, when rows change:** ReadySet's deep caches for MySQL and PostgreSQL, or PgCache for PostgreSQL. The others, FunCache included, ask the database again.
+- **You want one cache for many applications or customers, with a limit for each:** FunCache. We found no limits of the cache size for a user or an application in the documentation of the others; MaxScale has one for each of its services.
 - **You also need to share connections among clients (multiplexing) or to split reads from writes within a session:** ProxySQL, or MaxScale. FunCache does neither.
 - **You want to cache without touching the application, and results shared by several proxies:** FunCache, or MaxScale with Redis.
 

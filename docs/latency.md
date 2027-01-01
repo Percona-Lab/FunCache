@@ -3,28 +3,28 @@
 A query that is not in the cache takes the way through FunCache for nothing. **On the same machine and through Unix sockets, that costs about 0.03 ms per query**, with MySQL as with PostgreSQL.
 That is in the range of the fastest proxies and poolers, and less than half of the slowest ones. A query from the cache takes 0.023 ms, less than half the time the database needs for the simplest query.
 
-Measured on 2026-12-31, one connection, a query for one row by primary key. The number after + is what the proxy adds to the time of the database itself.
+Measured on 2026-12-31, one connection, a query for one row by primary key. The number after + is what the proxy adds to the time of the database itself. 🟢 is the best and 🔻 the worst of a column, where the whole time differs by more than 10%.
 
 | MySQL 8.4 | Not cached | Miss, then stored | From the cache |
 |---|---|---|---|
 | without a proxy | 55 µs | | |
-| **FunCache** | **80 µs (+25)** | **87 µs (+32)** | **23 µs** |
-| FunCache with a [shared cache](shared-cache.md)* | 83 µs (+27) | 88 µs (+32) | 23 µs |
-| MaxScale 24.02 | 78 µs (+23) | 87 µs (+32) | 23 µs |
-| ProxySQL 3.0 | 112 µs (+57) | 117 µs (+62) | 25 µs |
+| **FunCache** | 🟢 **80 µs (+25)** | 🟢 **87 µs (+32)** | **23 µs** |
+| FunCache with a [shared cache](shared-cache.md)* | 🟢 83 µs (+27) | 🟢 88 µs (+32) | 23 µs |
+| MaxScale 24.02 | 🟢 78 µs (+23) | 🟢 87 µs (+32) | 23 µs |
+| ProxySQL 3.0 | 🔻 112 µs (+57) | 🔻 117 µs (+62) | 25 µs |
 
 \* From a second run with a cache node, in which FunCache alone took 81, 87 and 23 µs. A query as fast as this one [does not ask the cache node](design.md#when-the-shared-cache-is-asked).
 
 | PostgreSQL 18 | Not cached | Miss, then stored | From the cache |
 |---|---|---|---|
 | without a proxy | 72 µs | | |
-| pgagroal 1.6 | 93 µs (+21) | no cache | |
-| PgBouncer 1.25 | 96 µs (+24) | no cache | |
-| PgDoorman | 101 µs (+29) | no cache | |
-| **FunCache** | **103 µs (+31)** | **118 µs (+46)** | **23 µs** |
-| Pgpool-II 4.7 | 123 µs (+52) | 126 µs (+55) | 25 µs |
-| ProxySQL 3.0 | 136 µs (+65) | 143 µs (+71) | 25 µs |
-| Odyssey | 160 µs (+88) | no cache | |
+| pgagroal 1.6 | 🟢 93 µs (+21) | no cache | |
+| PgBouncer 1.25 | 🟢 96 µs (+24) | no cache | |
+| PgDoorman | 🟢 101 µs (+29) | no cache | |
+| **FunCache** | **103 µs (+31)** | 🟢 **118 µs (+46)** | **23 µs** |
+| Pgpool-II 4.7 | 123 µs (+52) | 🟢 126 µs (+55) | 25 µs |
+| ProxySQL 3.0 | 136 µs (+65) | 🔻 143 µs (+71) | 25 µs |
+| Odyssey | 🔻 160 µs (+88) | no cache | |
 | *over TCP on the same machine:* | | | |
 | without a proxy | 86 µs | | |
 | FunCache | 134 µs (+48) | 147 µs (+61) | 37 µs |
@@ -44,14 +44,14 @@ not worth it can be left out with a rule; they still go through FunCache and cos
 | | MySQL: not cached | miss, then stored | cached | PostgreSQL: not cached | miss, then stored | cached |
 |---|---|---|---|---|---|---|
 | without a proxy | 110 µs | | | 139 µs | | |
-| **FunCache** | **139 (+29)** | **154 (+44)** | **27** | **168 (+29)** | **189 (+51)** | **31** |
-| MaxScale | 141 (+31) | 173 (+62) | 28 | | | |
-| ProxySQL | 216 (+105) | 222 (+112) | 32 | 243 (+104) | 256 (+117) | 32 |
-| PgBouncer | | | | 165 (+27) | | |
-| pgagroal | | | | 167 (+28) | | |
-| PgDoorman | | | | 178 (+40) | | |
-| Odyssey | | | | 232 (+93) | | |
-| Pgpool-II | | | | 246 (+108) | 238 (+100) | 44 |
+| **FunCache** | 🟢 **139 (+29)** | 🟢 **154 (+44)** | 🟢 **27** | 🟢 **168 (+29)** | 🟢 **189 (+51)** | 🟢 **31** |
+| MaxScale | 🟢 141 (+31) | 173 (+62) | 🟢 28 | | | |
+| ProxySQL | 🔻 216 (+105) | 🔻 222 (+112) | 🔻 32 | 🔻 243 (+104) | 🔻 256 (+117) | 🟢 32 |
+| PgBouncer | | | | 🟢 165 (+27) | | |
+| pgagroal | | | | 🟢 167 (+28) | | |
+| PgDoorman | | | | 🟢 178 (+40) | | |
+| Odyssey | | | | 🔻 232 (+93) | | |
+| Pgpool-II | | | | 🔻 246 (+108) | 🔻 238 (+100) | 🔻 44 |
 
 ## Under full load
 
@@ -60,20 +60,20 @@ not worth it can be left out with a rule; they still go through FunCache and cos
 | MySQL | Not cached | Miss, then stored | From the cache |
 |---|---|---|---|
 | without a proxy | 157 µs, 97,000/s | | |
-| **FunCache** | **298 µs, 49,000/s** | **328 µs, 46,000/s** | **70 µs, 215,000/s** |
-| MaxScale | 272 µs, 54,000/s | 307 µs, 48,000/s | 62 µs, 238,000/s |
-| ProxySQL | 320 µs, 45,000/s | 345 µs, 43,000/s | 129 µs, 135,000/s |
+| **FunCache** | 🟢 **298 µs, 49,000/s** | 🟢 **328 µs, 46,000/s** | **70 µs, 215,000/s** |
+| MaxScale | 🟢 272 µs, 54,000/s | 🟢 307 µs, 48,000/s | 🟢 62 µs, 238,000/s |
+| ProxySQL | 🔻 320 µs, 45,000/s | 🔻 345 µs, 43,000/s | 🔻 129 µs, 135,000/s |
 
 | PostgreSQL | Not cached | Miss, then stored | From the cache |
 |---|---|---|---|
 | without a proxy | 194 µs, 78,000/s | | |
-| pgagroal | 247 µs, 62,000/s | | |
+| pgagroal | 🟢 247 µs, 62,000/s | | |
 | PgDoorman | 339 µs, 43,000/s | | |
-| **FunCache** | **345 µs, 43,000/s** | **369 µs, 41,000/s** | **83 µs, 184,000/s** |
+| **FunCache** | **345 µs, 43,000/s** | 🟢 **369 µs, 41,000/s** | 🟢 **83 µs, 184,000/s** |
 | PgBouncer | 345 µs, 43,000/s | | |
-| ProxySQL | 346 µs, 43,000/s | 350 µs, 41,000/s | 108 µs, 149,000/s |
+| ProxySQL | 346 µs, 43,000/s | 🟢 350 µs, 41,000/s | 108 µs, 149,000/s |
 | Odyssey | 518 µs, 29,000/s | | |
-| Pgpool-II | 879 µs, 16,000/s | 872 µs, 17,000/s | 174 µs, 89,000/s |
+| Pgpool-II | 🔻 879 µs, 16,000/s | 🔻 872 µs, 17,000/s | 🔻 174 µs, 89,000/s |
 | FunCache over TCP | 425 µs, 35,000/s | 467 µs, 32,000/s | 117 µs, 132,000/s |
 | PgDog over TCP | 405 µs, 37,000/s | | |
 | PgCat over TCP | 430 µs, 35,000/s | | |

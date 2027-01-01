@@ -3,3 +3,6 @@
 .md-typeset table:not([class]) th { min-width: 4rem; }
 .md-typeset img.chart { width: 100%; max-width: 46rem; }
 .md-typeset table thead:not(:has(th:not(:empty))) { display: none; }
+.md-typeset td[style*="right"] { white-space: nowrap; }
+.md-typeset td:first-child a[title] { text-decoration: underline dotted; text-underline-offset: 3px; }
+.md-tooltip2__inner, .md-tooltip__inner { font-size: .7rem; font-weight: 400; line-height: 1.5; padding: .4rem .6rem; }

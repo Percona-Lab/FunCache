@@ -355,6 +355,11 @@ const DOCS: &[(&str, &str, &str)] = &[
         include_str!("../README.md"),
     ),
     ("monitoring", "How to read the report and the metrics", include_str!("../docs/monitoring.md")),
+    (
+        "tenants",
+        "One caching tier for many applications: limits for each, and what is not separated",
+        include_str!("../docs/tenants.md"),
+    ),
     ("deployment", "Where to run it: application servers with a shared tier", include_str!("../docs/deployment.md")),
     (
         "shared-cache",

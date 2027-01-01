@@ -4,7 +4,7 @@
 - [On one application server, without FoundationDB](#one-application-server)
 - [A few central proxies](#central-proxies)
 
-All of them use the same program and settings. You can start with one and change later.
+All of them use the same program and settings. You can start with one and change later. Several applications, teams or customers can share one tier, each with limits: [One caching tier for many tenants](tenants.md).
 
 ## On each application server
 
@@ -99,7 +99,7 @@ For the server, the connection comes from the address of the application server,
 - **Refreshes** of popular results: expensive ones are refreshed by one server for all, cheap ones by each server that uses them.
 - **Each FunCache looks after the database servers itself**: with `[monitor]`, that is one connection per application server and database server, and a few cheap queries per second.
 - **Everybody who can reach FoundationDB can also read all shared results**: it has no users, and the secret of the cache nodes is in it. Allow its port and that of the nodes only between these machines. FoundationDB also has TLS with certificates; we have not tested it with FunCache.
-- **Many different applications?** Give each a server group or a `fdb.prefix` of its own, so that rules and results do not mix.
+- **Many different applications?** Give each a server group of its own, so that rules and results do not mix, and [limits](tenants.md). With a `fdb.prefix` of its own, it also needs cache nodes of its own.
 
 ## One application server
 

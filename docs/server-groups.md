@@ -177,6 +177,8 @@ address = "blog-db:3306"
 
 ## Tenants: usage and limits
 
+[Why and how to share one caching tier](tenants.md) has a page of its own; here are the details.
+
 A tenant is a whole server group, or a user in it. **Both are always counted, and nothing is limited unless you say so.** Limits can be set for the
 group, for every user, for some users, or for all of these at the same time; then each of them applies. Without `[[group]]`, "the group" is
 everyone who uses the proxy.

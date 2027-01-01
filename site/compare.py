@@ -24,49 +24,159 @@ BY = {"P1": ["cached", "bytes"], "M7": ["cached", "same"]}
 
 small, big = "cache_mb=64", "cache_mb=1024"
 hit, miss, large = "P1 cached=1 bytes=1000", "P1 cached=0 bytes=1000", "P1 cached=1 bytes=1000000"
-# title: [(what, run, metric, unit)]
+# Name of the test: what happens, why it matters (both are shown when the mouse is over the name), and how to read the result.
+TESTS = {
+    "Small results": ("64 clients read results of 1 KB that are all in the cache, each again as soon as it has the answer.",
+        "It shows how much the proxy can answer before its processor is full.",
+        "1,000 different queries for 5 seconds. Clients, proxy and the simulated database share 8 CPUs. So the processor time for each request says more than the number of requests, and holds on other machines, too."),
+    "Large results": ("16 clients read results of 1 MB that are all in the cache, as fast as they can.",
+        "Reports and lists are large, and copying them costs more than finding them.",
+        "20 different queries for 5 seconds."),
+    "Not cached": ("64 clients send queries that nobody asked to cache. They pass through to a database that answers at once.",
+        "Most queries of an application are not cached, and each of them pays for the way through the proxy.",
+        "Results of 1 KB, for 5 seconds. [How much time it adds to one query](../latency.md) was measured separately, with real databases."),
+    "Hot result expires": ("2,000 requests per second ask for the same result. The query takes 0.1 s, and the result may live for 1 s, so it expires ten times.",
+        "When a popular result ends, hundreds of clients can miss it at the same moment and all ask the database: a stampede.",
+        "10 queries would be enough: one each time the result expires. Up to 15 is no load that a database notices; without protection it would be about 2,000. "
+        "The slowest 1% shows whether clients had to wait for the new result. They do not if it is fetched before the old one expires, or if the old one is still served meanwhile. "
+        "ProxySQL and MaxScale do the latter with a *soft* time to live, which we set for them; it is off by default."),
+    "Many expire together": ("2,000 different results are stored at the same moment, and so they all expire at the same moment, every 3 s. 4,000 requests per second ask for them.",
+        "This is what happens after a start, a flush or a batch job: the database is idle, and then gets everything at once.",
+        "Measured is the largest number of queries that the database had at the same time. Fewer is better. No product avoids the wave here, they only flatten it. The query takes 50 ms, so about 50 ms for the slowest 1% means that these clients waited for the database once."),
+    "Slow query, short life": ("A query takes 600 ms, and its result may be only 200 ms old. 500 requests per second ask for it, for 8 s.",
+        "It happens when the database gets slower than anybody expected. If each client that asks meanwhile starts the same query again, a slow database gets thousands of queries instead of a dozen.",
+        "If the query runs only once at a time, 10 to 13 queries are enough. **Thousands** mean that every client that arrives in these 600 ms starts the same query again: about 300 at the same time. ProxySQL and MaxScale do that. FunCache and ReadySet run it once, and the others wait for the result.\n\n"
+        "**Why 10 for one and 13 or 14 for the other?** They count the age of a result differently. FunCache counts from the *start* of the query, since the data can change from then on. So the result is too old as soon as it arrives: those who were waiting get it, and the next client starts the query again. That is one query every 600 ms. "
+        "ReadySet counts from when the result *arrives* and keeps it for 200 ms more: one query every 800 ms, with data that is up to 800 ms old. Neither is better for the database in practice, so both are marked as best."),
+    "Result turns out uncacheable": ("100 clients ask for the same result at the same time, and wait for the one that runs the query. Then the result comes with a warning, and is not cached.",
+        "Waiting for each other is good if there is something to share. If not, a proxy that lets them go one after the other makes the last one wait very long.",
+        "Measured is how long the last client waited, as a multiple of the 100 ms that the query takes. 1× is the best possible: all run their own query at once. That is also the largest load for the database. FunCache runs at most 32 at a time here, to protect it, and so the last one waits for about five queries. "
+        "After three such results in a row, clients of that kind of query no longer wait for each other."),
+    "One huge result": ("The cache is 70% full of popular results. Then one client reads a single result as large as the whole cache.",
+        "One export or report should not throw out what everybody else uses.",
+        "Measured is how many of the 3,356 popular results had to be fetched from the database again in the next 10 s."),
+    "Used only once": ("The cache is 70% full of popular results. Then 1,000 queries per second come that are never repeated, with results of 16 KB, for 10 s.",
+        "A search engine's robot, or a batch job that walks through a table, does this. A cache that always keeps the newest results loses the useful ones.",
+        "The new results are two to three times the size of the cache. Measured is how many of the popular results had to be fetched from the database again in these 10 s."),
+    "Restart": ("The proxy is stopped and started again under load, so its cache is empty. 2,000 requests per second go on, but the database can only run 400 of these queries per second.",
+        "Systems that depend on their cache often do not recover from losing it: clients give up after a second and ask again, which makes even more load.",
+        "A query takes 40 ms, and the database runs 16 at a time. A client gives up after 1 s and tries again, up to three times. **Time to recover** is the time until 99% of the requests are fast again, and stay so. **Failed requests** are those that got no answer in any of the four attempts, in the 20 s after the restart.\n\n"
+        "With 2,000 different queries the database needs 5 s to run each of them once, but many times longer if clients that want the same result each run their own."),
+    "Slow database": ("The database gets slow for 5 s: each query takes 510 ms instead of 10 ms. Then it is fast again. Results live for 2 s, and 1,000 requests per second go on all the time.",
+        "A backup, a lock or a failing disk does this. A short problem must not become a long one because of all the queries that pile up.",
+        "The database runs 16 queries at a time. A client gives up after 1 s and tries again, up to three times. Measured are the requests that got no answer in any of the four attempts, from the moment the database got slow until 10 s after it was fast again."),
+    "Full cache, small results": ("The cache is filled with twice as many results of 200 bytes as fit.",
+        "With small results, the memory for bookkeeping is larger than the data. Some products count it, and others take it on top of the limit that you set.",
+        "Two numbers belong together: the memory that the process really takes, where the best is closest to the limit, and how many results it holds for that. More memory than the limit can end a process in a container; much less means that you paid for memory which is not used."),
+    "Mixed sizes": ("Results of very different size replace each other in a full cache, until ten times the size of the cache has passed through.",
+        "Memory gets fragmented this way, and a process can grow far over the limit in the course of days.",
+        "Memory of the process in the last round. The best is closest to the limit."),
+    "Most expire": ("The cache is full, then 95% of the results expire.",
+        "Other programs on the machine could use this memory, if it is given back.",
+        "Memory of the process when the cache is full, where the best is closest to the limit, and 20 s after the results have expired, where less is better."),
+    "Connections": ("5,000 clients connect, each reads one result of 20 KB, and they stay connected.",
+        "Applications keep many connections open that do nothing most of the time.",
+        "Memory of the process for each connection."),
+    "Slow clients": ("50 clients read a result of 20 MB each, at 5 MB per second.",
+        "A proxy that first reads the whole result into memory needs 1 GB here, whatever the size of its cache.",
+        "Memory that the process takes in addition. The results add up to 1 GB, and the cache has 64 MB. When they are to be cached, a proxy may have to hold more of them, until it knows that they are too large."),
+    "Many statements": ("50,000 statements that differ in more than their values, for example in the number of elements of a list.",
+        "Generated SQL looks like this. What a proxy remembers about each statement can add up to more than the cache.",
+        "Memory that the process takes in addition to a full cache."),
+    "Light load": ("50 requests per second for 3 MB of popular results, and now and then a large result.",
+        "On a small server, the memory that a proxy needs anyway counts more than the cache.",
+        "Memory of the process after one minute."),
+}
+# {part of the page: [(test, what is measured, run, metric, unit, what is best)]}. Best is hi, lo, a limit to be close to in MB, or ("lo", n): all up to n are equally good.
 TABLES = {
     "speed": [
-        ("1 KB from the cache: requests per second", hit, "requests_per_s", ""),
-        ("… median", hit, "p50_ms", "ms"),
-        ("… slowest 1%", hit, "p99_ms", "ms"),
-        ("… CPU time of the proxy for each", hit, "cache_cpu_us_per_request", "µs"),
-        ("1 MB from the cache: requests per second", large, "requests_per_s", ""),
-        ("… CPU time of the proxy for each", large, "cache_cpu_us_per_request", "µs"),
-        ("1 KB, not cached: requests per second", miss, "requests_per_s", ""),
-        ("… CPU time of the proxy for each", miss, "cache_cpu_us_per_request", "µs"),
+        ("Small results", "requests per second", hit, "requests_per_s", "", "hi"),
+        ("", "median", hit, "p50_ms", "ms", "lo"),
+        ("", "slowest 1%", hit, "p99_ms", "ms", "lo"),
+        ("", "processor time for each", hit, "cache_cpu_us_per_request", "µs", "lo"),
+        ("Large results", "requests per second", large, "requests_per_s", "", "hi"),
+        ("", "processor time for each", large, "cache_cpu_us_per_request", "µs", "lo"),
+        ("Not cached", "requests per second", miss, "requests_per_s", "", "hi"),
+        ("", "processor time for each", miss, "cache_cpu_us_per_request", "µs", "lo"),
     ],
     "stress": [
-        ("**A popular result expires** every second: queries at the database (10 needed)", "H1", "executions", ""),
-        ("… slowest 1% of the clients", "H1", "p99_ms", "ms"),
-        ("**2,000 results expire together**: most queries at once at the database", "H3", "peak_at_db", ""),
-        ("… slowest 1%", "H3", "p99_ms", "ms"),
-        ("**A query takes longer than its result may live**: queries at the database (about 13 needed)", "H9", "executions", ""),
-        ("**100 clients wait for a result that cannot be cached**: the last one waits, in times of the query", "H6", "slowest_in_query_times", "×"),
-        ("**One result as large as the whole cache**: popular results lost", "M1", "popular_fetched_again_pct", "%"),
-        ("**Many results used only once**: popular results lost", "M3", "popular_fetched_again_pct", "%"),
-        ("**Restart with an empty cache**, slow database: time until all is well again", "F1", "recovery_ms", "ms"),
-        ("… requests given up after three tries", "F1", "given_up_after_pct", "%"),
-        ("**Database slow for 5 s**: requests given up after it", "F2", "given_up_after_pct", "%"),
+        ("Hot result expires", "queries sent to the database", "H1", "executions", "", ("lo", 15)),
+        ("", "slowest 1% of the clients", "H1", "p99_ms", "ms", "lo"),
+        ("Many expire together", "most queries at once at the database", "H3", "peak_at_db", "", "lo"),
+        ("", "slowest 1% of the clients", "H3", "p99_ms", "ms", "lo"),
+        ("Slow query, short life", "queries sent to the database", "H9", "executions", "", ("lo", 15)),
+        ("Result turns out uncacheable", "wait of the last client, in query times", "H6", "slowest_in_query_times", "×", "lo"),
+        ("One huge result", "popular results lost", "M1", "popular_fetched_again_pct", "%", "lo"),
+        ("Used only once", "popular results lost", "M3", "popular_fetched_again_pct", "%", "lo"),
+        ("Restart", "time to recover", "F1", "recovery_ms", "ms", "lo"),
+        ("", "failed requests", "F1", "given_up_after_pct", "%", "lo"),
+        ("Slow database", "failed requests", "F2", "given_up_after_pct", "%", "lo"),
     ],
     "memory": [
-        ("**Small results** (200 B), cache of 64 MB: the process takes", f"M9 {small}", "mem_end_mb", "MB"),
-        ("… and holds", f"M9 {small}", "still_cached", "results"),
-        ("… cache of 1 GB: the process takes", f"M9 {big}", "mem_end_mb", "MB"),
-        ("… and holds", f"M9 {big}", "still_cached", "results"),
-        ("**Results of very different size replace each other**, 64 MB", f"M10 {small}", "mem_round_10_mb", "MB"),
-        ("… 1 GB", f"M10 {big}", "mem_round_10_mb", "MB"),
-        ("**Most results expire**, 64 MB: full", f"M11 {small}", "mem_full_mb", "MB"),
-        ("… 20 s later", f"M11 {small}", "mem_afterwards_mb", "MB"),
-        ("… 1 GB: full", f"M11 {big}", "mem_full_mb", "MB"),
-        ("… 20 s later", f"M11 {big}", "mem_afterwards_mb", "MB"),
-        ("**5,000 connections**, each used once: for each", f"M13 {small}", "kb_per_used_connection", "KB"),
-        ("**50 slow clients read 20 MB each**, not cached: added", f"M7 {small} cached=0 same=0", "mem_growth_mb", "MB"),
-        ("… cached, each its own", f"M7 {small} cached=1 same=0", "mem_growth_mb", "MB"),
-        ("**50,000 different statements** on a full cache: added", f"M14 {small}", "mem_growth_mb", "MB"),
-        ("**Light load** on a small server, 3 MB of popular results", f"M15 {small}", "mem_at_the_end_mb", "MB"),
+        ("Full cache, small results", "64 MB: memory of the process", f"M9 {small}", "mem_end_mb", "MB", 64),
+        ("", "64 MB: results in it", f"M9 {small}", "still_cached", "", "hi"),
+        ("", "1 GB: memory of the process", f"M9 {big}", "mem_end_mb", "MB", 1024),
+        ("", "1 GB: results in it", f"M9 {big}", "still_cached", "", "hi"),
+        ("Mixed sizes", "64 MB: memory of the process", f"M10 {small}", "mem_round_10_mb", "MB", 64),
+        ("", "1 GB: memory of the process", f"M10 {big}", "mem_round_10_mb", "MB", 1024),
+        ("Most expire", "64 MB: when full", f"M11 {small}", "mem_full_mb", "MB", 64),
+        ("", "64 MB: 20 s later", f"M11 {small}", "mem_afterwards_mb", "MB", "lo"),
+        ("", "1 GB: when full", f"M11 {big}", "mem_full_mb", "MB", 1024),
+        ("", "1 GB: 20 s later", f"M11 {big}", "mem_afterwards_mb", "MB", "lo"),
+        ("Connections", "memory for each", f"M13 {small}", "kb_per_used_connection", "KB", "lo"),
+        ("Slow clients", "not cached: memory added", f"M7 {small} cached=0 same=0", "mem_growth_mb", "MB", "lo"),
+        ("", "to be cached: memory added", f"M7 {small} cached=1 same=0", "mem_growth_mb", "MB", "lo"),
+        ("Many statements", "memory added", f"M14 {small}", "mem_growth_mb", "MB", "lo"),
+        ("Light load", "memory of the process", f"M15 {small}", "mem_at_the_end_mb", "MB", "lo"),
     ],
 }
+BEST, WORST = "🟢 ", "🔻 "
+# So much is no difference, whatever 10% of it is.
+NO_DIFFERENCE = {"%": 1, "MB": 5, "×": 0.25}
+
+
+def marks(values, best, unit=""):
+    """Best and worst in a row. Values within 10% of these get the same mark, and if all are, there is none."""
+    known = [v for v in values if v is not None]
+    if len(known) < 2:
+        return [""] * len(values)
+    near = lambda a, b: abs(a - b) <= max(0.1 * abs(b), NO_DIFFERENCE.get(unit, 0))
+    if isinstance(best, int):
+        far = lambda v: abs(v - best)
+    elif best == "hi":
+        far = lambda v: -v
+    else:
+        n = best[1] if isinstance(best, tuple) else 0
+        far = lambda v: max(v, n)
+    first, last = min(known, key=far), max(known, key=far)
+    good = lambda v: near(v, first) or far(v) <= far(first)
+    if good(last):
+        return [""] * len(values)
+    return ["" if v is None else BEST if good(v) else WORST if near(v, last) else "" for v in values]
+
+
+def anchor(name):
+    return re.sub(r"[^a-z0-9 -]", "", name.lower()).replace(" ", "-")
+
+
+def test_link(name):
+    """The name of a test with its explanation when the mouse is over it; the link is for those without a mouse."""
+    if not name:
+        return ""
+    what, why, _ = TESTS[name]
+    return f'**[{name}](tests.md#{anchor(name)} "{what} {why}")**'
+
+
+def tests():
+    out = []
+    for part, title in (("speed", "Speed"), ("stress", "Under stress"), ("memory", "Memory")):
+        out.append(f"## {title}\n")
+        for name in dict.fromkeys(r[0] for r in TABLES[part] if r[0]):
+            what, why, reading = TESTS[name]
+            out.append(f"### {name}\n\n{what}\n\n**Why it matters:** {why}\n\n**The numbers:** {reading}\n")
+    return "\n".join(out).rstrip()
+
+
 ORDER = {"mysql": ["funcache", "proxysql", "maxscale", "readyset-shallow"], "postgresql": ["funcache", "proxysql", "pgpool", "readyset-shallow"]}
 
 
@@ -118,8 +228,11 @@ def table_mongodb(m):
     out = ["| | " + " | ".join(ts.values()) + " |", "|---|--:|--:|--:|"]
     for run in m:
         for what, metric, unit in (("requests per second", "requests_per_s", ""), ("median", "p50_us", " µs"), ("slowest 1%", "p99_us", " µs")):
-            out.append(f"| {run}: {what} | " + " | ".join(number(m[run][t][metric]) + unit for t in ts) + " |")
-    out.append("| Memory of the proxy with all 50,000 results | | " + " | ".join(number(m["32 clients"][t]["mem_end_mb"]) + " MB" for t in ("funcache", "bsonic")) + " |")
+            values = [m[run][t][metric] for t in ts]
+            signs = marks(values, "hi" if metric == "requests_per_s" else "lo")
+            out.append(f"| {run}: {what} | " + " | ".join(s + number(v) + unit for s, v in zip(signs, values)) + " |")
+    values = [m["32 clients"][t]["mem_end_mb"] for t in ("funcache", "bsonic")]
+    out.append("| Memory of the proxy with all 50,000 results | | " + " | ".join(s + number(v) + " MB" for s, v in zip(marks(values, "lo", "MB"), values)) + " |")
     return "\n".join(out)
 
 
@@ -130,18 +243,21 @@ def fill(page, name, new):
 
 def table(data, db, name):
     ts = ORDER[db]
-    out = ["| | " + " | ".join(NAMES[t] for t in ts) + " |", "|---|" + "--:|" * len(ts)]
-    for what, run, metric, unit in TABLES[name]:
+    out = ["| Test | Measured | " + " | ".join(NAMES[t] for t in ts) + " |", "|---|---|" + "--:|" * len(ts)]
+    for test, what, run, metric, unit, best in TABLES[name]:
+        ms = [data[db].get(run, {}).get(t, {}) for t in ts]
+        signs = marks([max(m[metric], 0) if metric in m else None for m in ms], best, unit)
         cells = []
-        for t in ts:
-            m = data[db].get(run, {}).get(t, {})
+        for m, sign in zip(ms, signs):
             c = number(m.get(metric))
             if metric == "recovery_ms" and m.get("recovered") == 0:
-                c = f"not within {m[metric] / 1000:.0f} s"
+                c = f"over {m[metric] / 1000:.0f} s"
+            elif metric == "recovery_ms" and c != "–":
+                c = f"{m[metric] / 1000:.1f} s"
             elif c != "–" and unit:
                 c += ("" if unit in "%×" else " ") + unit
-            cells.append(c)
-        out.append(f"| {what} | " + " | ".join(cells) + " |")
+            cells.append(sign + c)
+        out.append(f"| {test_link(test)} | {what} | " + " | ".join(cells) + " |")
     return "\n".join(out)
 
 
@@ -189,11 +305,12 @@ def chart(path, panels):
 
 def write():
     data = json.loads((OUT / "results.json").read_text())
+    fill(OUT / "tests.md", "tests", tests())
     for db, ts in ORDER.items():
         if db not in data:
             continue
         for name in TABLES:
-            if not any(run in data[db] for _, run, _, _ in TABLES[name]):
+            if not any(run in data[db] for _, _, run, *_ in TABLES[name]):
                 continue
             fill(OUT / f"{db}.md", name, table(data, db, name))
 
@@ -201,20 +318,20 @@ def write():
             return {NAMES[t]: data[db][run][t][metric] for t in ts if metric in data[db].get(run, {}).get(t, {})}
 
         chart(OUT / f"{db}-memory.svg", [
-            ("Cache limit 64 MB, sizes change all the time: memory of the process", of(f"M10 {small}", "mem_round_10_mb"), " MB", (64, "limit")),
-            ("Cache limit 1 GB, the same", of(f"M10 {big}", "mem_round_10_mb"), " MB", (1024, "limit")),
+            ("Mixed sizes, cache limit 64 MB: memory of the process", of(f"M10 {small}", "mem_round_10_mb"), " MB", (64, "limit")),
+            ("Mixed sizes, cache limit 1 GB", of(f"M10 {big}", "mem_round_10_mb"), " MB", (1024, "limit")),
         ])
         if hit not in data[db]:
             continue
         chart(OUT / f"{db}-speed.svg", [
-            ("Results of 1 KB from the cache: requests per second", of(hit, "requests_per_s"), "", None),
-            ("Results of 1 MB from the cache: requests per second", of(large, "requests_per_s"), "", None),
+            ("Small results: requests per second", of(hit, "requests_per_s"), "", None),
+            ("Large results: requests per second", of(large, "requests_per_s"), "", None),
             ("Not cached: requests per second", of(miss, "requests_per_s"), "", None),
         ])
         chart(OUT / f"{db}-stress.svg", [
-            ("Many results used only once: popular results lost", of("M3", "popular_fetched_again_pct"), "%", None),
-            ("After a restart with an empty cache: requests given up", of("F1", "given_up_after_pct"), "%", None),
-            ("After the database was slow for 5 s: requests given up", of("F2", "given_up_after_pct"), "%", None),
+            ("Used only once: popular results lost", of("M3", "popular_fetched_again_pct"), "%", None),
+            ("Restart: failed requests", of("F1", "given_up_after_pct"), "%", None),
+            ("Slow database: failed requests", of("F2", "given_up_after_pct"), "%", None),
         ])
     if "mongodb" in data:
         m = data["mongodb"]
