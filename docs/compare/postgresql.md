@@ -6,6 +6,7 @@
 
 | | FunCache 27.1 | Pgpool-II 4.8 | ProxySQL 3.0, 3.1 | ReadySet (December 2026) | PgCache 0.9 |
 |---|---|---|---|---|---|
+| **[License](index.md#licenses)** | **Open source:** [Apache 2.0](https://github.com/Percona-Lab/FunCache/blob/main/LICENSE) | **Open source:** [permissive](https://github.com/pgpool/pgpool2/blob/master/COPYING), similar to BSD and MIT | **Open source:** [GPL 3](https://github.com/sysown/proxysql/blob/v3.1/LICENSE) | **Source available:** [BSL 1.1](https://github.com/readysettech/readyset/blob/main/LICENSE); free in production up to 2 GB of memory in total | **Source available:** [Elastic License 2.0](https://github.com/PgCache/pgcache/blob/main/LICENSE.txt); free, but not as a managed service for others |
 | **What to cache** | comment in the query, pattern, user, table, setting of the session | [all SELECTs](https://www.pgpool.net/docs/latest/en/html/runtime-in-memory-query-cache.html) that are safe, lists of tables, comment | [rules](https://proxysql.com/documentation/query-cache/): user, database, pattern; comment (`cache_ttl`) | statement [`CREATE CACHE`](https://readyset.io/docs/command-reference), [hint](https://readyset.io/docs/concepts/shallow-caching/hint-based-caches) in the query, or all | [all that it can](https://www.pgcache.com/docs/how-caching-works/); lists of tables |
 | **Results end** | after a time, or [when data changes](../postgresql.md#following-changes), from the log (logical replication) | after a time, and with writes [that pass through](https://www.pgpool.net/docs/latest/en/html/runtime-in-memory-query-cache.html) | after a time; "[writes do not invalidate](https://proxysql.com/documentation/query-cache/)" | *shallow* caches: after a time. *[Deep](https://readyset.io/docs/concepts/deep-caching)* caches: updated from the log, for the queries that they support | [when data changes](https://www.pgcache.com/docs/how-caching-works/), from the log; no time to live |
 | **Queries by primary key** | end only when their rows change | end with any change of the table | – | deep: updated | updated |
@@ -23,7 +24,6 @@
 | **Read from replicas** | own port, with a limit for the lag | yes, splits reads from writes in a session | rules, for each query | – | – |
 | **Versions of PostgreSQL** | tested with 14 and 18 | – | – | [13 and later](https://readyset.io/docs/cache/install-rs) | [16 to 18](https://www.pgcache.com/docs/compatibility/) |
 | **Prometheus** | yes | own statements (`SHOW POOL_CACHE`) | yes | yes | [yes](https://www.pgcache.com/docs/monitoring/) |
-| **Licence** | Apache 2.0 | [permissive, its own](https://github.com/pgpool/pgpool2/blob/master/COPYING) | GPL 3 | [BSL](https://github.com/readysettech/readyset/blob/main/LICENSE), free in production up to 2 GB of memory in total | [Elastic License 2.0](https://github.com/PgCache/pgcache) |
 | **Maturity** | experimental | in production for many years | in production for many years; PostgreSQL since 3.0 | in production | "[pre-1.0, and has not been battle-tested at scale](https://github.com/PgCache/pgcache)" |
 
 ## Performance

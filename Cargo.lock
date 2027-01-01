@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "funcache"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",

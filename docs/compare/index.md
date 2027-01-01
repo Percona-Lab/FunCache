@@ -10,11 +10,27 @@
 
 ## Which one fits?
 
+- **You need open source:** FunCache, ProxySQL, Pgpool-II or BSONic. [Licenses](#licenses)
 - **You need a mature product now:** not FunCache, which is experimental. ProxySQL, MaxScale and Pgpool-II have been in production for many years.
 - **You want results that end when data changes, whoever changes it:** FunCache for all three databases, ReadySet with deep caches for MySQL and PostgreSQL, PgCache for PostgreSQL. MaxScale and Pgpool-II see the writes that pass through them.
 - **You want results to be updated, and not fetched again, when rows change:** ReadySet's deep caches for MySQL and PostgreSQL, or PgCache for PostgreSQL. The others, FunCache included, ask the database again.
 - **You also need to share connections among clients (multiplexing) or to split reads from writes within a session:** ProxySQL, or MaxScale. FunCache does neither.
 - **You want to cache without touching the application, and results shared by several proxies:** FunCache, or MaxScale with Redis.
+
+## Licenses
+
+| | License | Open source | Free in production |
+|---|---|---|---|
+| **FunCache** | [Apache 2.0](https://github.com/Percona-Lab/FunCache/blob/main/LICENSE) | yes | yes |
+| **ProxySQL** | [GPL 3](https://github.com/sysown/proxysql/blob/v3.1/LICENSE) | yes | yes |
+| **Pgpool-II** | [its own](https://github.com/pgpool/pgpool2/blob/master/COPYING), permissive, similar to BSD and MIT | yes | yes |
+| **BSONic** | [Apache 2.0](https://github.com/7erry/BSONic/blob/main/LICENSE) | yes | yes |
+| **PgCache** | [Elastic License 2.0](https://github.com/PgCache/pgcache/blob/main/LICENSE.txt) | no, source available | yes, but not to offer it to others as a managed service |
+| **ReadySet** | [Business Source License 1.1](https://github.com/readysettech/readyset/blob/main/LICENSE); each version becomes Apache 2.0 after four years | no, source available | up to 2 GB of memory over all instances, and not as a managed service |
+| **MaxScale 24.02** | [Business Source License 1.1](https://github.com/mariadb-corporation/MaxScale/blob/24.02/LICENSE.TXT); becomes GPL 2 or later on April 10, 2027 | no, source available | with fewer than three server instances |
+| **MaxScale, newer** | commercial. The [public repository](https://github.com/mariadb-corporation/MaxScale) ends with 24.02, is archived, and says that "the Open Source version of MaxScale is no longer supported or maintained"; we found no public source of later ones | no | since 26.10 it [needs a license key](https://mariadb.com/docs/maxscale/maxscale-management/deployment/installation-and-configuration/maxscale-license-key) to start, from a subscription or for a trial |
+
+"Source available" means that you can read and change the source, but that the license limits what you may use it for, so it is not [open source](https://opensource.org/osd). This is our summary from January 1, 2027, and not legal advice: read the license itself before you decide.
 
 ## How to read these pages
 

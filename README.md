@@ -263,7 +263,7 @@ funcache 27.1.6-dev (tree 91be…)      a development build, on the way to 27.1.
 **What changed**, and what to do before an upgrade, is in the [release notes](docs/releases.md).
 
 With a change that users notice, add to the newest section of `docs/releases.md`, called *Next release* until its number is known. Say first what the reader notices, then the setting or command, word for word, with its default and a link; for a fix, what went
-wrong and when. *Before you upgrade* answers its three questions in every release. For a release, give that section the version and the date, and push a tag such as `v27.1.5` with the same number as `Cargo.toml`: [a workflow](.github/workflows/release.yml) builds and publishes it. Then put the next number into `Cargo.toml` and `.claude-plugin/plugin.json`; `cargo build` updates `Cargo.lock`.
+wrong and when. *Before you upgrade* answers its three questions in every release. For a release, give that section the version and the date, put the number into the commands of [Quick start](#quick-start), and push a tag such as `v27.1.5` with the same number as `Cargo.toml`: [a workflow](.github/workflows/release.yml) builds and publishes it. Then put the next number into `Cargo.toml` and `.claude-plugin/plugin.json`; `cargo build` updates `Cargo.lock`.
 
 ## Tests
 

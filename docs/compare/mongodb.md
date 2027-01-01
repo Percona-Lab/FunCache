@@ -10,6 +10,7 @@ Where it says "tested", we tried it with BSONic 0.6.3 and MongoDB 8.3.18; the re
 
 | | FunCache 27.1 | BSONic 0.6.3 |
 |---|---|---|
+| **[License](index.md#licenses)** | **Open source:** [Apache 2.0](https://github.com/Percona-Lab/FunCache/blob/main/LICENSE) | **Open source:** [Apache 2.0](https://github.com/7erry/BSONic/blob/main/LICENSE) |
 | **What to cache** | comment in the query, pattern, collection, user | every `find` |
 | **Results end** | after a time, or [when data changes](../mongodb.md#following-changes), from change streams | with a write to the collection through the proxy; no time to live |
 | **Changes made elsewhere** | seen, usually within 25 ms | not seen: the old document was still there 5 s later (tested) |
@@ -27,7 +28,6 @@ Where it says "tested", we tried it with BSONic 0.6.3 and MongoDB 8.3.18; the re
 | **Sharded clusters** | yes | – |
 | **Block or limit queries** | yes, [by pattern](../query-rules.md), user, group | – |
 | **Also** | [mirrors](../mirroring.md#mongodb) queries to a second server; MCP server for AI assistants; MySQL, MariaDB and PostgreSQL | a server with the protocol of Redis |
-| **Licence** | Apache 2.0 | Apache 2.0 |
 | **Maturity** | experimental | experimental |
 
 ## Performance

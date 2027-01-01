@@ -122,6 +122,7 @@ are exactly those of the client. For MySQL, connections can be reused with `[poo
 - 4 threads for FunCache, ProxySQL, MaxScale, Odyssey, PgDoorman, PgDog and PgCat. PgBouncer has one thread; pgagroal and Pgpool-II use a process per connection.
 - Poolers in transaction mode with up to 40 server connections; pgagroal with its default, one per client connection. PostgreSQL logins with SCRAM everywhere but at pgagroal's own door, which takes over the login of the server. ProxySQL with a cache rule for these queries, MaxScale with its cache filter, Pgpool-II with `memory_cache_enabled`; logging of
   connections off. Exact settings: [tests/latency](../tests/latency). Versions of the Docker images: latest on that day.
+- Licenses: PgBouncer ISC; pgagroal and Odyssey BSD; PgDoorman and PgCat MIT; PgDog AGPL 3. All of these are open source. Those of the caching proxies, which are not all open source, are [here](compare/index.md#licenses).
 - Left out: SPQR (its image needs a login), Supavisor and Multigres (built as a service or cluster of their own, not to run beside an application).
 
 A virtual machine shares its hardware with others, so compare the numbers within a table, not with those of other pages. Repeat it on your machine; everything it needs is started and removed again:

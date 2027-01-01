@@ -20,6 +20,12 @@ An assistant that is connected to FunCache reads the notes up to the version of 
 
 A new version of FunCache ends the connections of the proxy that it replaces, and its local results are gone. So replace proxies one after another, at a time when the database can take the additional queries.
 
+## 27.1.2 (not released yet)
+
+### Before you upgrade
+
+Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together; rules and settings stay.
+
 ## 27.1.1 (2027-01-01)
 
 The first release with a number, and with programs to [download](https://github.com/Percona-Lab/FunCache/releases). FunCache is experimental: do not put it in front of a production database yet.

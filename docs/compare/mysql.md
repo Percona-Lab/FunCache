@@ -6,6 +6,7 @@
 
 | | FunCache 27.1 | ProxySQL 3.0, 3.1 | MaxScale | ReadySet (December 2026) |
 |---|---|---|---|---|
+| **[License](index.md#licenses)** | **Open source:** [Apache 2.0](https://github.com/Percona-Lab/FunCache/blob/main/LICENSE) | **Open source:** [GPL 3](https://github.com/sysown/proxysql/blob/v3.1/LICENSE) | Up to 24.02 **source available:** [BSL 1.1](https://github.com/mariadb-corporation/MaxScale/blob/24.02/LICENSE.TXT); free in production with fewer than three servers. Newer ones **commercial**, [without public source](index.md#licenses) | **Source available:** [BSL 1.1](https://github.com/readysettech/readyset/blob/main/LICENSE); free in production up to 2 GB of memory in total |
 | **What to cache** | comment in the query, pattern, user, table, setting of the session | [rules](https://proxysql.com/documentation/query-cache/): user, schema, pattern; comment (`cache_ttl`) | all SELECTs, or [rules](https://mariadb.com/docs/maxscale/reference/maxscale-filters/maxscale-cache/cache-rules) by table, column, query, user; variable of the session | statement [`CREATE CACHE`](https://readyset.io/docs/command-reference), [hint](https://readyset.io/docs/concepts/shallow-caching/hint-based-caches) in the query, or all |
 | **Results end** | after a time, or [when data changes](../invalidation.md), from the binary log | after a time; "[writes do not invalidate](https://proxysql.com/documentation/query-cache/)" | after a time; optionally with writes [that pass through](https://mariadb.com/docs/maxscale/reference/maxscale-filters/maxscale-cache) | *shallow* caches: after a time. *[Deep](https://readyset.io/docs/concepts/deep-caching)* caches: updated from the binary log, for the queries that they support |
 | **Queries by primary key** | end only when their rows change | – | end with any change of the table | deep: updated |
@@ -26,7 +27,6 @@
 | **Prometheus** | yes | yes | OpenTelemetry; nothing about the cache in the [list](https://mariadb.com/docs/maxscale/reference/maxscale-telemetry) | yes |
 | **MCP server for AI** | yes | [4.0](https://proxysql.com/documentation/genai/mcp_server), prerelease | – | – |
 | **MySQL and MariaDB** | both, tested with MySQL 8.4 and 9.7, MariaDB 12.3 | both | made for MariaDB; MySQL 8.4 worked in our tests | [MySQL 8.0](https://readyset.io/docs/cache/install-rs) and later |
-| **Licence** | Apache 2.0 | GPL 3 | 24.02: [BSL](https://github.com/mariadb-corporation/MaxScale/blob/24.02/LICENSE.TXT), free with fewer than three servers in production. 26.10 [needs a license key](https://mariadb.com/docs/maxscale/maxscale-management/deployment/installation-and-configuration/maxscale-license-key) | [BSL](https://github.com/readysettech/readyset/blob/main/LICENSE), free in production up to 2 GB of memory in total |
 | **Maturity** | experimental | in production for many years | in production for many years | in production |
 
 ## Performance
