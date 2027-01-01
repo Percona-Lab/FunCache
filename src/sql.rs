@@ -746,10 +746,10 @@ fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
         i += 1;
     }
     // Remove names defined by WITH, except where the name still means the real table.
-    let ctes = ctes(sql, toks);
+    let ctes = ctes(sql, toks, false);
     let mut out: Vec<String> = found
         .into_iter()
-        .filter(|(n, pos)| !ctes.iter().any(|(c, end, recursive)| c == n && (*recursive || pos > end)))
+        .filter(|(n, pos)| !ctes.iter().any(|(c, valid)| c == n && valid.contains(pos)))
         .map(|(n, _)| n)
         .collect();
     out.sort();
@@ -771,8 +771,10 @@ fn prev_word(sql: &[u8], toks: &[Tok], i: usize) -> String {
     if i == 0 { String::new() } else { lower(sql, &toks[i - 1]) }
 }
 
-/// (name, index of the token that closes its definition, recursive)
-pub fn ctes(sql: &[u8], toks: &[Tok]) -> Vec<(String, usize, bool)> {
+/// Names defined by WITH, and the tokens among which each has this meaning: from its definition to the end of the query
+/// that the WITH belongs to. `forward`: with RECURSIVE, also the definitions before it can use it, as in PostgreSQL.
+/// MySQL takes such a name for a table. MariaDB does not, but there a table too many does no harm.
+pub fn ctes(sql: &[u8], toks: &[Tok], forward: bool) -> Vec<(String, std::ops::Range<usize>)> {
     let mut out = vec![];
     let close = |mut i: usize| {
         let mut d = 0;
@@ -791,10 +793,25 @@ pub fn ctes(sql: &[u8], toks: &[Tok]) -> Vec<(String, usize, bool)> {
         }
         toks.len()
     };
+    // The parenthesis around the query, or the end of the statement.
+    let scope = |from: usize| {
+        let mut d = 0;
+        for (i, t) in toks.iter().enumerate().skip(from) {
+            match t.t {
+                T::P(b'(') => d += 1,
+                T::P(b')') if d == 0 => return i,
+                T::P(b')') => d -= 1,
+                T::P(b';') if d == 0 => return i,
+                _ => {}
+            }
+        }
+        toks.len()
+    };
     for w in 0..toks.len() {
         if !word_eq(sql, &toks[w], "with") {
             continue;
         }
+        let until = scope(w);
         let mut i = w + 1;
         let recursive = toks.get(i).is_some_and(|t| word_eq(sql, t, "recursive"));
         if recursive {
@@ -802,6 +819,7 @@ pub fn ctes(sql: &[u8], toks: &[Tok]) -> Vec<(String, usize, bool)> {
         }
         while let Some(t) = toks.get(i).filter(|t| matches!(t.t, T::Word | T::Ident)) {
             let name = lower(sql, t);
+            let start = if forward { w } else { i };
             i += 1;
             if toks.get(i).is_some_and(|t| t.t == T::P(b'(')) {
                 i = close(i) + 1;
@@ -810,7 +828,7 @@ pub fn ctes(sql: &[u8], toks: &[Tok]) -> Vec<(String, usize, bool)> {
                 break;
             }
             let end = close(i + 1);
-            out.push((name, end, recursive));
+            out.push((name, if recursive { start } else { end + 1 }..until));
             i = end + 1;
             if !toks.get(i).is_some_and(|t| t.t == T::P(b',')) {
                 break;
@@ -1238,6 +1256,17 @@ mod tests {
             ("with x as (select * from a), y (c1) as (select * from x) select * from x, y, b", "a b"),
             ("with t as (select * from t) select * from t", "t"),
             ("with recursive t as (select 1 union all select * from t) select * from t", ""),
+            // A name from WITH means the table again outside of its query, and before its definition.
+            ("select * from (with t as (select 1) select * from t) x join t on 1", "t"),
+            (
+                "select (select max(a) from t), (with recursive t as (select 1 union all select * from t) select 1 from t)",
+                "t",
+            ),
+            (
+                "with recursive w as (select * from t union all select * from w), t as (select * from w) select * from t",
+                "t",
+            ),
+            ("with t as (select 1), u as (select * from t) select * from (select * from t) x, u", ""),
             ("select * from json_table('[1]', '$[*]' columns (a int path '$')) j, t", "t"),
             ("select * from a, lateral (select * from b) x", "a b"),
             ("select 1 from dual", ""),
