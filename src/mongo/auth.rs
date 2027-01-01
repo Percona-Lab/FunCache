@@ -27,7 +27,7 @@ fn hello() -> Vec<u8> {
     let name = |k: &str, v: &str| Build::default().str(k, v);
     let client = Build::default()
         .doc("application", &name("name", "FunCache").end())
-        .doc("driver", &name("name", "FunCache").str("version", env!("CARGO_PKG_VERSION")).end())
+        .doc("driver", &name("name", "FunCache").str("version", crate::version::VERSION).end())
         .doc("os", &name("type", std::env::consts::OS).end())
         .end();
     Build::default().int("hello", 1).doc("client", &client).str("$db", "admin").end()

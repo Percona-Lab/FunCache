@@ -169,7 +169,8 @@ async fn trace_status(One(a): One) -> Out {
         "trace": a.reg.stripes.trace.status(),
         "machine": { "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()), "memory_bytes": memory },
         "settings": {
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::version::VERSION,
+            "tree": crate::version::TREE,
             "protocol": format!("{:?}", c.protocol),
             "threads": c.threads,
             "local_bytes": a.local().capacity(),
@@ -613,7 +614,8 @@ async fn status_of(a: &App) -> Value {
     let mut v = json!({
         "node": a.node,
         "server_group": a.cfg.cluster,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::version::VERSION,
+        "tree": crate::version::TREE,
         "uptime_s": (now_ms() - a.started) / 1000,
         "backend": {
             "address": p.map(|p| p.address.clone()),
@@ -1046,7 +1048,7 @@ async fn metrics(State(all): S) -> impl IntoResponse {
 
 fn metrics_of(a: &App, p: &mut Page) {
     p.head("info", "gauge", "The version of FunCache.");
-    p.line("info", &[("version", env!("CARGO_PKG_VERSION"))], 1.0);
+    p.line("info", &[("version", crate::version::VERSION), ("tree", crate::version::TREE)], 1.0);
     let t = a.reg.stripes.totals();
     let answers = [t.hit_local, t.hit_shared, t.coalesced, t.miss, t.bypass];
     let by_source = |v: [f64; stats::SOURCES]| -> Vec<(&str, f64)> { SOURCE_NAMES.into_iter().zip(v).collect() };

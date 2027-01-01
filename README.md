@@ -237,7 +237,6 @@ Possible later, if measurements of real applications show that it is worth it:
 
 - **Refreshing as often as the data really changes.** Most refreshes return the same result as before. A result that never differs could be refreshed less often, and one whose data has just changed at once,
   before anybody asks. Both save waiting or load, and both can waste queries. [`tools/capture.py`](tools/capture.py) is there to model this on recorded traffic first.
-- **Ending results by row instead of by table**, first for lookups by primary key, so that a write to one row leaves the results for the others.
 - **Removing outdated results early.** When a table changes, its results are not searched for: each is checked when somebody asks for it, so no client gets an outdated one. Until then it takes memory, up to the end of its TTL or until it is
   evicted. The pass that [moves results together](docs/design.md#memory) sees them all and could drop those that are outdated, also when the cache is full, but not before their `min_ttl`. Worth it with long TTLs and tables that change often.
 - **A memory pool of our own, with huge pages**, instead of the general allocator. Measured with a cache of 1 GB: it could save about 5% of the memory, and huge pages made no measurable difference. That may be different with 32 GB.
@@ -245,12 +244,19 @@ Possible later, if measurements of real applications show that it is worth it:
 ## Versions
 
 A version is the year, the month, and the number of the release in that month: `27.1.5` is the fifth release of January 2027, and `27.2.1` the first of February. So it tells how old a proxy is.
-`funcache --version` prints it, and `funcache status`, the log at the start and the metric `funcache_info` have it for a running proxy. A build between two releases has the version of the last one.
+`funcache --version` prints it, and `funcache status`, the log at the start and the metric `funcache_info` have it for a running proxy. They also show the hash of the source tree that it was built from:
+
+```
+funcache 27.1.5 (tree 5f0c…)          a release
+funcache 27.1.6-dev (tree 91be…)      a development build, on the way to 27.1.6
+```
+
+`git log --format='%h %T' | grep 91be` finds the commit. If files were changed after it, the version says `with changes`.
 
 **What changed**, and what to do before an upgrade, is in the [release notes](docs/releases.md).
 
 With a change that users notice, add to the newest section of `docs/releases.md`, called *Next release* until its number is known. Say first what the reader notices, then the setting or command, word for word, with its default and a link; for a fix, what went
-wrong and when. *Before you upgrade* answers its three questions in every release. For a release, give that section the version and the date, and change the version in `Cargo.toml` and `.claude-plugin/plugin.json`; `cargo build` then updates `Cargo.lock`.
+wrong and when. *Before you upgrade* answers its three questions in every release. For a release, give that section the version and the date, and push a tag such as `v27.1.5` with the same number as `Cargo.toml`: [a workflow](.github/workflows/release.yml) builds and publishes it. Then put the next number into `Cargo.toml` and `.claude-plugin/plugin.json`; `cargo build` updates `Cargo.lock`.
 
 ## Tests
 

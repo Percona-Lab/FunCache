@@ -682,7 +682,7 @@ async fn request(
     if modern {
         check_modern(method, params, h.is_some(), &head, version, meta("clientCapabilities"))?;
     }
-    let me = json!({ "name": "funcache", "title": "FunCache", "version": env!("CARGO_PKG_VERSION") });
+    let me = json!({ "name": "funcache", "title": "FunCache", "version": crate::version::VERSION });
     let can = json!({ "tools": {}, "resources": {} });
     let mut v = match method {
         "server/discover" if modern => {

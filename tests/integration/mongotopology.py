@@ -55,7 +55,7 @@ open(f"{TMP}/key", "w").write(base64.b64encode(secrets.token_bytes(48)).decode()
 def docker(*a): subprocess.run(["docker", *a], check=True, capture_output=True)
 def run(*a):
     p = port(); n = f"{NAME}-{p}"; names.append(n)
-    cmd = f"cp -f /key /tmp/key && chmod 400 /tmp/key && exec {' '.join(a)} --port {p} --bind_ip 127.0.0.1 --keyFile /tmp/key"
+    cmd = f"cp -f /key /tmp/key && chmod 400 /tmp/key && mkdir -p /tmp/db && exec {' '.join(a)}{' --dbpath /tmp/db' if a[0] == 'mongod' else ''} --port {p} --bind_ip 127.0.0.1 --keyFile /tmp/key"
     docker("run", "-d", "--name", n, "--network", "host", "--user", "999:999", "-v", f"{TMP}/key:/key:ro", "--entrypoint", "sh", IMAGE, "-c", cmd); return p
 
 

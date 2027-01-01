@@ -102,7 +102,7 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 
 | Metric | |
 |---|---|
-| `funcache_info{version}` | always 1; the [version](../README.md#versions) of the proxy |
+| `funcache_info{version, tree}` | always 1; the [version](../README.md#versions) of the proxy, and the source that it was built from |
 | `funcache_answers_total{source}` | `local`, `shared`, `waited`, `database`, `not_cached` |
 | `funcache_response_seconds{source}` | histogram |
 | `funcache_database_seconds_total{by}` | `clients`, `refreshes` |

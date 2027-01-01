@@ -2322,7 +2322,7 @@ def prefetch_seen_in_a_capture(P):
         q(w, "update capw set n = n + 1"); q(w, h % "60s" + "capw")   # its own write
         q(c, h % "300ms" + "capw where n < 0")
         q(c, "select rand(), n from cap")
-        time.sleep(0.25); q(r, "update cap set n = n + 1 where id = 3"); time.sleep(0.25)
+        time.sleep(0.25); q(r, "update cap set n = n + 1 where id < 3"); time.sleep(0.25)
     text = p.communicate(timeout=30)[0]
     eq(p.returncode, 0, text)
     raw = gzip.open(out, "rt").read()
@@ -2753,7 +2753,7 @@ def rules_for_bad_queries(P, Q):
     row = [x for x in json.loads(P.ctl("queries", "--json", "--limit", "1000", "--sort", "calls")) if x["id"] == i][0]
     assert row["refused"] >= 3 and row["not_cached"] == "blocked", row
     code, err = P.ctl("set", "query", pid(P, "commit"), "--blocked", "true", ok=False); assert code and "transactions" in err, err
-    rule(s % 1, "--blocked", "default", "--message", "default"); eq(one(c, s % 1), one(e, s % 1))
+    rule(s % 1, "--blocked", "default", "--message", "default"); until(lambda: one(c, s % 1) == one(e, s % 1), "the same at both proxies", 5)
     assert i not in json.loads(P.ctl("rules"))["rules"]["queries"], "an empty rule stays"
     # At most one at a time, over both proxies; others of the same user do not wait.
     h = f"select u from {v} where id=%d"; n = rule(h % 1, "--database-running", "1", "--database-wait", "5s")

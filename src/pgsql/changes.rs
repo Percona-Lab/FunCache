@@ -885,10 +885,10 @@ async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify, idle: D
             // One after the other, they may have made a table a part of another one, and taken it out again. Nothing in
             // the catalog tells which one that was.
             let unknown = |u: &Unknown| u.as_ref().is_none_or(|t| t.iter().any(|t| !old.looks.contains_key(t)));
-            if !before.is_empty()
-                && !tables.is_empty()
-                && news.iter().filter(|u| unknown(u)).count() + moved as usize > 1
-            {
+            let several = news.iter().filter(|u| unknown(u)).count() + moved as usize > 1;
+            // Nothing is different any more: it was undone while we looked.
+            let undone = tables.is_empty() && old.others == new.others && old.members == new.members;
+            if !before.is_empty() && (undone || several && !tables.is_empty()) {
                 tables.extend(new.parents.iter().cloned());
             }
             moved = !tables.is_empty();

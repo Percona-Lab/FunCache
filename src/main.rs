@@ -33,6 +33,7 @@ mod tenants;
 mod topology;
 mod trace;
 mod usage;
+mod version;
 
 use anyhow::{Context, Result, bail};
 use app::App;
@@ -47,7 +48,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
-#[command(version, about = "Caching proxy for MySQL")]
+#[command(version = version::FULL, about = "Caching proxy for MySQL, MariaDB, PostgreSQL and MongoDB")]
 struct Cli {
     /// Admin address of a running proxy, for the commands that talk to one
     #[arg(long, global = true, env = "FUNCACHE_ADMIN", default_value = "127.0.0.1:3380")]
@@ -489,10 +490,14 @@ async fn serve(cfg: config::Config) -> Result<()> {
             });
         }
         let reads = app.cfg.reads.listen.0.iter().map(|l| format!(", reads on {l}")).collect::<String>();
-        let what = if mysql { "MySQL" } else { "PostgreSQL (experimental)" };
+        let what = match app.cfg.protocol {
+            config::Protocol::Mysql => "MySQL",
+            config::Protocol::Postgresql => "PostgreSQL (experimental)",
+            config::Protocol::Mongodb => "MongoDB (experimental)",
+        };
         tracing::info!("server group {}: {what} on {}{reads}", app.cfg.cluster, app.cfg.listen);
     }
-    tracing::info!("FunCache {}, node {}, admin on {admin}", env!("CARGO_PKG_VERSION"), common.node);
+    tracing::info!("FunCache {}, node {}, admin on {admin}", version::FULL, common.node);
     for (l, port) in ports {
         tokio::spawn(accept(l, port));
     }

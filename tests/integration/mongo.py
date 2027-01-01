@@ -46,12 +46,12 @@ def retry(f, seconds=60):
 
 def start(KIND=KIND):
     """The servers, as `KIND` says: where to connect."""
-    key = f"{TMP}/key"
+    key = f"{TMP}/key{len(names)}"  # Cannot be written again.
     open(key, "w").write(base64.b64encode(secrets.token_bytes(48)).decode()); os.chmod(key, 0o444); os.chmod(TMP, 0o755)
     def run(*a):
         p = port(); n = f"{NAME}-{p}"; names.append(n)
         # Root in the container may read the key, and the server wants nobody else to.
-        cmd = f"cp /key /tmp/key && chmod 400 /tmp/key && exec {' '.join(a)} --port {p} --bind_ip 127.0.0.1 --keyFile /tmp/key"
+        cmd = f"cp /key /tmp/key && chmod 400 /tmp/key && mkdir -p /tmp/db && exec {' '.join(a)}{' --dbpath /tmp/db' if a[0] == 'mongod' else ''} --port {p} --bind_ip 127.0.0.1 --keyFile /tmp/key"
         subprocess.run(["docker", "run", "-d", "--name", n, "--network", "host", "--user", "999:999", "-v", f"{key}:/key:ro", "--entrypoint", "sh", IMAGE, "-c", cmd], check=True, capture_output=True)
         return p
     def first(p, name=None, **more):
