@@ -3022,7 +3022,8 @@ def mirror_several_nodes():
                 time.sleep(0.002)
         parallel(clients, go); until(lambda: mirrored(P)["waiting_bytes"] == 0, "done"); return [a - b for a, b in zip(done(), before)]
     out = []
-    for n, clients, trx in ((90, 1, False), (90, 1, True), (960, 24, False), (960, 24, True)):
+    # Fewer transactions at the same time than connections: without a free one, a transaction is dropped.
+    for n, clients, trx in ((90, 1, False), (90, 1, True), (960, 24, False), (960, 6, True)):
         x = load(n, clients, trx); out.append(x)
         # A node that is busy just then gets less, which shows with few queries.
         assert sum(x) > n * 0.9 and max(x) < (1.3 if n > 500 else 2) * min(x), (n, clients, trx, x)
