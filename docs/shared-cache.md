@@ -131,10 +131,10 @@ Three help if a machine may fail while another one is down for maintenance.
 | `node.size` | 1 GB | memory for results. The process takes somewhat more |
 | `node.leave_time` | 10 s | how long it may hand over results when it is stopped. What saves the database most time for its size goes first |
 | `node.ready_wait` | 60 s | how long [`/readyz`](running.md#health-checks) waits at most until the others have given back what belongs to this node |
-
-Nodes can share one configuration file, and get what differs on the command line: `funcache node -c node.toml --node-name cache-0 --node-address 10.0.0.5:3390`. If two processes have the same name, the one that started last counts.
 | `shared.timeout` | 200 ms | a node that is silent for this long is taken for lost |
 | `shared.share` and the others | `auto` | [which queries use the shared cache](design.md#when-the-shared-cache-is-asked) |
+
+Nodes can share one configuration file, and get what differs on the command line: `funcache node -c node.toml --node-name cache-0 --node-address 10.0.0.5:3390`. If two processes have the same name, the one that started last counts.
 
 ## Adding, removing and losing nodes
 

@@ -3343,6 +3343,26 @@ def cluster_file_that_cannot_be_written(_):
     P.ctl("set", "user", "app", "--ttl", "5s"); assert "app" in P.ctl("rules"); os.chmod(d, 0o755)
 
 
+@test("fdb1")
+def cluster_file_that_is_filled_in_later(_):
+    """Somebody makes it empty at first: both wait, and say so; nobody ends."""
+    d = f"{TMP}/later"; os.mkdir(d); f = d + "/fdb.cluster"; whole = open(FDB).read(); open(f, "w").close(); ps = []
+    for i, cmd in enumerate(("serve", "node", "serve")):
+        h = free_port(); conf = f"{d}/{i}.toml"; log = f"{d}/{i}.log"
+        open(conf, "w").write(f'listen = "127.0.0.1:{free_port()}"\n[backend]\naddress = "{HOST}:{PORT}"\n[admin]\nlisten = "127.0.0.1:{free_port()}"\n[health]\nlisten = "127.0.0.1:{h}"\n[fdb]\ncluster_file = "{f}"\nprefix = "later-{RUN}"\n'
+                              + (f'state_dir = "{d}/state"\n' if i == 2 else "") + (f'[node]\nlisten = "127.0.0.1:{free_port()}"\nsize = "32MB"\n' if cmd == "node" else ""))
+        ps.append((subprocess.Popen([BIN, cmd, "-c", conf], stderr=open(log, "w")), h, log))
+    def ready(h):
+        try: return urllib.request.urlopen(f"http://127.0.0.1:{h}/readyz", timeout=2).status == 200
+        except OSError: return False
+    try:
+        for text in ("", "# made by the operator\n", whole.strip()[:-5] + ":"):
+            open(f, "w").write(text); time.sleep(1.2); eq([(p.poll(), ready(h)) for p, h, _ in ps], [(None, False)] * 3)
+        for _, _, log in ps: t = open(log).read(); assert "is empty" in t and t.count("will keep trying") == 1, t
+        open(f, "w").write(whole); until(lambda: all(ready(h) for _, h, _ in ps), "all are ready", 12); eq(open(d + "/state/fdb.cluster").read(), whole)
+    finally: [p.terminate() for p, _, _ in ps]; [p.wait(10) for p, _, _ in ps]
+
+
 @test()
 def secrets_in_files():
     """Passwords and tokens change without a restart, before or after the database."""

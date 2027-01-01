@@ -40,7 +40,7 @@ In our test with three nodes of 256 MB, each 60% full of results of 30 KB, and w
 
 ## Starting in any order
 
-A proxy starts while its database or FoundationDB is away, and serves what it can. A cache node waits until FoundationDB answers, and a proxy with a `[node]` section serves its clients meanwhile. With `[health]`, both also wait for a cluster file that is not there yet. Names are looked up again for each new connection, so a server may come back with another address.
+A proxy starts while its database or FoundationDB is away, and serves what it can. A cache node waits until FoundationDB answers, and a proxy with a `[node]` section serves its clients meanwhile. With `[health]`, both also wait for a cluster file that is not there yet, is empty or incomplete. Names are looked up again for each new connection, so a server may come back with another address.
 
 FunCache ends at the start only for what waiting cannot repair: a mistake in the configuration, a port in use, a file with a password that cannot be read.
 

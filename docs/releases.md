@@ -60,6 +60,7 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 
 - **The result of another query,** if two queries only differed in a comment that separated two words, such as `SELECT a/**/b` and `SELECT ab`: they had the same key in the cache. 27.1.1 has this fault.
 - **A cache node, and a proxy with a `[node]` section, ended when FoundationDB was away at the start.** They wait now, and the proxy serves its clients meanwhile.
+- **An empty or incomplete cluster file of FoundationDB** is waited for now with `[health]`, like a missing one. Some programs make the file first and fill it in later.
 - **`SHOW WARNINGS` and `@@warning_count` after a result from the cache** could give the warnings of an older statement of the same connection. This also holds for a query of a client whose idle connection was used for a refresh in between.
 - **Outdated results of queries with `WITH`,** if a name that it defines is also the name of a table, and the query reads that table in another part. Changes of this table, also by the same session, did not end the result before its time to live. 27.1.1 has this fault.
 - **PostgreSQL: outdated results after `WITH t AS (...) INSERT INTO t ...`,** also `UPDATE` and `DELETE`, if the table has the same name as a part of the `WITH`. With `invalidation.writes`, the write did not end results of that table. 27.1.1 has this fault.

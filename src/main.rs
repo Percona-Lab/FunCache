@@ -505,8 +505,10 @@ async fn prepared(mut cfg: config::Config) -> Result<config::Config> {
     let Some(given) = cfg.fdb.cluster_file.clone() else { return Ok(cfg) };
     let mut p = health::Patience::default();
     // Where health checks are asked for, somebody brings the parts in any order, and starts again what ends.
-    while cfg.health.listen.is_some() && !std::path::Path::new(&given).exists() {
-        p.wait("waiting for FoundationDB", &anyhow::anyhow!("no cluster file at {given} yet")).await;
+    while cfg.health.listen.is_some()
+        && let Err(e) = cache::cluster_file::look(&given)
+    {
+        p.wait("waiting for FoundationDB", &e).await;
     }
     if let Some(dir) = cfg.fdb.state_dir.clone() {
         let copy = cache::cluster_file::Copy::new(&given, &dir);
