@@ -1,6 +1,7 @@
 [package]
 name = "funcache"
-version = "0.1.0"
+# Year, month, and the number of the release in that month; see "Versions" in README.md.
+version = "27.1.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"

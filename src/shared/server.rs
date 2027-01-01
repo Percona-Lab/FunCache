@@ -82,7 +82,8 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>) -> Result<Option<Node>> {
     });
     let record = Record { address, size: cfg.node.size.0, joined: now_ms(), seen: now_ms(), leaving: false, cert };
     state.set_node(&record, true).await.context("joining the list of cache nodes")?;
-    tracing::info!("cache node {}: {} MB for results", record.address, record.size >> 20);
+    let version = env!("CARGO_PKG_VERSION");
+    tracing::info!("cache node {}: FunCache {version}, {} MB for results", record.address, record.size >> 20);
     let (s, mut r) = (state.clone(), record.clone());
     let beat = tokio::spawn(async move {
         loop {

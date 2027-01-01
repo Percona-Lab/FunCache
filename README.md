@@ -237,6 +237,13 @@ Possible later, if measurements of real applications show that it is worth it:
   evicted. The pass that [moves results together](docs/design.md#memory) sees them all and could drop those that are outdated, also when the cache is full, but not before their `min_ttl`. Worth it with long TTLs and tables that change often.
 - **A memory pool of our own, with huge pages**, instead of the general allocator. Measured with a cache of 1 GB: it could save about 5% of the memory, and huge pages made no measurable difference. That may be different with 32 GB.
 
+## Versions
+
+A version is the year, the month, and the number of the release in that month: `27.1.5` is the fifth release of January 2027, and `27.2.1` the first of February. So it tells how old a proxy is.
+`funcache --version` prints it, and `funcache status`, the log at the start and the metric `funcache_info` have it for a running proxy. A build between two releases has the version of the last one.
+
+For a release, change it in `Cargo.toml` and `.claude-plugin/plugin.json`; `cargo build` then updates `Cargo.lock`.
+
 ## Tests
 
 ```sh

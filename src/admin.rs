@@ -1005,6 +1005,8 @@ async fn metrics(State(all): S) -> impl IntoResponse {
 }
 
 fn metrics_of(a: &App, p: &mut Page) {
+    p.head("info", "gauge", "The version of FunCache.");
+    p.line("info", &[("version", env!("CARGO_PKG_VERSION"))], 1.0);
     let t = a.reg.stripes.totals();
     let answers = [t.hit_local, t.hit_shared, t.coalesced, t.miss, t.bypass];
     let by_source = |v: [f64; stats::SOURCES]| -> Vec<(&str, f64)> { SOURCE_NAMES.into_iter().zip(v).collect() };

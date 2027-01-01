@@ -466,7 +466,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         let what = if mysql { "MySQL" } else { "PostgreSQL (experimental)" };
         tracing::info!("server group {}: {what} on {}{reads}", app.cfg.cluster, app.cfg.listen);
     }
-    tracing::info!("node {}, admin on {admin}", common.node);
+    tracing::info!("FunCache {}, node {}, admin on {admin}", env!("CARGO_PKG_VERSION"), common.node);
     for (l, port) in ports {
         tokio::spawn(accept(l, port));
     }

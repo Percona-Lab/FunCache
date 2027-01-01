@@ -966,3 +966,9 @@ mod tests {
         assert_eq!(ask(m, Some(&h), Access::Full).1["error"]["code"], HEADER_MISMATCH);
     }
 }
+
+#[test]
+fn plugin_has_the_version() {
+    let plugin: Value = serde_json::from_str(include_str!("../.claude-plugin/plugin.json")).unwrap();
+    assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
+}
