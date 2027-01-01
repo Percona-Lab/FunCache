@@ -3566,7 +3566,7 @@ def state_for_programs():
 @test()
 def memory_within_a_limit():
     """Close to the limit: caches get smaller first, at last there are no new connections, and all comes back."""
-    table("lim"); d = direct(db=DB); q(d, "create table lim2 (id int primary key, b longtext)"); q(d, "insert into lim2 select seq, repeat(md5(seq), 30000) from (with recursive s as (select 1 seq union all select seq + 1 from s where seq < 60) select * from s) x" if not MARIADB else "insert into lim2 select seq, repeat(md5(seq), 30000) from seq_1_to_60")
+    d = direct(db=DB); q(d, "create table lim2 (id int primary key, b longtext)"); q(d, "insert into lim2 select seq, repeat(md5(seq), 30000) from (with recursive s as (select 1 seq union all select seq + 1 from s where seq < 60) select * from s) x" if not MARIADB else "insert into lim2 select seq, repeat(md5(seq), 30000) from seq_1_to_60")
     P = Proxy("limit", 'max_connections = 50\n[memory]\nlimit = "300MB"\n[cache]\nlocal_size = "50%"\n'); show = lambda: http(P, "GET", "/v1/status")[1]; state = lambda: http(P, "GET", "/v1/state")[1]
     until(lambda: show()["memory"].get("limit"), "the limit is known"); m = show()["memory"]; eq(m["limit"], 300 << 20); assert 0 < m["counted"] < 100 << 20, m
     eq(show()["local_cache"]["max_bytes"] >> 20, 150, "50%"); c = P.connect(); fill = lambda n=60: [q(c, f"/* sqlcache: ttl=60s */ select b from lim2 where id = {i}") for i in range(1, n + 1)]; fill(); eq(state()["problems"], [])

@@ -45,6 +45,8 @@ mod trace;
 mod transfer;
 mod usage;
 mod version;
+#[cfg_attr(not(feature = "fdb"), allow(dead_code))]
+mod writer;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};

@@ -2,7 +2,7 @@
 //!
 //! The monitoring user only looks. Nothing here changes a server; failover is somebody else's job.
 
-use crate::config::{Addresses, Config, Monitor, Protocol};
+use crate::config::{Addresses, Config, Monitor, Protocol, Writer};
 use crate::live::Live;
 use crate::log_in;
 use crate::mongo;
@@ -10,6 +10,7 @@ use crate::mysql::backend::{BackConn, Backend, ServerInfo, rows};
 use crate::names;
 use crate::pgsql::{auth, topology as pg};
 use crate::stats::now_ms;
+use crate::writer::{self, Agreed, Choice};
 use anyhow::{Context, Result};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
@@ -100,6 +101,8 @@ pub struct View {
     pub reads: Vec<Arc<Server>>,
     /// Why there is no primary, or something else that needs attention.
     pub problem: Option<String>,
+    /// Who has chosen it.
+    pub by: &'static str,
 }
 
 /// The settings that are needed here.
@@ -108,6 +111,7 @@ struct Settings {
     monitor: Monitor,
     reader: Option<crate::secrets::Login>,
     max_lag: u64,
+    writer: Writer,
 }
 impl Settings {
     fn of(cfg: &Config) -> Self {
@@ -116,6 +120,7 @@ impl Settings {
             monitor: cfg.monitor.clone(),
             reader: cfg.invalidation.enabled.then(|| cfg.invalidation_account("")),
             max_lag: cfg.reads.max_lag.0,
+            writer: cfg.backend.writer,
         }
     }
 }
@@ -138,6 +143,10 @@ pub struct Topology {
     top: Mutex<Option<pg::Wal>>,
     /// The same: when the primary had written how much WAL.
     past: Mutex<(String, VecDeque<(u64, u64)>)>,
+    /// What the proxies have agreed on.
+    others: Mutex<Agreed>,
+    /// Which server it should be, by its id and address, if they have to choose another.
+    pub wish: watch::Sender<Option<(String, String)>>,
 }
 
 /// A connection of the monitoring user.
@@ -252,7 +261,95 @@ impl Topology {
             protocol: cfg.protocol,
             top: Default::default(),
             past: Default::default(),
+            others: Default::default(),
+            wish: watch::Sender::new(None),
         }
+    }
+
+    /// Other proxies may have a choice, which comes from `writer::agree`.
+    pub fn with_others(&self) {
+        self.others.lock().on = self.protocol != Protocol::Mongodb;
+    }
+    pub fn choice(&self) -> Option<Choice> {
+        self.others.lock().choice.clone()
+    }
+    /// What the others have chosen, if anything. None: nobody knows at the moment.
+    pub fn agreed(&self, c: Option<Option<Choice>>) {
+        let mut last = self.last.lock();
+        let mut o = self.others.lock();
+        let was = (o.known, o.away, o.choice.clone());
+        o.away = c.is_none();
+        if let Some(c) = c {
+            (o.known, o.choice) = (true, c);
+        }
+        let same = was == (o.known, o.away, o.choice.clone());
+        drop(o);
+        if !same && self.monitored() {
+            let servers = self.servers.load_full();
+            self.decide(&mut last, &servers);
+        }
+    }
+
+    /// Several servers could be the primary: not only our own history decides. `again`: decide with this one as the last.
+    fn settle(
+        &self,
+        d: Decision,
+        look: &[Option<Facts>],
+        servers: &[Arc<Server>],
+        start: bool,
+        again: impl Fn(usize) -> Decision,
+    ) -> (Decision, &'static str) {
+        let id = |i: usize| look[i].as_ref().map(|f| f.id.as_str()).filter(|i| !i.is_empty());
+        let several = !d.candidates.is_empty();
+        // At the start, one that comes earlier in the configuration may only be slower to answer.
+        let unseen = |i: &usize| start && servers[*i].seen.load().at == 0;
+        const WAIT: Option<(&str, Vec<usize>)> = Some(("asking the servers for the first time", vec![]));
+        if d.any && self.cfg.writer == Writer::First {
+            let all = (0..servers.len()).filter(|i| d.candidates.contains(i) || unseen(i));
+            let all = all.map(|i| (i, servers[i].named(), &*servers[i].address));
+            let first = writer::first(&self.cfg.addresses.0, all);
+            return match first {
+                Some(i) if unseen(&i) => (Decision { primary: None, problem: WAIT, ..d }, writer::SETTING),
+                first => (first.map_or(d, again), writer::SETTING),
+            };
+        }
+        let o = self.others.lock();
+        let alone = if several { writer::ALONE } else { writer::SERVERS };
+        let chosen = o.choice.as_ref().map(|c| c.id.as_str());
+        let wish = |p: Option<usize>| {
+            let Some((i, id)) = p.and_then(|i| Some((i, id(i)?))) else { return };
+            if chosen != Some(id) {
+                self.wish.send_replace(Some((id.into(), servers[i].address.clone())));
+            }
+        };
+        if !several {
+            // The next time that there are several, this is the last one.
+            if chosen.is_some() && look.iter().any(|f| f.is_some()) {
+                wish(d.primary);
+            }
+            return (d, alone);
+        }
+        if let Some(i) = d.candidates.iter().copied().find(|i| chosen.is_some() && id(*i) == chosen) {
+            self.wish.send_replace(None);
+            return (again(i), if o.away { writer::ALONE } else { writer::PROXIES });
+        }
+        // Also the one that the others have chosen.
+        let before = if chosen.is_some() { servers.len() } else { d.primary.unwrap_or(0) };
+        if d.any && (0..before).any(|i| unseen(&i)) {
+            return (Decision { primary: None, problem: WAIT, ..d }, alone);
+        }
+        if o.away || !o.on {
+            return (d, alone);
+        }
+        let problem = match (o.known, d.primary) {
+            (false, _) => "asking FoundationDB which server the other proxies write to",
+            (true, None) => return (d, alone),
+            (true, p) => {
+                wish(p);
+                "several servers could take writes, and the proxies are choosing one"
+            }
+        };
+        (Decision { primary: None, problem: Some((problem, vec![])), ..d }, alone)
     }
 
     pub fn monitored(&self) -> bool {
@@ -634,26 +731,30 @@ impl Topology {
         let was: Vec<usize> = old.reads.iter().filter_map(at).collect();
         let stray: Vec<bool> = servers.iter().map(|s| s.stray.load(Relaxed)).collect();
         let before = last.as_ref().and_then(at);
-        let d = if self.protocol != Protocol::Mysql {
+        let (d, by) = if self.protocol != Protocol::Mysql {
             let mut top = self.top.lock();
             let of = if self.protocol == Protocol::Mongodb { mongo::topology::decide } else { pg::decide };
-            let d = of(&look, before, &was, &top, self.cfg.max_lag);
+            let of = |last| of(&look, last, &was, &top, self.cfg.max_lag);
+            let (d, by) = self.settle(of(before), &look, servers, before.is_none(), |i| of(Some(i)));
             let of = d.primary.and_then(|i| look[i].as_ref()?.wal.clone());
             // Also a replica can be the first to tell of a promotion.
             let system = of.as_ref().or(top.as_ref()).map(|w| w.system.clone());
             let all = look.iter().flatten().filter_map(|f| f.wal.as_ref()).chain(top.as_ref());
             let new = all.filter(|w| Some(&w.system) == system.as_ref()).max_by_key(|w| w.timeline).cloned();
             *top = new;
-            d
+            (d, by)
         } else {
-            decide(&look, before, &was, &stray, self.cfg.max_lag)
+            let of = |last| decide(&look, last, &was, &stray, self.cfg.max_lag);
+            self.settle(of(before), &look, servers, before.is_none(), |i| of(Some(i)))
         };
         for (i, f) in look.iter().enumerate() {
             let Some(f) = f else { continue };
             let alone = !f.read_only && f.source.is_none();
             if !alone || d.primary == Some(i) {
                 servers[i].stray.store(false, Relaxed);
-            } else if d.primary.is_some() {
+            } else if d.primary.is_some_and(|p| look[p].is_some() && seen[p].at > seen[i].at) {
+                // The primary was there after this one had become writable. Otherwise, it may just have been promoted
+                // because the primary has crashed, and we only did not know yet.
                 servers[i].stray.store(true, Relaxed);
             }
         }
@@ -665,6 +766,7 @@ impl Topology {
             primary: d.primary.map(|i| servers[i].clone()),
             reads: d.reads.iter().map(|i| servers[*i].clone()).collect(),
             problem,
+            by,
         };
         let a = |s: &Option<Arc<Server>>| s.as_ref().map(|s| s.address.clone());
         let list = |v: &View| v.reads.iter().map(|s| s.address.clone()).collect::<Vec<_>>();
@@ -672,6 +774,7 @@ impl Topology {
             && list(&old) == list(&new)
             && old.problem == new.problem
             && old.kind == new.kind
+            && old.by == new.by
         {
             return;
         }
@@ -679,7 +782,8 @@ impl Topology {
         let starting = seen.iter().any(|s| s.at == 0);
         match (&new.primary, &new.problem) {
             (Some(p), _) if a(&old.primary) != a(&new.primary) => {
-                tracing::info!("primary is {} ({})", p.address, new.kind)
+                let by = if by == writer::SERVERS { String::new() } else { format!(", chosen by {by}") };
+                tracing::info!("primary is {} ({}{by})", p.address, new.kind)
             }
             (_, Some(e)) if !starting && old.problem != new.problem => tracing::warn!("{e}"),
             _ => {}
@@ -703,6 +807,10 @@ pub struct Decision {
     pub primary: Option<usize>,
     pub reads: Vec<usize>,
     pub problem: Option<(&'static str, Vec<usize>)>,
+    /// If several could be the primary, and only `last` decides.
+    pub candidates: Vec<usize>,
+    /// Any of them may take writes.
+    pub any: bool,
 }
 
 /// Roles from what the servers say. `last` = the primary so far, `was` = replicas in use so far.
@@ -720,6 +828,7 @@ fn decide(s: &[Option<Facts>], last: Option<usize>, was: &[usize], stray: &[bool
         // Any node takes writes. Using one avoids conflicts between nodes.
         let writable: Vec<usize> = ready.iter().copied().filter(|i| !s[*i].as_ref().unwrap().read_only).collect();
         d.primary = keep_or_first(&writable);
+        (d.candidates, d.any) = (writable, true);
         d.reads = ready
             .into_iter()
             .filter(|i| Some(*i) != d.primary && in_time(*i, s[*i].as_ref().unwrap().lag_ms))
@@ -736,6 +845,9 @@ fn decide(s: &[Option<Facts>], last: Option<usize>, was: &[usize], stray: &[bool
         };
         let primaries: Vec<usize> = up.iter().filter(|(_, f)| is(f, "PRIMARY") && !f.read_only).map(|x| x.0).collect();
         d.primary = keep_or_first(&primaries);
+        if primaries.len() > 1 {
+            (d.candidates, d.any) = (primaries, true);
+        }
         d.reads = up
             .iter()
             .filter(|(i, f)| is(f, "") && Some(*i) != d.primary && in_time(*i, f.lag_ms))
@@ -775,6 +887,7 @@ fn decide(s: &[Option<Facts>], last: Option<usize>, was: &[usize], stray: &[bool
         (_, [one]) => Some(*one),
         // Servers that replicate from each other: any will do, but always the same.
         (w, []) => {
+            (d.candidates, d.any) = (w.to_vec(), true);
             let gone = last.is_some_and(|l| s[l].is_none());
             keep_or_first(w).filter(|p| !gone || followers(*p) > 0)
         }
@@ -783,6 +896,7 @@ fn decide(s: &[Option<Facts>], last: Option<usize>, was: &[usize], stray: &[bool
             let most = many.iter().map(|i| followers(*i)).max().unwrap_or(0);
             let v: Vec<usize> = many.iter().copied().filter(|i| followers(*i) == most).collect();
             if v.len() > 1 {
+                d.candidates = v.clone();
                 d.problem = Some(("several writable servers that do not replicate from each other", v.clone()));
             }
             match &v[..] {

@@ -71,7 +71,7 @@ pub fn decide(s: &[Option<Facts>], last: Option<usize>, was: &[usize], top: &Opt
             kind: "sharded cluster",
             primary: last.filter(|l| routers.contains(l)).or(routers.first().copied()),
             reads: routers,
-            problem: None,
+            ..Default::default()
         };
     }
     let d = pg::decide(s, last, was, top, max_lag);

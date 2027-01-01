@@ -9,6 +9,7 @@
 //!   s/h/<hour><user>       usage: sums; s/m/{s,c}/<hour><user>: highest shared size and connections
 //!   s/i/...                changes in the database, see `follow` and `announce`
 //!   s/n/<node>             proxies      s/q/<node>/<digest> their statistics
+//!   w/                     the server for writes that they have chosen, see `writer`
 //! For all groups, below `<prefix>//`: m/n/<name> cache nodes, m/v version of this list, m/k their secret,
 //!   p/n/<number>           which proxy has this number, see `elsewhere`
 //!   p/q/<number><request>  questions for it    p/v/<number> how many, watched by it    p/a/<request> its answer
@@ -20,6 +21,7 @@ use crate::limiter::{Rate, Savings};
 use crate::policy::{Change, Flushes, Rules};
 use crate::shared::Record;
 use crate::usage::{Hours, Used};
+use crate::writer::Choice;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::future::Future;
@@ -99,6 +101,12 @@ mod stub {
             match *self {}
         }
         pub async fn usage(&self, _: u32) -> Result<Hours> {
+            match *self {}
+        }
+        pub async fn writer(&self) -> Result<(Option<Choice>, Changed)> {
+            match *self {}
+        }
+        pub async fn choose_writer(&self, _: Option<&str>, _: &str, _: &str) -> Result<Option<Choice>> {
             match *self {}
         }
         pub async fn forget_usage(&self, _: u32) -> Result<()> {
@@ -697,6 +705,35 @@ mod real {
                     }
                 }
                 Ok(all)
+            })
+        }
+
+        /// The server that the proxies of the group have chosen for writes. The future resolves when that changes.
+        pub async fn writer(&self) -> Result<(Option<Choice>, Changed)> {
+            let key = self.k("w/", b"");
+            retry!(self, tr, {
+                let v = tr.get(&key, true).await?;
+                let w = tr.watch(&key);
+                let w: Changed = Box::pin(async move {
+                    if w.await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                });
+                Ok((v.and_then(|v| serde_json::from_slice(&v).ok()), w))
+            })
+        }
+        /// Choose this one instead of `old`. Returns what counts now: another proxy may have been faster, or there were too
+        /// many changes lately.
+        pub async fn choose_writer(&self, old: Option<&str>, id: &str, address: &str) -> Result<Option<Choice>> {
+            let key = self.k("w/", b"");
+            retry!(self, tr, {
+                let now: Option<Choice> = tr.get(&key, false).await?.and_then(|v| serde_json::from_slice(&v).ok());
+                if now.as_ref().map(|c| c.id.as_str()) != old {
+                    return Ok(now);
+                }
+                let Some(new) = Choice::next(now.as_ref(), id, address, now_ms()) else { return Ok(now) };
+                tr.set(&key, &serde_json::to_vec(&new).unwrap_or_default());
+                Ok(Some(new))
             })
         }
 

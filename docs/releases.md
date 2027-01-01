@@ -47,6 +47,7 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 - **A database name with several addresses,** such as a headless Service of Kubernetes: with `[monitor]`, each address is a server, and servers come and go without a change of the configuration. [More](server-groups.md#the-monitoring-user).
 - **Memory within a container limit:** with `memory.limit = "auto"`, FunCache knows the limit of its container and does less before it is reached, instead of being killed: first its caches get smaller, and only at last it refuses new connections. `cache.local_size` and `node.size` can be a percentage such as `"60%"`. [More](running.md#memory-in-a-container).
 - **`funcache_load`** for adding and removing proxies automatically: processor time and connections as a part of what the proxy may use. [More](running.md#state-for-programs).
+- **Galera: all proxies write to the same node,** also those that start later. They agree on it in FoundationDB. Until now, a proxy that started after a failover could take another node than the rest. `backend.writer = "first"` always uses the first usable node of the list instead. [More](server-groups.md#one-primary-with-replicas).
 - **Ctrl-C and query timeouts work behind a load balancer:** a proxy that gets a `KILL` or a cancel request for a connection of another proxy passes it on; for MySQL and MariaDB with FoundationDB. [More](connections.md#ending-queries-with-several-proxies).
 - **MongoDB: `loadBalanced=true`** in the connection string, which clients need if several proxies are behind one address. [More](mongodb.md#several-proxies-behind-one-address).
 - **Proxies can have a name:** `name` or `--name`, by default that of the host.
@@ -70,6 +71,7 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 
 ### Fixed
 
+- **No primary after a very fast failover** (MySQL, MariaDB): if another server was promoted within about a second after the crash of the primary, before FunCache had noticed the crash, and no replica followed it, FunCache took it for a former primary and did not use it. 27.1.1 has this fault.
 - **The result of another query,** if two queries only differed in a comment that separated two words, such as `SELECT a/**/b` and `SELECT ab`: they had the same key in the cache. 27.1.1 has this fault.
 - **A cache node, and a proxy with a `[node]` section, ended when FoundationDB was away at the start.** They wait now, and the proxy serves its clients meanwhile.
 - **An empty or incomplete cluster file of FoundationDB** is waited for now with `[health]`, like a missing one. Some programs make the file first and fill it in later.

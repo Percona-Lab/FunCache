@@ -29,7 +29,7 @@ def sh(*a, **kw):
 class Server:
     def __init__(self, n, *args):
         # Behind a name, all have the same port.
-        self.n, self.port, self.name = n, BASE + (0 if KIND == "names" else n), f"fctopo-{KIND}-{n}"
+        self.args = args; self.n, self.port, self.name = n, BASE + (0 if KIND == "names" else n), f"fctopo-{KIND}-{n}"
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
         env = ["MARIADB_ROOT_PASSWORD=" + PW, "MARIADB_ROOT_HOST=%"] if MARIADB else ["MYSQL_ROOT_PASSWORD=" + PW, "MYSQL_ROOT_HOST=127.0.0.1"]
         own = [] if MARIADB else ["--mysqlx=0", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
@@ -532,6 +532,34 @@ def galera():
     say(f"crash of the node in use: writes through the proxy again after {time.time() - t:.1f} s")
     F.write(s[2]); F.after_switch(s[2], F.n)
     say("changes are followed on another node")
+    one_writer(s)
+
+
+def one_writer(s):
+    """Proxies that start at different times write to the same node. Node 1 is down now."""
+    fdb = os.environ.get("FDB_CLUSTER_FILE"); new = lambda name, fdb=None, more="": Proxy(name, f'[backend]\naddress = {json.dumps([x.address for x in s])}\n{more}{MON}' + (f'[fdb]\ncluster_file = "{fdb}"\nprefix = "writer-{os.getpid()}"\n' if fdb else ""))
+    by = lambda P: [x["chosen_by"] for x in P.servers().values() if x["role"] == "primary"]
+    alone = new("alone"); first = new("first", fdb, 'writer = "first"\n'); wait(lambda: alone.roles()[0] == first.roles()[0] == 2, 10, "node 2")
+    eq((by(alone), by(first)), (["this proxy"], ["backend.writer"]))
+    if fdb:
+        A = new("first-of-all", fdb); wait(lambda: A.roles() == (2, [3]), 10, "the first choice"); B = new("second", fdb); wait(lambda: B.roles() == (2, [3]), 10, "the same"); eq((by(A), by(B)), (["all proxies together"],) * 2)
+        assert "chosen by all proxies together" in A.ctl("servers"), A.ctl("servers")
+        open(TMP + "/away", "w").write("a:b@127.0.0.1:1"); D = new("no-fdb", TMP + "/away"); wait(lambda: D.roles()[0] == 2, 15, "FoundationDB away: as without"); eq(by(D), ["this proxy"])
+    # It had started the cluster, and has to join it now.
+    sh("docker", "rm", "-fv", s[0].name); s[0] = Server(1, *[x for x in s[1].args if "cluster-address" not in x and "node-" not in x], f"--wsrep-cluster-address=gcomm://{s[1].name},{s[2].name}", "--wsrep-node-name=n1", f"--wsrep-node-incoming-address={s[0].address}"); wait(lambda: s[0].run("show status like 'wsrep_local_state'")[0][1] == "4", 60, "node 1 is back")
+    took = wait(lambda: first.roles()[0] == 1, 10, "the first one again"); say(f'writer = "first": back on node 1 after {took:.1f} s'); time.sleep(2)
+    # Node 2 could not be used while it sent its data to node 1, so they may be there already. Away from it, and it comes back.
+    s[0].run("set global wsrep_desync=ON"); wait(lambda: all(P.roles()[0] in (2, 3) for P in [alone, first] + ([A, B] if fdb else [])), 10, "node 1 is not used"); s[0].run("set global wsrep_desync=OFF")
+    wait(lambda: first.roles()[0] == 1, 10, "the first one again"); eq(alone.roles()[0] in (2, 3), True, "one that runs does not go back"); late = new("late"); wait(lambda: late.roles()[0] == 1, 10, "one that starts now, alone, takes another: what FoundationDB prevents")
+    if not fdb: return
+    C = new("third", fdb); wait(lambda: C.roles()[0], 10, "a choice"); n = A.roles()[0]; eq((n in (2, 3), [P.roles()[0] for P in (B, C)]), (True, [n] * 2), "all write to the same")
+    say("proxies that start later write to the same node")
+    sh("docker", "kill", s[n - 1].name); t = time.time(); seen = [set() for _ in range(3)]
+    def moved():
+        for x, P in zip(seen, (A, B, C)): x.add(P.roles()[0])
+        return all(P.roles()[0] not in (n, None) for P in (A, B, C))
+    wait(moved, 20, "another node"); now = {P.roles()[0] for P in (A, B, C)}; eq(len(now), 1, "the same one"); eq([x - {n, None} for x in seen], [now] * 3, "nobody was elsewhere in between"); eq((by(A), by(C)), (["all proxies together"],) * 2)
+    say(f"crash of that node: all have the same new one after {time.time() - t:.1f} s")
 
 
 def names():

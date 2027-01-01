@@ -204,7 +204,18 @@ section!(Backend {
     /// Used if the server has it; the first of them that does.
     compression: Vec<Compression> = vec![],
     compression_level: u8 = 3,
+    writer: Writer = Writer::Keep,
 });
+
+/// If several servers could take the writes, such as nodes of Galera.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Writer {
+    /// The same as long as it can be used; with FoundationDB, the same for all proxies.
+    Keep,
+    /// Always the first one of `address` that can be used.
+    First,
+}
 
 // One server group: what is different from the settings outside of the groups.
 /// May rules be changed while FunCache runs, other than by their owners?

@@ -1256,7 +1256,10 @@ pub fn servers_text(v: &Value) -> String {
                 Some(n) => format!("{} ({n})", s(&r["address"])),
                 None => s(&r["address"]),
             },
-            s(&r["role"]),
+            match r["chosen_by"].as_str().filter(|b| *b != crate::writer::SERVERS) {
+                Some(b) => format!("{}, chosen by {b}", s(&r["role"])),
+                None => s(&r["role"]),
+            },
             f["lag_ms"].as_u64().map_or("-".into(), |l| d(l as f64)),
             n(r["sessions"].as_u64().unwrap_or(0)),
             s(&r["version"]),

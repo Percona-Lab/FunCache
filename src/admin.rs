@@ -634,6 +634,8 @@ fn servers_of(a: &App) -> Vec<Value> {
             "configured_as": s.origin.as_ref().or(s.configured().then_some(&s.address)),
             "found": !s.configured() && s.origin.is_none(),
             "role": role_of(&v, s),
+            // Of the primary: who has chosen it.
+            "chosen_by": (role_of(&v, s) == "primary" && a.backend.servers.monitored()).then_some(v.by),
             "version": s.info.load().as_ref().map(|i| i.version.clone()),
             "sessions": s.sessions.load(Relaxed),
             "connects": s.connects.load(Relaxed),

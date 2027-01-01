@@ -105,6 +105,9 @@ pub fn decide(s: &[Option<Facts>], last: Option<usize>, was: &[usize], top: &Opt
         [one] => Some(*one),
         many => last.filter(|l| many.contains(l)),
     };
+    if current.len() > 1 {
+        d.candidates = current.clone();
+    }
     let strange: Vec<usize> = up.iter().filter(|x| x.2.system != system).map(|x| x.0).collect();
     d.problem = match (&current[..], &writable[..]) {
         ([], []) => Some(("no server is writable", vec![])),

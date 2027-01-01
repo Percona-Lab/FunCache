@@ -29,6 +29,9 @@ max_connections = 10000
 # With it, a name that leads to several addresses, such as a headless Service of Kubernetes, is such a list as well.
 # The path of a Unix socket works, too: "/var/run/mysqld/mysqld.sock". See docs/connections.md.
 address = "127.0.0.1:3306"
+# If several servers could take writes, such as nodes of Galera: "keep" stays with one as long as it is usable, and with
+# FoundationDB it is the same for all proxies. "first" always uses the first usable one of the list. docs/server-groups.md
+# writer = "keep"
 # disabled, preferred, required (both encrypt without checking the certificate), or verify (needs ca).
 tls = "preferred"
 # ca = "/etc/funcache/ca.pem"

@@ -25,6 +25,20 @@ FunCache looks at every server once per second (`monitor.interval`) and works ou
 | Group Replication | the member that is `ONLINE` and `PRIMARY` in a group with a majority | the other `ONLINE` members |
 | Galera | one of the synced nodes, always the same as long as it is available | the other synced nodes |
 
+**One server for writes, for all proxies.** With Galera, or Group Replication with several primaries, or two servers that replicate from each other, every one could take writes, but writes on several nodes at once conflict, and commits fail. So the proxies of a server group agree on one, in [FoundationDB](shared-cache.md): the first choice counts for all, also for proxies that start later, and it changes only when one of them cannot use that server. The others follow within milliseconds. If it has changed 5 times within a minute, it stays, so that two proxies that reach different servers do not take turns.
+
+Without FoundationDB, or while it does not answer, each proxy keeps the server that it uses, and takes the first usable one of `backend.address` at the start: then a proxy that was started later can write to another one. `funcache servers` says who has chosen.
+
+If something else chooses the server for writes too, such as HAProxy in front of Percona XtraDB Cluster for other applications, both should do it in the same way:
+
+```toml
+[backend]
+address = ["pxc-0:3306", "pxc-1:3306", "pxc-2:3306"]
+writer = "first"
+```
+
+Then each proxy always uses the first one in the list that is usable, and goes back to it when it is there again. Servers behind one name are in the order of their addresses.
+
 **It only follows.** Promoting a replica is the job of whatever you use for that: Group Replication or Galera themselves,
 Orchestrator, an operator, or a person. FunCache never changes a server.
 

@@ -65,7 +65,16 @@ jobs:
             target
           key: cargo-nofdb-${{ hashFiles('Cargo.lock') }}
       - run: pip install --break-system-packages pymysql cryptography
-      - run: cargo build --locked --no-default-features
+      # There, the proxies agree on a server through FoundationDB.
+      - if: matrix.kind == 'galera'
+        run: |
+          base=https://github.com/apple/foundationdb/releases/download/8.0.1
+          curl -fsSLO $base/foundationdb-clients_8.0.1-1_amd64.deb -O $base/foundationdb-server_8.0.1-1_amd64.deb
+          sudo dpkg -i foundationdb-clients_*.deb foundationdb-server_*.deb
+          sudo chmod a+r /etc/foundationdb/fdb.cluster
+          fdbcli --exec "status minimal" --timeout 30
+          echo "FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster" >> "$GITHUB_ENV"
+      - run: cargo build --locked ${{ matrix.kind != 'galera' && '--no-default-features' || '' }}
       - run: tests/integration/topology.py ${{ matrix.kind }}
   logins:
     runs-on: ubuntu-24.04

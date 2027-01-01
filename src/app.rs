@@ -1065,6 +1065,10 @@ async fn probe(c: &Cluster) -> Result<()> {
 
 /// Background work: follow rule changes, sweep the shared tier, publish statistics.
 pub fn start_tasks(app: &Arc<App>) {
+    if let Some(s) = &app.state {
+        app.backend.servers.with_others();
+        app.spawn("work", crate::writer::agree(app.backend.servers.clone(), s.clone()));
+    }
     app.backend.start_monitoring();
     crate::invalidate::start(app);
     app.spawn("servers", app.clone().follow_servers());
