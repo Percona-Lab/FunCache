@@ -77,6 +77,12 @@ enum Cmd {
     Node {
         #[arg(short, long)]
         config: String,
+        /// Instead of node.name in the configuration, which several nodes can share then
+        #[arg(long)]
+        node_name: Option<String>,
+        /// Instead of node.address in the configuration
+        #[arg(long)]
+        node_address: Option<String>,
     },
     /// Show the state of a proxy
     Status,
@@ -378,14 +384,19 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let run = match &cli.cmd {
         Cmd::Serve { config } => Some((config.as_ref(), false)),
-        Cmd::Node { config } => Some((Some(config), true)),
+        Cmd::Node { config, .. } => Some((Some(config), true)),
         _ => None,
     };
     if let Some((config, only_node)) = run {
         let filter = tracing_subscriber::EnvFilter::try_from_env("FUNCACHE_LOG").unwrap_or_else(|_| "info".into());
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
         let cfg = match config {
-            Some(p) => config::Config::load(p)?,
+            Some(p) => config::Config::load(p, |c| {
+                if let Cmd::Node { node_name, node_address, .. } = &cli.cmd {
+                    c.node.name = node_name.clone().or(c.node.name.take());
+                    c.node.address = node_address.clone().or(c.node.address.take());
+                }
+            })?,
             None => Default::default(),
         };
         let files = raise_file_limit();

@@ -636,7 +636,7 @@ async fn status_of(a: &App) -> Value {
             "found_at_previous_node": s.cluster.moved_results.load(Relaxed),
             "nodes": s.cluster.all().iter().map(|n| {
                 let x = n.stats.load();
-                json!({ "address": n.record.address, "available": n.up(), "leaving": n.leaving.load(Relaxed), "since": n.since(),
+                json!({ "name": n.record.name(), "address": n.record.address, "available": n.up(), "leaving": n.leaving.load(Relaxed), "since": n.since(),
                     "bytes": x.bytes, "max_bytes": n.record.size, "entries": x.entries, "evicted": x.evicted })
             }).collect::<Vec<_>>() })),
         "memory": { "process": crate::memory::process(), "in_use": crate::memory::allocated(),
@@ -1080,6 +1080,12 @@ pub fn node_metrics(s: &crate::shared::store::Store) -> String {
         ("node_evicted_total", "counter", "Valid results that made room for others.", t.evicted as f64),
         ("node_connections", "gauge", "Connections of proxies and other cache nodes.", n(&m.connected)),
         ("node_handed_over_total", "counter", "Results given to other cache nodes.", n(&m.handed_over)),
+        (
+            "node_to_hand_over",
+            "gauge",
+            "Results that belong to other cache nodes and are still here.",
+            n(&m.to_hand_over),
+        ),
         ("node_foundationdb_available", "gauge", "1 if FoundationDB has answered lately.", n(&m.state_answers)),
         ("node_leaving", "gauge", "1 while the node hands over its results before it stops.", n(&m.leaving)),
     ] {
@@ -1301,7 +1307,7 @@ fn metrics_of(a: &App, p: &mut Page) {
         let nodes = s.cluster.all();
         let mut each = |name: &str, kind: &str, help: &str, f: &dyn Fn(&crate::shared::Peer) -> f64| {
             p.head(name, kind, help);
-            nodes.iter().for_each(|n| p.line(name, &[("cache_node", &n.record.address)], f(n)));
+            nodes.iter().for_each(|n| p.line(name, &[("cache_node", n.record.name())], f(n)));
         };
         each("cache_node_available", "gauge", "1 if this cache node answers.", &|n| n.up() as u8 as f64);
         each("cache_node_bytes", "gauge", "Memory used for results, of all server groups.", &|n| {

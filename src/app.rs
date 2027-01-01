@@ -681,7 +681,7 @@ impl App {
                 }
                 Err(e) => {
                     inc(&t.shared_errors);
-                    tracing::debug!("cache node {}: {e:#}", route.owner.record.address);
+                    tracing::debug!("cache node {}: {e:#}", route.owner.record.label());
                     // Waited long enough.
                     if start.elapsed() >= self.cfg.shared.timeout.get() {
                         break;
@@ -863,7 +863,7 @@ impl Lease {
                 Ok(_) => {}
                 Err(e) => {
                     inc(&app.reg.t().shared_errors);
-                    tracing::debug!("cache node {}: {e:#}", owner.record.address);
+                    tracing::debug!("cache node {}: {e:#}", owner.record.label());
                 }
             }
         });

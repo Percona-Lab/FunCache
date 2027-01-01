@@ -38,6 +38,10 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 - **Passwords, users and tokens from files** that can change without a restart: `password_file`, `user_file`, `token_file`, `read_token_file`. [More](running.md#passwords-and-tokens-from-files).
 - **A cluster file of FoundationDB that is read-only:** FunCache uses a copy in `fdb.state_dir`. [More](running.md#the-cluster-file-of-foundationdb).
 - **FoundationDB 8.0** is supported, and recommended for new clusters. 7.4 works as before. [More](shared-cache.md#which-version-of-foundationdb).
+- **Cache nodes have a name** apart from their address, `node.name` or `--node-name`, so that a node whose address changes has the same results again. [More](shared-cache.md#settings). Without it, nothing changes. Set names only when all proxies have this version: older ones take the address for the name, so that old and new proxies look for a result at different nodes.
+- **`/readyz` of a cache node waits until it has its results back** from the other nodes, at most `node.ready_wait`. So nodes can be replaced one after another without losing results. [More](running.md#health-checks).
+- **Small cache nodes keep more:** nodes of less than about 2 GB threw out results while they still had room, above all large ones.
+- **A cache node that stops** hands over first what saves the database most time, says in the log how much it could not hand over, and does not wait if all others stop as well.
 - **A `Dockerfile`** for an image that runs as any user with a read-only file system. [More](running.md#the-container-image).
 - **Metrics of a cache node** that runs by itself: `funcache_node_bytes` and others, on the port of `[health]`.
 

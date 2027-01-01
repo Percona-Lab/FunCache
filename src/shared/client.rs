@@ -38,6 +38,8 @@ impl Drop for Peer {
 
 struct Link {
     address: String,
+    /// For messages.
+    label: String,
     conns: [ArcSwapOption<Live>; CONNECTIONS],
     /// When it came back after it had been away, ms since epoch.
     back: AtomicU64,
@@ -103,6 +105,7 @@ impl Peer {
     pub(super) fn connect(record: Record, secret: [u8; 32], timeout: Duration) -> Arc<Self> {
         let link = Arc::new(Link {
             address: record.address.clone(),
+            label: record.label(),
             conns: Default::default(),
             back: AtomicU64::new(0),
             was_up: AtomicBool::new(false),
@@ -230,13 +233,13 @@ impl Link {
         if self.up() {
             if self.away.swap(false, Relaxed) {
                 self.back.store(now_ms(), Relaxed);
-                tracing::info!("cache node {} is back", self.address);
+                tracing::info!("cache node {} is back", self.label);
             }
             self.was_up.store(true, Relaxed);
         } else if self.was_up.load(Relaxed) && !self.away.swap(true, Relaxed) {
-            tracing::warn!("cache node {} does not answer, the others take over: {e:#}", self.address);
+            tracing::warn!("cache node {} does not answer, the others take over: {e:#}", self.label);
         } else {
-            tracing::debug!("cache node {}: {e:#}", self.address);
+            tracing::debug!("cache node {}: {e:#}", self.label);
         }
     }
 

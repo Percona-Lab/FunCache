@@ -57,7 +57,8 @@ FunCache follows the primary. It never promotes a server: something else must do
    ```
 3. In the proxies, `[fdb]` with the same `cluster_file` (and `prefix`, if set). They find the nodes by themselves: `funcache status`, under `shared_cache.nodes`.
 
-- **Add a node:** start it. **Remove or restart one:** stop it with SIGTERM, one at a time; it hands its results to the others first (`node.leave_time`). Nothing is lost.
+- **Add a node:** start it. **Remove or restart one:** stop it with SIGTERM, one at a time; it hands its results to the others first (`node.leave_time`). Nothing is lost if the others have room. Go on with the next one when `/readyz` of this one says 200 (`[health]`): then it has its results back.
+- **The address of a node can change** (containers): give it a name, `node.name` or `--node-name`, so that it has the same results again.
 - **A node that is lost** costs its part of the results, 1/n with n nodes of the same size. Nothing has to be done.
 - Who can read FoundationDB can read all shared results: limit access to both ports.
 - **Builds until December 2026** kept results in FoundationDB, without cache nodes. Settings for them moved from `[fdb]` to `[shared]`; the log names those that have no effect any more.

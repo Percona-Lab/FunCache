@@ -45,6 +45,10 @@ impl Keyed for Item {
     }
 }
 impl Item {
+    /// Time of the database that it saves, for the memory that it takes.
+    pub fn worth(&self) -> u64 {
+        super::wire::run_us(&self.data).unwrap_or(0).saturating_mul(1 << 10) / self.weight()
+    }
     /// Measured: the entry, its places in the cache and the index by expiry take about 200 bytes besides the result.
     fn weight(&self) -> u64 {
         allocated(self.data.len()) as u64 + 200
@@ -100,6 +104,8 @@ pub struct Meters {
     /// Connections of proxies and other nodes.
     pub connected: AtomicU64,
     pub handed_over: AtomicU64,
+    /// Results that have another place now and are not there yet.
+    pub to_hand_over: AtomicU64,
     /// 1 = FoundationDB has answered the last time.
     pub state_answers: AtomicU64,
     pub leaving: AtomicU64,
@@ -107,8 +113,12 @@ pub struct Meters {
 
 impl Store {
     pub fn new(size: u64, max_result: u64) -> Self {
+        // With few results in each part, some parts throw out results while others have room. A node that takes over those
+        // of another one is nearly full, so small nodes have fewer parts. Each request comes through the network, and
+        // compared with that, waiting for a lock is nothing.
+        let parts = room::parts(size, 8 * max_result, 8);
         Store {
-            map: Room::new(size, room::parts(size, max_result, 8)),
+            map: Room::new(size, parts),
             evicted: AtomicU64::new(0),
             flights: DashMap::new(),
             due: Default::default(),
@@ -281,6 +291,27 @@ mod tests {
 
     fn put(s: &Store, key: Key, created: u64, ttl: u64, len: usize) -> Answer {
         s.put(key, "g", "u", created, now_ms() + ttl, vec![1; len].into())
+    }
+
+    #[test]
+    fn what_is_worth_most_for_its_size() {
+        let result = |runtime_us, len: usize| {
+            let times = crate::cache::Times { created: 1, expires: 9, pos: 0, runtime_us, client_run: 0 };
+            let s = crate::cache::Stored {
+                times,
+                status_at: vec![],
+                load: 0.0,
+                wire: (0..len).map(|i| ((i * i * 31) >> 3) as u8).collect::<Vec<_>>().into(),
+            };
+            super::super::wire::encode(&s, "u", &Default::default()).unwrap()
+        };
+        let s = Store::new(1 << 20, 10 << 10);
+        for (key, us, len) in [(1, 1_000, 100), (2, 50_000, 100), (3, 50_000, 9_000), (4, 10, 9_000)] {
+            s.put(key, "g", "u", 1, now_ms() + 60_000, result(us, len));
+        }
+        let mut all = s.since(0);
+        all.sort_by_cached_key(|i| std::cmp::Reverse(i.worth()));
+        assert_eq!(all.iter().map(|i| i.key).collect::<Vec<_>>(), [2, 3, 1, 4]);
     }
 
     #[tokio::test]

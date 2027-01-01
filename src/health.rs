@@ -73,6 +73,13 @@ impl Health {
     pub fn done(&self, why: &'static str) {
         self.not_yet.lock().remove(why);
     }
+    /// This reason is over, and now it is another one. Nothing happens if nobody waits for the first.
+    pub fn next(&self, why: &'static str, then: &'static str) {
+        let mut all = self.not_yet.lock();
+        if all.remove(why) {
+            all.insert(then);
+        }
+    }
     pub fn reasons(&self) -> Vec<&'static str> {
         self.not_yet.lock().iter().copied().collect()
     }

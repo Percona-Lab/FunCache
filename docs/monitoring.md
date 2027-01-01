@@ -151,7 +151,7 @@ Alerts that are usually worth having: `funcache_shared_cache_available == 0`, `f
 `sum by (instance, db_cluster) (funcache_server_primary) == 0` and `funcache_server_up == 0`.
 When following changes also `funcache_changes_followed == 0`.
 
-**A cache node that runs by itself** has `/metrics` on the port for [health checks](running.md#health-checks), with `metrics = true` in `[health]`: `funcache_node_bytes`, `funcache_node_max_bytes`, `funcache_node_entries`, `funcache_node_evicted_total`, `funcache_node_connections`, `funcache_node_handed_over_total`, `funcache_node_foundationdb_available`, `funcache_node_leaving`.
+**A cache node that runs by itself** has `/metrics` on the port for [health checks](running.md#health-checks), with `metrics = true` in `[health]`: `funcache_node_bytes`, `funcache_node_max_bytes`, `funcache_node_entries`, `funcache_node_evicted_total`, `funcache_node_connections`, `funcache_node_handed_over_total`, `funcache_node_to_hand_over` (results that belong to another node and are still here, also while the node is leaving), `funcache_node_foundationdb_available`, `funcache_node_leaving`.
 
 ## What it costs
 

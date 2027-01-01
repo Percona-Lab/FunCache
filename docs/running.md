@@ -25,13 +25,16 @@ listen = "0.0.0.0:3381"
 |---|---|---|
 | `/livez` | the process works | nothing has moved for 20 s: start it again |
 | `/readyz` of a proxy | send connections here | it starts (`starting`) or is about to stop (`draining`) |
-| `/readyz` of a cache node | it is in the list, and proxies use it | `starting`, `joining` (FoundationDB does not answer yet), `stopping` |
+| `/readyz` of a cache node | proxies use it, and it has its results back from the other nodes | `starting`, `joining` (FoundationDB does not answer yet), `refilling`, `stopping` |
 
 The answer has the reasons: `{"ready":false,"reasons":["draining"]}`.
 
 **A proxy stays ready when its database or FoundationDB is away.** It may still have answers in its cache, and may work for other databases. Sending the clients elsewhere would not help, as the other proxies miss the same database. Watch the [metrics](monitoring.md) for that.
 
 Do not check the port for SQL instead: each check can open a connection to the database.
+
+**So cache nodes can be replaced one after another without losing results:** stop one, start it again, and go on with the next when `/readyz` of the first says 200. It waits for the others at most `node.ready_wait`, 60 s by default. A new cluster and a single node are ready at once. Once ready, a node stays so until it stops.
+In our test with three nodes of 256 MB, each 60% full of results of 30 KB, and with queries all the time, 99% of the results were still there after all three had been replaced. The fuller they are, the less fits: while one of three is away, the other two hold half as much again. With results of 100 KB, which do not fill small nodes evenly, it was 92% to 99%.
 
 ## Starting in any order
 

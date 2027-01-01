@@ -2,7 +2,7 @@
 
 use super::store::{Got, Item, Store, Woken};
 use super::wire::{self, Answer, Ask, Frame, Reader};
-use super::{Cluster, Peer, QUIET, Record};
+use super::{Cluster, LAG_MS, Peer, QUIET, Record};
 use crate::cache::Key;
 use crate::cache::fdb::Fdb;
 use crate::config::Config;
@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use rustls::pki_types::PrivateKeyDer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -42,6 +42,7 @@ struct Plan {
     tls: tokio_rustls::TlsAcceptor,
     record: Record,
     store: Arc<Store>,
+    ready_wait: Duration,
 }
 
 /// Start the node of this process, if one is configured. It joins the others as soon as FoundationDB answers.
@@ -73,20 +74,26 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>, health: &Arc<Health>) -> Resu
             let _ = tokio::task::spawn_blocking(move || s.sweep()).await;
         }
     });
-    let record = Record { address, size: cfg.node.size.0, joined: now_ms(), seen: now_ms(), leaving: false, cert };
-    let plan = Plan { listener, tls, record, store: store.clone() };
+    let name = cfg.node.name.clone().filter(|n| *n != address).unwrap_or_default();
+    let record =
+        Record { name, address, size: cfg.node.size.0, joined: now_ms(), seen: now_ms(), leaving: false, cert };
+    let plan = Plan { listener, tls, record, store: store.clone(), ready_wait: cfg.node.ready_wait.get() };
     let joined = Arc::new(Mutex::new(None));
     let (state, health, place) = (state.clone(), health.clone(), joined.clone());
     let joining = tokio::spawn(async move {
+        let limit = plan.ready_wait;
         let j = join(plan, &state).await;
+        let mover = j.mover.clone();
         *place.lock() = Some(j);
-        health.done("joining");
+        health.next("joining", "refilling");
+        mover.refilled(limit).await;
+        health.done("refilling");
     });
     Ok(Some(Node { store, leave_time: cfg.node.leave_time.get(), joined, joining: joining.abort_handle() }))
 }
 
 async fn join(plan: Plan, state: &Arc<Fdb>) -> Joined {
-    let Plan { listener: l, tls, mut record, store } = plan;
+    let Plan { listener: l, tls, mut record, store, .. } = plan;
     let mut p = Patience::default();
     let secret = loop {
         match state.node_secret().await {
@@ -119,38 +126,48 @@ async fn join(plan: Plan, state: &Arc<Fdb>) -> Joined {
         }
     });
     loop {
-        (record.joined, record.seen) = (now_ms(), now_ms());
-        match state.set_node(&record, true).await {
+        match state.join_list(&mut record).await {
             Ok(()) => break,
             Err(e) => p.wait("cache node: cannot join the list", &e).await,
         }
     }
     let version = crate::version::FULL;
-    tracing::info!("cache node {}: FunCache {version}, {} MB for results", record.address, record.size >> 20);
+    tracing::info!("cache node {}: FunCache {version}, {} MB for results", record.label(), record.size >> 20);
     store.meters.state_answers.store(1, Relaxed);
     let (s, mut r, meters) = (state.clone(), record.clone(), store.clone());
     let beat = tokio::spawn(async move {
+        let mut replaced = false;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             r.seen = now_ms();
-            let r = s.set_node(&r, false).await;
-            meters.meters.state_answers.store(r.is_ok() as u64, Relaxed);
-            if let Err(e) = r {
-                tracing::debug!("cache node: {e:#}");
+            let here = s.set_node(&r, false).await;
+            meters.meters.state_answers.store(here.is_ok() as u64, Relaxed);
+            match here {
+                Ok(here) if here == replaced => {
+                    replaced = !here;
+                    if replaced {
+                        let n = r.label();
+                        tracing::warn!(
+                            "cache node {n}: another process has this name now and takes the place of this one"
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!("cache node: {e:#}"),
             }
         }
     });
     // Large results of many at once take longer than an answer normally does.
     let others = Cluster::new(state.clone(), Duration::from_secs(2));
     others.start().await;
-    let mover = Arc::new(Mover { me: record.address.clone(), store, others });
+    let mover = Arc::new(Mover { me: record.clone(), store, others });
     let moving = tokio::spawn(mover.clone().run()).abort_handle();
     Joined { state: state.clone(), record, beat: beat.abort_handle(), mover, moving }
 }
 
 /// Hands over results that belong to other nodes, because one has come, or this one is leaving.
 struct Mover {
-    me: String,
+    me: Record,
     store: Arc<Store>,
     others: Arc<Cluster>,
 }
@@ -173,39 +190,83 @@ impl Mover {
         }
     }
 
+    /// Until the others have handed over what belongs here. Then the next one can be stopped and nothing is lost.
+    async fn refilled(&self, limit: Duration) {
+        let (start, mut ticks) = (Instant::now(), tokio::time::interval(Duration::from_millis(250)));
+        loop {
+            ticks.tick().await;
+            let all = self.others.all();
+            let other = |p: &&Arc<Peer>| p.record.name() != self.me.name() && !p.leaving.load(Relaxed);
+            let asked = all.iter().filter(other).map(async |p| match p.ask_stats("").await {
+                Ok(s) => s.entries == 0 || s.settled >= self.me.joined + LAG_MS,
+                // One that is lost has nothing to give, but it may only need a moment.
+                Err(_) => !p.up() && start.elapsed() > QUIET,
+            });
+            if futures_util::future::join_all(asked).await.into_iter().all(|done| done) {
+                break;
+            }
+            if start.elapsed() > limit {
+                tracing::warn!("cache node: after {limit:?}, the others still have results that belong here");
+                break;
+            }
+        }
+        tracing::info!("cache node: ready after {:.1} s", start.elapsed().as_secs_f64());
+    }
+
     /// Returns what has another place now, with its version.
     async fn settle(self: &Arc<Self>) -> Vec<(Key, u64)> {
         let (mut version, mut quiet, mut moved) = (0, 0, vec![]);
+        let (mut again, mut tries) = (vec![], 0);
         // Some proxies learn a moment later that the nodes have changed.
         while quiet < 3 {
             let me = self.clone();
+            let failed: Vec<Arc<Item>> = std::mem::take(&mut again);
             let look = move || {
                 let mut newest = version;
                 let mut away = vec![];
-                for i in me.store.since(version) {
+                for i in failed.into_iter().chain(me.store.since(version)) {
                     newest = newest.max(i.version);
-                    if let Some(r) = me.others.route(i.key, 0).filter(|r| r.owner.record.address != me.me) {
+                    if let Some(r) = me.others.route(i.key, 0).filter(|r| !r.owner.record.is(&me.me)) {
                         away.push((i, r.owner));
                     }
                 }
+                // First what saves the database most for its size, in case the time is not enough for all.
+                away.sort_by_cached_key(|(i, _)| std::cmp::Reverse(i.worth()));
                 (newest, away)
             };
             let Ok((newest, away)) = tokio::task::spawn_blocking(look).await else { return moved };
             quiet = if away.is_empty() { quiet + 1 } else { 0 };
             version = newest;
-            let all = away.len();
+            let (all, before, meters) = (away.len(), moved.len(), &self.store.meters);
+            meters.to_hand_over.store(all as u64, Relaxed);
             let put = async |(i, to): (Arc<Item>, Arc<Peer>)| {
+                // It may leave as well meanwhile. Then the result has yet another place.
+                let here = !to.leaving.load(Relaxed);
                 let times = (i.created, i.expires);
-                let r = to.put(i.key, &i.owner.group, &i.owner.user, times, i.data.clone()).await;
-                r.is_ok().then_some((i.key, i.version))
+                if here && to.put(i.key, &i.owner.group, &i.owner.user, times, i.data.clone()).await.is_ok() {
+                    meters.to_hand_over.fetch_sub(1, Relaxed);
+                    meters.handed_over.fetch_add(1, Relaxed);
+                    return Ok((i.key, i.version));
+                }
+                Err(i)
             };
-            let done: Vec<_> =
-                futures_util::stream::iter(away).map(put).buffer_unordered(64).filter_map(async |x| x).collect().await;
-            if all > 0 {
-                tracing::info!("cache node: {} of {all} results handed over to other nodes", done.len());
+            let mut puts = futures_util::stream::iter(away).map(put).buffer_unordered(64);
+            while let Some(r) = puts.next().await {
+                match r {
+                    Ok(m) => moved.push(m),
+                    Err(i) => again.push(i),
+                }
             }
-            self.store.meters.handed_over.fetch_add(done.len() as u64, Relaxed);
-            moved.extend(done);
+            drop(puts);
+            if all > 0 {
+                tracing::info!("cache node: {} of {all} results handed over to other nodes", moved.len() - before);
+            }
+            if !again.is_empty() {
+                tries += 1;
+                if tries > 20 {
+                    again.clear();
+                }
+            }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         moved
@@ -224,25 +285,38 @@ impl Node {
 impl Joined {
     async fn leave(mut self, time: Duration) {
         self.beat.abort();
+        let label = self.record.label();
         self.mover.store.meters.leaving.store(1, Relaxed);
         self.record.leaving = true;
         self.record.seen = now_ms();
-        if let Err(e) = self.state.set_node(&self.record, true).await {
-            return tracing::warn!("cache node: cannot say that it is leaving: {e:#}");
-        }
-        tracing::info!("cache node {}: leaving", self.record.address);
+        let listed = match self.state.set_node(&self.record, true).await {
+            Ok(x) => x,
+            Err(e) => return tracing::warn!("cache node: cannot say that it is leaving: {e:#}"),
+        };
+        tracing::info!("cache node {label}: leaving");
         self.moving.abort();
+        let (start, meters) = (Instant::now(), &self.mover.store.meters);
+        let before = meters.handed_over.load(Relaxed);
         let all = async {
             // It has to know that it is leaving.
             let others = &self.mover.others;
-            let me = |p: &Arc<Peer>| p.record.address == self.record.address && !p.leaving.load(Relaxed);
-            while others.all().iter().any(me) {
+            let me = |p: &Arc<Peer>| p.record.is(&self.record) && !p.leaving.load(Relaxed);
+            while listed && others.all().iter().any(me) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             self.mover.settle().await
         };
-        if tokio::time::timeout(time, all).await.is_err() {
-            tracing::warn!("cache node: not everything could be handed over within {time:?}");
+        let in_time = tokio::time::timeout(time, all).await.is_ok();
+        let n = meters.handed_over.load(Relaxed) - before;
+        let (left, s) = (meters.to_hand_over.load(Relaxed), start.elapsed().as_secs_f64());
+        if self.mover.others.present().is_empty() {
+            tracing::info!("cache node {label}: no other node stays, {n} results handed over before");
+        } else if in_time && left == 0 {
+            tracing::info!("cache node {label}: all {n} results handed over in {s:.1} s");
+        } else {
+            tracing::warn!(
+                "cache node {label}: {n} results handed over in {s:.1} s, {left} lost (node.leave_time = {time:?})"
+            );
         }
         let _ = self.state.remove_node(&self.record).await;
         // Until the proxies have seen that.

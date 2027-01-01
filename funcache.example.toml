@@ -228,9 +228,14 @@ timeout = "200ms"
 # listen = "10.0.0.5:3390"
 # How the proxies reach it, if not at that address.
 # address = "cache1.example.com:3390"
+# Which part of the results it has depends on this name. By default, it is the address. Set it if the address can change, as in
+# Kubernetes: then the node has the same part after a restart. Or on the command line: --node-name, --node-address
+# name = "cache-0"
 size = "1GB"
 # When it is stopped, it hands its results over to the other nodes, for at most this long.
 leave_time = "10s"
+# After the start, /readyz of [health] waits until the other nodes have handed over what belongs here, for at most this long.
+ready_wait = "60s"
 
 # Test another server with real load: the SELECTs of clients also run there, at the same time and on many connections.
 # Clients never wait for it: what it cannot take is dropped. Results are read and thrown away. See docs/mirroring.md.

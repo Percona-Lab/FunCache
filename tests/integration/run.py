@@ -9,7 +9,7 @@
 Every execution on the server is visible to the tests: they read views that contain UUID(), so two answers
 with the same id came from one execution.
 """
-import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
+import base64, concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
 import faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
 from ports import free_port
@@ -2501,6 +2501,7 @@ CONFIGS = {
     # Local databases make both tiers fast; a high gain makes clear what is worth it.
     **{k: 'cluster = "auto"\n' + PLAIN + AUTO + "[shared]\nshare_gain = 20.0\n" for k in ("auto1", "auto2")},
     **{k: 'cluster = "one"\n' + PLAIN + FD for k in ("one1", "one2")},
+    **{k: 'cluster = "roll"\n' + PLAIN + FD.replace("fctest-", "fcroll-") for k in ("roll1", "roll2")},
     **{k: 'cluster = "many"\n' + PLAIN + FD.replace("fctest-", "fcmany-") + '[shared]\ntimeout = "150ms"\n' for k in ("many1", "many2")},
     "fdbgone": PLAIN + f'[fdb]\ncluster_file = "{NOFDB}"\nprefix = "x"\n', "stall": PLAIN + FD, "fdb1": PLAIN + FD, "fdb2": PLAIN + FD, "victim": PLAIN + FD,
 }
@@ -2509,13 +2510,16 @@ CONFIGS = {
 class Node:
     """A cache node. The proxies with this prefix find it by themselves."""
     all = []
-    def __init__(self, prefix, name, size="64MB", leave="2s", port=None):
-        self.name, self.port = name, port or free_port(); self.log = f"{TMP}/{name}.log"; self.conf = f"{TMP}/{name}.toml"
-        open(self.conf, "w").write(f'[fdb]\ncluster_file = "{FDB}"\nprefix = "{prefix}-{RUN}"\n[node]\nlisten = "127.0.0.1:{self.port}"\nsize = "{size}"\nleave_time = "{leave}"\n')
+    def __init__(self, prefix, name, size="64MB", leave="2s", port=None, called=None, file=None):
+        """`called`: its name for the others, apart from the address."""
+        self.name, self.port = name, port or free_port(); self.log = f"{TMP}/{name}.log"; self.conf = f"{TMP}/{name}.toml"; self.health = free_port()
+        self.args = ["--node-name", called, "--node-address", f"127.0.0.1:{self.port}"] if called else []
+        open(self.conf, "w").write(f'[fdb]\ncluster_file = "{FDB}"\nprefix = "{prefix}-{RUN}"\n[health]\nlisten = "127.0.0.1:{self.health}"\nmetrics = true\n'
+                                   f'[node]\nlisten = "127.0.0.1:{self.port}"\nsize = "{size}"\nleave_time = "{leave}"\n')
         Node.all.append(self); self.start()
     def start(self):
         at = os.path.getsize(self.log) if os.path.exists(self.log) else 0
-        self.p = subprocess.Popen([BIN, "node", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
+        self.p = subprocess.Popen([BIN, "node", "-c", self.conf, *self.args], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
         until(lambda: "MB for results" in open(self.log).read()[at:], f"{self.name} started", 15)
 
 
@@ -2553,6 +2557,48 @@ def cache_nodes_come_and_go(A, B):
     for bad in (b"\0" * 100, b"GET / HTTP/1.1\r\n\r\n"):
         c = socket.create_connection(("127.0.0.1", w.port)); c.sendall(bad); c.settimeout(8); c.recv(100); c.close()
     eq(found(B, b, fresh()), N)
+
+
+@test("roll1", "roll2")
+def nodes_replaced_one_after_another(A, B):
+    """As Kubernetes does it: each comes back with another address and the same name, and the next one goes when this one is ready."""
+    r = direct(db=DB); q(r, "create table roll (id int primary key, a mediumtext)")
+    for i in range(4): q(r, "insert into roll values (%s, %s)", (i, base64.b64encode(os.urandom(22500)).decode()))
+    s = lambda i: f"/* sqlcache: ttl=10m, prefetch=off */ select a, uuid() u, {i} from roll where id={i % 4}"
+    made = lambda k, **kw: Node("fcroll", f"roll-{k}-{free_port()}", size="256MB", leave="20s", called=f"cache-{k}", **kw)
+    t = time.time(); nodes = [made(k) for k in range(3)]; until(lambda: all(ready(n.health) for n in nodes), "a new cluster is ready", 10); first = round(time.time() - t, 1)
+    state = lambda X: {n["name"]: n for n in json.loads(X.ctl("status"))["shared_cache"]["nodes"]}
+    until(lambda: set(state(A)) == set(state(B)) == {"cache-0", "cache-1", "cache-2"}, "by their names", 10)
+    N, part = 0, lambda: [n["bytes"] / n["max_bytes"] for n in state(A).values()]
+    def fill(r):
+        c = A.connect(); [q(c, s(i)) for i in r]
+    while sum(part()) / 3 < 0.6:
+        with cf.ThreadPoolExecutor(6) as x: list(x.map(fill, [range(N + k, N + 1200, 6) for k in range(6)]))
+        N += 1200; time.sleep(1.1)  # The proxies ask now and then.
+    full = [round(x, 2) for x in part()]
+    stop, other = threading.Event(), [0]
+    def load():
+        c = A.connect()
+        while not stop.is_set(): other[0] += 1; q(c, s(N + other[0] % 50)); time.sleep(0.002)
+    l = threading.Thread(target=load); l.start(); took = []
+    try:
+        for k in range(3):
+            t = time.time(); old = nodes[k]; old.p.terminate(); eq(old.p.wait(25), 0); new = nodes[k] = made(k)
+            assert not ready(new.health); until(lambda: ready(new.health), "ready again", 30); took.append(round(time.time() - t, 1))
+            last = [l for l in open(old.log).read().splitlines() if "results handed over in" in l]; assert len(last) == 1 and "all" in last[0], last
+            page = health(new.health, "metrics")[1]; assert "funcache_node_to_hand_over 0\n" in page, page
+    finally: stop.set(); l.join()
+    until(lambda: {n["address"] for n in state(B).values()} == {f"127.0.0.1:{n.port}" for n in nodes}, "the new addresses", 10)
+    c = B.connect(); h = B.totals()["hit_shared"]; [q(c, s(i)) for i in range(N)]; kept = (B.totals()["hit_shared"] - h) / N
+    assert kept >= 0.95, f"{kept:.1%} are left"; assert f'cache_node="cache-0"' in urllib.request.urlopen(f"http://127.0.0.1:{B.admin}/metrics").read().decode()
+    # Two with one name: the later one counts, and the other one does not come back when it goes.
+    twin = made(0); until(lambda: state(B)["cache-0"]["address"] == f"127.0.0.1:{twin.port}", "the later one counts", 5)
+    until(lambda: "another process has this name now" in open(nodes[0].log).read(), "the other one knows", 8); time.sleep(6)
+    nodes[0].p.terminate(); eq(nodes[0].p.wait(25), 0); eq(state(B)["cache-0"]["address"], f"127.0.0.1:{twin.port}"); assert not state(B)["cache-0"]["leaving"]; nodes[0] = twin
+    until(lambda: ready(twin.health), "ready", 30)
+    # The end of all: nobody waits for anybody.
+    t = time.time(); [n.p.terminate() for n in nodes]; [eq(n.p.wait(25), 0) for n in nodes]; end = time.time() - t; assert end < 5, end
+    return f"first {first} s, full {full}, replaced in {took} s, {kept:.1%} of {N} kept, all ended in {end:.1f} s"
 
 
 @test("auto1", "auto2")
@@ -3326,7 +3372,7 @@ def secrets_in_files():
 
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
-    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "byw1", "auto", "one", "many")) for n in t[1]))]
+    todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "byw1", "auto", "one", "many", "roll")) for n in t[1]))]
     r = direct()
     q(r, "set global max_connections=1000"); q(r, "set global max_allowed_packet=64*1024*1024")
     for (d,) in q(r, f"show databases like '{DB}%'"):

@@ -29,7 +29,11 @@ const FORGET_MS: u64 = 60_000;
 /// What the list says about a node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
-    /// Where proxies connect to. Also its name: a node that comes back has the same part of the results again.
+    /// A node that comes back with the same name has the same part of the results again. Empty: the address, as in
+    /// versions before 27.1.2, which also do not know this field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Where proxies connect to.
     pub address: String,
     pub size: u64,
     /// When it started, ms since epoch.
@@ -38,6 +42,24 @@ pub struct Record {
     pub leaving: bool,
     /// Made at the start. Proxies accept no other.
     pub cert: Vec<u8>,
+}
+
+impl Record {
+    pub fn name(&self) -> &str {
+        if self.name.is_empty() { &self.address } else { &self.name }
+    }
+    /// The same process, not only the same name.
+    pub fn is(&self, other: &Record) -> bool {
+        self.name() == other.name() && self.joined == other.joined
+    }
+    /// For people.
+    pub fn label(&self) -> String {
+        if self.name() == self.address { self.address.clone() } else { format!("{} ({})", self.name, self.address) }
+    }
+    /// It has not said for long that it is there.
+    pub fn forgotten(&self) -> bool {
+        self.seen + FORGET_MS < now_ms()
+    }
 }
 
 /// How much a key belongs to a node: it goes to the one with the highest number. A node of twice the size gets twice as many. If one
@@ -152,29 +174,29 @@ impl Cluster {
         let old = self.all();
         let mut new = vec![];
         for r in list {
-            let known = old.iter().find(|p| p.record.address == r.address && p.record.joined == r.joined);
-            if r.seen + FORGET_MS < now_ms() && !known.is_some_and(|p| p.up()) {
+            let known = old.iter().find(|p| p.record.is(&r));
+            if r.forgotten() && !known.is_some_and(|p| p.up()) {
                 if known.is_some() {
-                    tracing::warn!("cache node {} is forgotten", r.address);
+                    tracing::warn!("cache node {} is forgotten", r.label());
                 }
                 continue;
             }
             new.push(match known {
                 Some(p) => {
                     if r.leaving && !p.leaving.swap(true, Relaxed) {
-                        tracing::info!("cache node {} is leaving", r.address);
+                        tracing::info!("cache node {} is leaving", r.label());
                     }
                     p.clone()
                 }
                 None => {
-                    // One with the same address is the same after a restart, so its connections are of no use any more.
-                    tracing::info!("cache node {}: {} MB", r.address, r.size >> 20);
+                    // One with the same name is the same after a restart, so its connections are of no use any more.
+                    tracing::info!("cache node {}: {} MB", r.label(), r.size >> 20);
                     Peer::connect(r, secret, self.timeout)
                 }
             });
         }
-        for p in old.iter().filter(|p| !new.iter().any(|n| n.record.address == p.record.address)) {
-            tracing::info!("cache node {} is gone", p.record.address);
+        for p in old.iter().filter(|p| !new.iter().any(|n| n.record.name() == p.record.name())) {
+            tracing::info!("cache node {} is gone", p.record.label());
         }
         self.peers.store(Arc::new(new));
         Ok(changed)
@@ -189,7 +211,7 @@ impl Cluster {
     /// Which nodes take results now, to notice changes.
     pub fn present(&self) -> Vec<(String, u64)> {
         let on = |p: &&Arc<Peer>| p.up() && !p.leaving.load(Relaxed);
-        self.peers.load().iter().filter(on).map(|p| (p.record.address.clone(), p.since())).collect()
+        self.peers.load().iter().filter(on).map(|p| (p.record.name().to_string(), p.since())).collect()
     }
     pub fn any_up(&self) -> bool {
         self.peers.load().iter().any(|p| p.up())
@@ -207,7 +229,7 @@ impl Cluster {
         let mut up: Vec<&Arc<Peer>> = Vec::with_capacity(peers.len());
         up.extend(peers.iter().filter(|p| p.up()));
         let one = |p: &&Arc<Peer>| Candidate {
-            score: score(&p.record.address, p.record.size, key),
+            score: score(p.record.name(), p.record.size, key),
             leaving: p.leaving.load(Relaxed),
             since: p.since(),
             settled: p.stats.load().settled,

@@ -532,10 +532,14 @@ section!(Node {
     listen: Option<String> = None,
     /// How the proxies reach it, if not at that address.
     address: Option<String> = None,
+    /// Which part of the results it has depends on this name, `address` by default. Set it if the address changes.
+    name: Option<String> = None,
     /// Memory for results.
     size: Size = Size(1 << 30),
     /// When it is stopped, it hands its results over to the other nodes, for at most this long.
     leave_time: Ms = Ms(10_000),
+    /// After the start, /readyz waits until the other nodes have handed over what belongs here, for at most this long.
+    ready_wait: Ms = Ms(60_000),
 });
 
 section!(Policy {
@@ -655,9 +659,10 @@ impl Admin {
 }
 
 impl Config {
-    pub fn load(path: &str) -> Result<Self> {
+    /// `change`: what the command line says instead.
+    pub fn load(path: &str, change: impl FnOnce(&mut Config)) -> Result<Self> {
         let t = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-        let c: Config = match toml::from_str(&t) {
+        let mut c: Config = match toml::from_str(&t) {
             Ok(c) => c,
             Err(e) => {
                 let mut table = toml::from_str(&t).unwrap_or_default();
@@ -666,6 +671,7 @@ impl Config {
                 r.map_err(|e| anyhow!("{path}: {e}"))?
             }
         };
+        change(&mut c);
         c.check()?;
         crate::secrets::check(&c)?;
         Ok(c)
@@ -768,6 +774,10 @@ impl Config {
         ensure!(
             !n.listen.as_ref().is_some_and(anywhere) || n.address.is_some(),
             "node.address: under which address do the proxies reach this node?"
+        );
+        ensure!(
+            n.name.as_ref().is_none_or(|n| !n.is_empty() && n.len() <= 255 && !n.contains(char::is_control)),
+            "node.name: 1 to 255 characters"
         );
         ensure!(n.size.0 >= 4 * self.cache.max_result.0, "node.size: at least 4 times cache.max_result");
         let d = self.shutdown.delay.0.max(self.shutdown.drain.0);

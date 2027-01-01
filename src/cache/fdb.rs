@@ -8,7 +8,7 @@
 //!   s/h/<hour><user>       usage: sums; s/m/{s,c}/<hour><user>: highest shared size and connections
 //!   s/i/...                changes in the database, see `follow` and `announce`
 //!   s/n/<node>             proxies      s/q/<node>/<digest> their statistics
-//! For all groups, below `<prefix>//`: m/n/<address> cache nodes, m/v version of this list, m/k their secret.
+//! For all groups, below `<prefix>//`: m/n/<name> cache nodes, m/v version of this list, m/k their secret.
 //! Versions up to 0.1 kept results in e/, l/, x/ and c/.
 
 use crate::invalidate::News;
@@ -40,7 +40,10 @@ mod stub {
         pub async fn node_secret(&self) -> Result<[u8; 32]> {
             match *self {}
         }
-        pub async fn set_node(&self, _: &Record, _: bool) -> Result<()> {
+        pub async fn join_list(&self, _: &mut Record) -> Result<()> {
+            match *self {}
+        }
+        pub async fn set_node(&self, _: &Record, _: bool) -> Result<bool> {
             match *self {}
         }
         pub async fn remove_node(&self, _: &Record) -> Result<()> {
@@ -265,23 +268,42 @@ mod real {
                 Ok(old.unwrap_or(new))
             })
         }
-        /// Add a cache node to the list, or say that it is still there. `news`: tell all proxies at once.
-        pub async fn set_node(&self, r: &Record, news: bool) -> Result<()> {
+        /// Add a cache node to the list. It takes the place of another process with the same name.
+        pub async fn join_list(&self, r: &mut Record) -> Result<()> {
             let all = self.group("");
-            let (k, v) = (all.k("m/n/", r.address.as_bytes()), serde_json::to_vec(r)?);
+            let (k, first) = (all.k("m/n/", r.name().as_bytes()), r.clone());
+            *r = retry!(self, tr, {
+                let old = tr.get(&k, false).await?.and_then(|v| serde_json::from_slice::<Record>(&v).ok());
+                let now = now_ms();
+                // Later than the other one also if the clocks differ.
+                let joined = old.map_or(now, |o| now.max(o.joined + 1));
+                let new = Record { joined, seen: now, ..first.clone() };
+                tr.set(&k, &serde_json::to_vec(&new).expect("a record can always be written"));
+                tr.atomic_op(&all.k("m/v", b""), &1u64.to_le_bytes(), MutationType::Add);
+                Ok(new)
+            })?;
+            Ok(())
+        }
+        /// Say that a node is still there. `news`: tell all proxies at once. False: another process has its name now.
+        pub async fn set_node(&self, r: &Record, news: bool) -> Result<bool> {
+            let all = self.group("");
+            let (k, v) = (all.k("m/n/", r.name().as_bytes()), serde_json::to_vec(r)?);
             retry!(self, tr, {
-                let known = tr.get(&k, false).await?.is_some();
+                let known = tr.get(&k, false).await?.and_then(|v| serde_json::from_slice::<Record>(&v).ok());
+                if known.as_ref().is_some_and(|o| o.joined > r.joined && !o.forgotten()) {
+                    return Ok(false);
+                }
                 tr.set(&k, &v);
-                if news || !known {
+                if news || known.is_none_or(|o| o.joined != r.joined) {
                     tr.atomic_op(&all.k("m/v", b""), &1u64.to_le_bytes(), MutationType::Add);
                 }
-                Ok(())
+                Ok(true)
             })
         }
         /// Unless another process has taken its place.
         pub async fn remove_node(&self, r: &Record) -> Result<()> {
             let all = self.group("");
-            let k = all.k("m/n/", r.address.as_bytes());
+            let k = all.k("m/n/", r.name().as_bytes());
             retry!(self, tr, {
                 let now = tr.get(&k, false).await?.and_then(|v| serde_json::from_slice::<Record>(&v).ok());
                 if now.is_some_and(|n| n.joined == r.joined) {

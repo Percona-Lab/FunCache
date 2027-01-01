@@ -126,9 +126,13 @@ Three help if a machine may fail while another one is down for maintenance.
 | | Default | |
 |---|---|---|
 | `node.listen` | none | address and port of the node |
-| `node.address` | `listen` | how proxies reach it, if different. Also its name: after a restart with the same one, the node has the same part of the results |
+| `node.address` | `listen` | how proxies reach it, if different |
+| `node.name` | `address` | after a restart with the same name, the node has the same part of the results. Set it if the address can change, as in Kubernetes |
 | `node.size` | 1 GB | memory for results. The process takes somewhat more |
-| `node.leave_time` | 10 s | how long it may hand over results when it is stopped |
+| `node.leave_time` | 10 s | how long it may hand over results when it is stopped. What saves the database most time for its size goes first |
+| `node.ready_wait` | 60 s | how long [`/readyz`](running.md#health-checks) waits at most until the others have given back what belongs to this node |
+
+Nodes can share one configuration file, and get what differs on the command line: `funcache node -c node.toml --node-name cache-0 --node-address 10.0.0.5:3390`. If two processes have the same name, the one that started last counts.
 | `shared.timeout` | 200 ms | a node that is silent for this long is taken for lost |
 | `shared.share` and the others | `auto` | [which queries use the shared cache](design.md#when-the-shared-cache-is-asked) |
 

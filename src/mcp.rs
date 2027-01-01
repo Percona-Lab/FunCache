@@ -608,7 +608,7 @@ async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> 
                 o += "  PROBLEM: there are no cache nodes; results are in local memory only (start `funcache node`)\n";
             }
             for n in nodes().filter(|n| n["available"] != true) {
-                let at = n["address"].as_str().unwrap_or("?");
+                let at = n["name"].as_str().unwrap_or("?");
                 o += &format!("  PROBLEM: cache node {at} does not answer; the others take its place\n");
             }
             if c["quota_used_up"] == true {
