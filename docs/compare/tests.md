@@ -59,7 +59,7 @@ A query takes 600 ms, and its result may be only 200 ms old. 500 requests per se
 
 **Why it matters:** It happens when the database gets slower than anybody expected. If each client that asks meanwhile starts the same query again, a slow database gets thousands of queries instead of a dozen.
 
-**The numbers:** If the query runs only once at a time, 10 to 13 queries are enough. **Thousands** mean that every client that arrives in these 600 ms starts the same query again: about 300 at the same time. ProxySQL and MaxScale do that. FunCache and ReadySet run it once, and the others wait for the result.
+**The numbers:** If the query runs only once at a time, 10 to 13 queries are enough. **Thousands** mean that every client that arrives in these 600 ms starts the same query again: about 300 at the same time. ProxySQL, MaxScale and Pgpool-II do that. FunCache and ReadySet run it once, and the others wait for the result.
 
 **Why 10 for one and 13 or 14 for the other?** They count the age of a result differently. FunCache counts from the *start* of the query, since the data can change from then on. So the result is too old as soon as it arrives: those who were waiting get it, and the next client starts the query again. That is one query every 600 ms. ReadySet counts from when the result *arrives* and keeps it for 200 ms more: one query every 800 ms, with data that is up to 800 ms old. Neither is better for the database in practice, so both are marked as best.
 
