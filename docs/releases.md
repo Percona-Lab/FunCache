@@ -33,10 +33,13 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 ### Changed
 
 - **Results with warnings are cached** (MySQL, MariaDB), if the warnings only depend on the data and the query, such as a truncated value or a division by zero. Until now they never were, although you had asked for it. `SHOW WARNINGS` gives the right ones after a hit. To switch it off: `with_warnings = false` in `[cache]`. [Which ones, and how](design.md#warnings).
+- **PostgreSQL: less processor time for results from the cache,** in our test about 21 to 22 µs instead of 25 µs for each. What a query may do and where its tables are is no longer worked out again each time, also for MySQL queries with a comment.
+- **Much less memory when many clients read large results slowly:** the large results that are being collected take at most a quarter of `local_size` together. With 250 slow clients and a cache of 64 MB, the process grew by 177 MB instead of 993 MB. What does not fit is passed on without being cached.
 
 ### Fixed
 
 - **`SHOW WARNINGS` and `@@warning_count` after a result from the cache** could give the warnings of an older statement of the same connection. This also holds for a query of a client whose idle connection was used for a refresh in between.
+- **Clients that read slowly held up others that wanted the same large result.** If a result turns out too large to be cached, the waiting clients run the query themselves, at most `max_same_query` at a time. Each now counts only until its answer begins, not until its client has read everything.
 - **With `invalidation.writes`, an outdated result after a write:** if several clients wrote to the same table within about a millisecond on a busy machine, a result from just before one of these writes could be used again, until the next write to the table or the end of its time to live. 27.1.1 has this fault. Following the log of the server (`invalidation.enabled`) is not affected.
 
 ## 27.1.1 (2027-01-01)

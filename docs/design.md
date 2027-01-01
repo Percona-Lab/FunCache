@@ -58,7 +58,7 @@ when it prepares or refreshes a statement. An ordinary comment is sent unchanged
 6. The leader asks the cache node to which the key belongs, [if that is worth the time](#when-the-shared-cache-is-asked). If the result is there, done.
    If another proxy holds the lease (the right to run the query), it waits for that proxy. Otherwise the answer is the lease.
 7. The leader runs the query on its own server connection. Rows go to its client as they arrive and are
-   collected at the same time. A slow client does not hold up the others.
+   collected at the same time. A slow client does not hold up the others. Large results that are being collected take at most a quarter of `local_size` together.
 8. The result goes to the waiting clients and the local tier, then in the background to the cache node, which also
    ends the lease and passes the result to other proxies that wait.
 
@@ -67,7 +67,7 @@ wait for the same result get it this way, and it survives a restart of the proxy
 result, wasted for queries that never repeat. `funcache report` shows how much was stored and how often something was found.
 
 If the result cannot be shared (too large, or with [warnings](#warnings) that may be different next time), the waiting clients run the query themselves, at most
-`max_same_query` at a time, so that waiting does not turn into a stampede. After three such results in a row for a query
+`max_same_query` at a time, so that waiting does not turn into a stampede. A client counts until its answer begins, so those that read slowly hold up nobody. After three such results in a row for a query
 pattern, clients no longer wait for each other but start at once, within the same limit, until a result of that pattern
 can be stored again.
 

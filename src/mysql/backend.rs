@@ -460,6 +460,8 @@ pub struct Want<'a> {
     pub too_large: Option<&'a mut (dyn FnMut() + Send)>,
     /// Called when the server has finished, before the client knows.
     pub finished: Option<&'a (dyn Fn() + Send + Sync)>,
+    /// Called when the first part of the answer is here.
+    pub answers: Option<&'a (dyn Fn() + Send + Sync)>,
 }
 
 #[derive(Default)]
@@ -509,6 +511,7 @@ pub async fn exchange(
     back.command(cmd).await.context("server connection lost")?;
     let mut sc = Scanner::new(expect, caps & cap::DEPRECATE_EOF != 0);
     let mut keep = want.keep > 0;
+    let mut held = crate::memory::Collecting::default();
     let mut out = BytesMut::new();
     let mut sent = 0;
     let mut bytes = 0;
@@ -522,6 +525,9 @@ pub async fn exchange(
         }
         if n > 0 {
             let chunk = back.rbuf.split_to(n);
+            if bytes == 0 {
+                want.answers.iter().for_each(|f| f());
+            }
             bytes += n as u64;
             if want.hash {
                 hash.update(&chunk);
@@ -532,8 +538,8 @@ pub async fn exchange(
                 } else {
                     out.extend_from_slice(&chunk)
                 }
-                if out.len() > want.keep {
-                    keep = false;
+                if out.len() > want.keep || !held.grow(out.len()) {
+                    (keep, held) = (false, Default::default());
                     if let Some(f) = want.too_large.take() {
                         f();
                     }

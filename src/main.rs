@@ -507,6 +507,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         Some(s) => shared::server::start(&common.cfg, s).await?,
         None => None,
     };
+    memory::collect_at_most(common.cfg.cache.local_size.0);
     memory::watch(&common, groups.clone(), node.as_ref().map(|n| n.store.clone()));
     stopped().await?;
     tracing::info!("stopping");

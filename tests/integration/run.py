@@ -1191,6 +1191,11 @@ def not_cacheable_after_all(P):
         assert took < 0.15 * (6 if i <= 3 else 5) + 0.25, (i, took)
     end[0] = True; w.join()
     assert 2 <= max(most) <= 4, max(most)  # the first client and up to 3 others
+    # Clients that read slowly keep nobody else from running it: the turn ends when the answer begins.
+    s = "/* sqlcache: ttl=9s */ select " + ",".join(f"repeat('{x}', 3000000)" for x in "abcdef")
+    first = P.connect(); first._execute_command(3, s); time.sleep(0.01)
+    for c in cs[:6]: c._execute_command(3, s)
+    t = time.time(); eq(len(q(cs[7], s)[0]), 6); assert time.time() - t < 3, time.time() - t
 
 
 def hot(P, name, sessions, seconds=5, slow=0.25, idle=0):

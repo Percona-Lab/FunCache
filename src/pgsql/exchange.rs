@@ -132,6 +132,7 @@ pub async fn exchange(
     back.send(request).await.context("server connection lost")?;
     let mut f = Follow::default();
     let mut keep = want.keep > 0;
+    let mut held = crate::memory::Collecting::default();
     let mut out = BytesMut::new();
     let (mut sent, mut bytes, mut lost) = (0, 0, false);
     let mut hash = xxhash_rust::xxh3::Xxh3::new();
@@ -144,6 +145,9 @@ pub async fn exchange(
         }
         if n > 0 {
             let chunk = back.rbuf.split_to(n);
+            if bytes == 0 {
+                want.answers.iter().for_each(|f| f());
+            }
             bytes += n as u64;
             if want.hash {
                 hash.update(&chunk);
@@ -154,8 +158,8 @@ pub async fn exchange(
                 } else {
                     out.extend_from_slice(&chunk)
                 }
-                if out.len() > want.keep {
-                    keep = false;
+                if out.len() > want.keep || !held.grow(out.len()) {
+                    (keep, held) = (false, Default::default());
                     if let Some(f) = want.too_large.take() {
                         f();
                     }

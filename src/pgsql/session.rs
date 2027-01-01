@@ -76,6 +76,14 @@ struct Saved {
     limit: Limit,
 }
 
+/// What the last search_path means, which hardly ever changes.
+#[derive(Default)]
+struct Parsed {
+    text: String,
+    user: String,
+    path: Option<Arc<[String]>>,
+}
+
 struct Session {
     q: Core,
     client: Conn,
@@ -95,6 +103,7 @@ struct Session {
     limit: Limit,
     /// search_path, if we had to ask.
     asked: Option<Arc<[String]>>,
+    parsed: parking_lot::Mutex<Parsed>,
     /// There is no schema with the name of the user, so that others can have the same results. Only for users in a group.
     no_schema: bool,
     /// Functions that were called and that we could not ask about yet.
@@ -288,6 +297,7 @@ async fn begin(
             saved: None,
             limit: Limit::default(),
             asked: None,
+            parsed: Default::default(),
             no_schema: false,
             unsure: Default::default(),
             epoch: 0,
@@ -526,7 +536,14 @@ impl Session {
         let role = |s: &Setting| s.chained || other(&s.name);
         let first = self.initial.as_ref().is_none_or(|i| i.iter().any(|s| other(&s.0)));
         match self.reported.get("search_path") {
-            Some(p) if !first && !self.log.iter().any(role) => Some(path(p, &self.q.user)),
+            Some(p) if !first && !self.log.iter().any(role) => {
+                let mut m = self.parsed.lock();
+                if m.path.is_none() || m.text != *p || m.user != self.q.user {
+                    let path = Some(path(p, &self.q.user));
+                    *m = Parsed { text: p.to_string(), user: self.q.user.clone(), path };
+                }
+                m.path.clone()
+            }
             _ => self.asked.clone(),
         }
     }

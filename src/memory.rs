@@ -175,6 +175,36 @@ fn part(size: u64, overhead: u64) -> f64 {
     (1.0 - overhead as f64 / size.max(1) as f64).max(LEAST)
 }
 
+/// Large results that are being collected, to be stored when they are complete.
+static COLLECTED: AtomicU64 = AtomicU64::new(0);
+static ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Smaller ones do not count.
+const LARGE: usize = 64 << 10;
+/// All together take at most this part of the cache. What does not fit is passed on without being stored.
+pub fn collect_at_most(local_size: u64) {
+    ROOM.store(local_size / 4, Relaxed);
+}
+#[derive(Default)]
+pub struct Collecting(u64);
+impl Collecting {
+    /// The result has grown to this size. False: there is no room for it.
+    pub fn grow(&mut self, len: usize) -> bool {
+        if len <= LARGE {
+            return true;
+        }
+        let more = (len as u64).saturating_sub(self.0);
+        let all = COLLECTED.fetch_add(more, Relaxed) + more;
+        self.0 += more;
+        // A single one may always be as large as `max_result`.
+        all == self.0 || all <= ROOM.load(Relaxed)
+    }
+}
+impl Drop for Collecting {
+    fn drop(&mut self) {
+        COLLECTED.fetch_sub(self.0, Relaxed);
+    }
+}
+
 /// Memory that is not available for results, as of the last second.
 static OVERHEAD: AtomicU64 = AtomicU64::new(0);
 pub fn overhead() -> u64 {
@@ -227,6 +257,18 @@ pub fn watch(common: &Arc<Common>, groups: Vec<Arc<App>>, store: Option<Arc<Stor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collecting() {
+        collect_at_most(4 << 20);
+        let (mut a, mut b) = (Collecting::default(), Collecting::default());
+        assert!(a.grow(1 << 10) && a.grow(3 << 20), "alone");
+        assert!(b.grow(64 << 10) && !b.grow(100 << 10));
+        drop((a, b));
+        assert!(Collecting::default().grow(1 << 20));
+        assert_eq!(COLLECTED.load(Relaxed), 0);
+        ROOM.store(u64::MAX, Relaxed);
+    }
 
     #[test]
     fn overhead_takes_room() {

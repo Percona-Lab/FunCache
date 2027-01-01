@@ -137,7 +137,8 @@ pub struct Core {
     pub policy: Arc<Policy>,
     /// How PostgreSQL finds tables and functions.
     names: Option<Names>,
-    plans: HashMap<u64, Plan>,
+    /// With the comment that the query had.
+    plans: HashMap<u64, (Option<Directive>, Plan)>,
     /// Names mean something else than in SQL.
     pub mongodb: bool,
     /// MongoDB: `mongos` reads this from a secondary, and nobody knows how far that one is behind.
@@ -450,10 +451,8 @@ impl Core {
     }
 
     fn plan(&mut self, d: &Digest, dir: Option<Directive>) -> Plan {
-        if dir.is_none() {
-            if let Some(p) = self.plans.get(&d.id) {
-                return p.clone();
-            }
+        if let Some((_, p)) = self.plans.get(&d.id).filter(|p| p.0 == dir) {
+            return p.clone();
         }
         let user = &self.user;
         let reads = match &self.names {
@@ -466,12 +465,10 @@ impl Core {
         // Who writes to what is behind a view does not name the view.
         mins.unknown |= self.app.changes.writes && reads.derived;
         let p = Plan { grant: self.policy.decide(user, &reads, d, hints), mins, reads };
-        if dir.is_none() {
-            if self.plans.len() > 1000 {
-                self.plans.clear();
-            }
-            self.plans.insert(d.id, p.clone());
+        if self.plans.len() > 1000 {
+            self.plans.clear();
         }
+        self.plans.insert(d.id, (dir, p.clone()));
         p
     }
 
@@ -838,12 +835,25 @@ pub async fn enter_database<P: Protocol>(s: &mut P, f: &Bytes, d: Option<&Digest
 
 /// Run on the server without storing the result.
 async fn direct<P: Protocol>(s: &mut P, f: &Bytes, key: Key, d: &Digest, since: Instant) -> Result<()> {
+    direct_in_turn(s, f, key, d, since, None).await
+}
+/// `turn`: the permission to run it, given back when the answer begins. How fast the client reads must not hold up others.
+async fn direct_in_turn<P: Protocol>(
+    s: &mut P,
+    f: &Bytes,
+    key: Key,
+    d: &Digest,
+    since: Instant,
+    turn: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<()> {
+    let turn = Mutex::new(turn);
+    let answers = || drop(turn.lock().take());
     if !enter_database(s, f, Some(d), since).await? {
         return Ok(());
     }
     s.q().runs();
     let hash = d.shape.block.is_none() && s.q().app.reg.sampled(d, key);
-    let x = s.run(f, Want { hash, ..Default::default() }).await?;
+    let x = s.run(f, Want { hash, answers: Some(&answers), ..Default::default() }).await?;
     let fault = s.fault(&x);
     s.q().ran(d, &x, fault);
     if hash && x.error.is_none() {
@@ -1007,8 +1017,13 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
             }
         };
         let hash = app.reg.sampled(r.digest, r.key);
-        let want =
-            Want { keep: app.cfg.cache.max_result.0 as usize, hash, too_large: Some(&mut too_large), finished: None };
+        let want = Want {
+            keep: app.cfg.cache.max_result.0 as usize,
+            hash,
+            too_large: Some(&mut too_large),
+            finished: None,
+            answers: None,
+        };
         let x = s.run(r.frame, want).await?;
         let fault = s.fault(&x);
         s.q().ran(r.digest, &x, fault);
@@ -1063,11 +1078,11 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
     inc(&app.reg.t().miss);
     // Clients that waited together must not all start at the same moment. The time limit is for the case that
     // those before us are held up by slow readers.
-    let _turn = match gate {
-        Some(g) => tokio::time::timeout(Duration::from_secs(5), g.acquire_owned()).await.ok(),
+    let turn = match gate {
+        Some(g) => tokio::time::timeout(Duration::from_secs(5), g.acquire_owned()).await.ok().and_then(|x| x.ok()),
         None => None,
     };
-    direct(s, r.frame, r.key, r.digest, r.since).await
+    direct_in_turn(s, r.frame, r.key, r.digest, r.since, turn).await
 }
 
 pub fn first16(h: blake3::Hasher) -> u128 {
