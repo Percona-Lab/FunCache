@@ -110,6 +110,15 @@ It speaks plain HTTP. Across untrusted networks, use a tunnel or a proxy with TL
 - Alert on: no primary server, changes not followed, FoundationDB or a cache node not answering, queries waiting for a limit, database time saved near zero or negative.
 - After every change: `funcache report --since 10m`.
 
+## Start, stop, containers
+
+All of it in `docs/running.md` (`funcache://docs/running`). Off by default.
+
+- **Kubernetes, load balancers, supervisors:** `[health] listen`, then `/livez` and `/readyz`, without a token. A proxy stays ready while its database is away: that is on purpose. Do not check the SQL port.
+- **Replace a proxy without failed transactions:** `[shutdown] delay` (longer than the load balancer needs to notice) and `drain` (longer than the longest transaction), then SIGTERM. Whoever kills the process afterwards must wait `delay` + the longer of `drain` and `node.leave_time` + 5 s.
+- **Passwords from files:** `password_file`, `user_file`, `token_file`, `read_token_file`. New content counts from the next login on.
+- **Read-only cluster file of FoundationDB:** `fdb.state_dir`, a writable directory for each process.
+
 ## Test another server with the real load
 
 `[mirror]` with `address`, `user` (may only read) and `password` sends copies of the clients' SELECTs to another server: a new version, new hardware, a compatible database.

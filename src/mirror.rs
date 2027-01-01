@@ -9,6 +9,7 @@
 
 use crate::cache::{Cmd, Ctx};
 use crate::config::{self, MirrorQueries, Protocol};
+use crate::log_in;
 use crate::mysql::backend::{Backend, Exec};
 use crate::sql::{Block, scan};
 use crate::stats::{Digest, add, inc, now_ms};
@@ -620,11 +621,18 @@ impl Mirror {
     async fn open(&self, server: usize, c: &Ctx) -> Result<Box<Link>> {
         let t = &self.targets[server];
         let go = async {
-            let (b, user, pw) = (&self.backend, &self.cfg.user, &self.cfg.password);
+            let b = &self.backend;
+            let account = self.cfg.login();
             let mut l = match self.protocol {
-                Protocol::Mysql => Link::My(mysql::mirror::Link::open(b, &t.server, user, pw, c.caps).await?),
-                Protocol::Postgresql => Link::Pg(pgsql::mirror::Link::open(b, &t.server, user, pw, &c.db).await?),
-                Protocol::Mongodb => Link::Mongo(mongo::mirror::Link::open(b, &t.server, user, pw).await?),
+                Protocol::Mysql => {
+                    Link::My(log_in!(account, |u, p| mysql::mirror::Link::open(b, &t.server, u, p, c.caps).await)?)
+                }
+                Protocol::Postgresql => {
+                    Link::Pg(log_in!(account, |u, p| pgsql::mirror::Link::open(b, &t.server, u, p, &c.db).await)?)
+                }
+                Protocol::Mongodb => {
+                    Link::Mongo(log_in!(account, |u, p| mongo::mirror::Link::open(b, &t.server, u, p).await)?)
+                }
             };
             let real = self.real.upgrade().and_then(|r| r.servers.now().primary.clone());
             let id = real.and_then(|p| p.seen.load().facts.as_ref().map(|f| f.id.clone())).filter(|i| !i.is_empty());

@@ -5,6 +5,7 @@ use super::login::connect;
 use super::wire::{build, field, message};
 use crate::app::App;
 use crate::cache::{Cmd, Spec};
+use crate::log_in;
 use crate::mysql::backend::{Backend, Exec};
 use crate::mysql::wire::Conn;
 use crate::policy::RunLimit;
@@ -128,7 +129,7 @@ async fn scram(c: &mut Conn, pw: &str) -> Result<()> {
 
 /// Run a query again with the prefetch account. None = there is none, or it can't do this one.
 pub async fn refresh(app: &App, spec: &Spec, cmd: &Cmd, max: usize, limit: RunLimit) -> Result<Option<Exec>> {
-    let (Some(user), Some(pw), true) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password, spec.ctx.replayable) else {
+    let (Some(l), true) = (app.cfg.prefetch.login(), spec.ctx.replayable) else {
         return Ok(None);
     };
     let Some(server) = app.backend.servers.now().primary.clone() else { return Ok(None) };
@@ -141,7 +142,7 @@ pub async fn refresh(app: &App, spec: &Spec, cmd: &Cmd, max: usize, limit: RunLi
     };
     let (mut own, state) = match old {
         Some(c) => c,
-        None => (login(&app.backend, &server, user, pw, &spec.ctx.db, &[]).await?, 0),
+        None => (log_in!(l, |u, p| login(&app.backend, &server, u, p, &spec.ctx.db, &[]).await)?, 0),
     };
     if state != spec.ctx.id {
         replay(&mut own.c, spec, state == 0).await?;

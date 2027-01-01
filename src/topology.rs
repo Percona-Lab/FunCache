@@ -3,6 +3,7 @@
 //! The monitoring user only looks. Nothing here changes a server; failover is somebody else's job.
 
 use crate::config::{Config, Monitor, Protocol};
+use crate::log_in;
 use crate::mongo;
 use crate::mysql::backend::{BackConn, Backend, ServerInfo, rows};
 use crate::pgsql::{auth, topology as pg};
@@ -93,7 +94,7 @@ pub struct View {
 
 pub struct Topology {
     cfg: Monitor,
-    reader: String,
+    reader: Option<crate::secrets::Login>,
     max_lag: u64,
     pub servers: ArcSwap<Vec<Arc<Server>>>,
     pub view: watch::Sender<Arc<View>>,
@@ -183,11 +184,11 @@ impl Topology {
     pub fn new(cfg: &Config) -> Self {
         let servers: Vec<_> = cfg.backend.address.0.iter().map(|a| server(a, true)).collect();
         let first = servers[0].clone();
-        let fixed = cfg.monitor.user.is_none() && cfg.protocol != Protocol::Mongodb;
+        let fixed = !cfg.monitor.on() && cfg.protocol != Protocol::Mongodb;
         let view = View { kind: "single", primary: fixed.then(|| first.clone()), ..Default::default() };
         Topology {
             cfg: cfg.monitor.clone(),
-            reader: if cfg.invalidation.enabled { cfg.invalidation_account("").0 } else { String::new() },
+            reader: cfg.invalidation.enabled.then(|| cfg.invalidation_account("")),
             max_lag: cfg.reads.max_lag.0,
             servers: ArcSwap::from_pointee(servers),
             view: watch::Sender::new(Arc::new(view)),
@@ -201,7 +202,7 @@ impl Topology {
 
     pub fn monitored(&self) -> bool {
         // MongoDB tells everybody.
-        self.cfg.user.is_some() || self.protocol == Protocol::Mongodb
+        self.cfg.on() || self.protocol == Protocol::Mongodb
     }
     pub fn now(&self) -> Arc<View> {
         self.view.borrow().clone()
@@ -246,9 +247,7 @@ impl Topology {
     fn watch(self: &Arc<Self>, b: &Arc<Backend>, s: Arc<Server>) {
         let (me, b) = (self.clone(), b.clone());
         tokio::spawn(async move {
-            let account = me.cfg.servers.get(&s.address);
-            let user = account.map_or(me.cfg.user.clone().unwrap_or_default(), |a| a.user.clone());
-            let pw = account.map_or(me.cfg.password.clone(), |a| a.password.clone());
+            let account = me.cfg.login(&s.address);
             let mut conn: Option<Look> = None;
             let mut failed = 0;
             loop {
@@ -256,17 +255,20 @@ impl Topology {
                 let look = async {
                     if conn.is_none() {
                         conn = Some(match me.protocol {
-                            Protocol::Postgresql => Look::Postgresql(auth::login_any(&b, &s, &user, &pw, &[]).await?),
-                            Protocol::Mysql => Look::Mysql(b.login(&s, &user, &pw, 0).await?),
+                            Protocol::Postgresql => {
+                                Look::Postgresql(log_in!(account, |u, p| auth::login_any(&b, &s, u, p, &[]).await)?)
+                            }
+                            Protocol::Mysql => Look::Mysql(log_in!(account, |u, p| b.login(&s, u, p, 0).await)?),
                             Protocol::Mongodb => {
                                 Look::Mongodb(Box::new(mongo::auth::login(&b, &s, "", "").await?), None)
                             }
                         });
                     }
+                    let reader = me.reader.as_ref().map(|r| r.name()).unwrap_or_default();
                     match conn.as_mut().unwrap() {
-                        Look::Mysql(c) => facts(c, &me.reader).await,
+                        Look::Mysql(c) => facts(c, &reader).await,
                         Look::Postgresql(c) => {
-                            let mut f = pg::facts(&mut c.c, &me.reader).await?;
+                            let mut f = pg::facts(&mut c.c, &reader).await?;
                             me.lag(&s, &mut f, at);
                             Ok(f)
                         }

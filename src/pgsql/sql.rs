@@ -402,7 +402,8 @@ pub fn shape(sql: &[u8], sc: &Scan) -> Shape {
     functions.sort();
     functions.dedup();
     let pinned = kind == Kind::Select && crate::keys::pinned(sql, sc, false);
-    Shape { kind, tables, tables_unknown: unknown || sc.broken, block, functions, nondeterministic, pinned }
+    let keeps = crate::sql::keeps(sql, toks);
+    Shape { kind, tables, tables_unknown: unknown || sc.broken, block, functions, nondeterministic, pinned, keeps }
 }
 
 /// The name that starts at a token: its parts with dots between them, and the position of its last token.
@@ -430,6 +431,8 @@ fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
     };
     let mut st = vec![Level::default()];
     let mut found: Vec<(String, usize)> = vec![];
+    // What is written is always a table, even if WITH defines the same name.
+    let mut written = vec![];
     let mut unknown = false;
     let mut i = 0;
     while i < toks.len() {
@@ -485,7 +488,11 @@ fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
                             continue;
                         };
                         // A function, unless these are the columns of a table that is written.
-                        if !kw_call(toks, last) || word(before, &["into", "copy"]) {
+                        let only = word(before, &["only"]) as usize;
+                        let verb = |back: usize, w: &[&str]| word(i.checked_sub(back + only), w);
+                        if verb(1, &["into", "update"]) || verb(1, &["from"]) && verb(2, &["delete"]) {
+                            written.push(n);
+                        } else if !kw_call(toks, last) || word(before, &["copy"]) {
                             found.push((n, i));
                         }
                         i = last;
@@ -503,6 +510,7 @@ fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
         .filter(|(n, pos)| !ctes.iter().any(|(c, end, recursive)| c == n && (*recursive || pos > end)))
         .map(|(n, _)| n)
         .collect();
+    out.extend(written);
     out.sort();
     out.dedup();
     (out, unknown)
@@ -846,6 +854,10 @@ mod tests {
                 "with recursive x as (select 1 from a union all select 1 from x), y(i) as materialized (select 1 from x) select * from x, y, z",
                 "a z",
             ),
+            ("with t as (select 1) insert into t select * from t", "t"),
+            ("with t as (select 1 i) delete from only t using u where u.i = t.i", "t u"),
+            ("with t as (select 1 i) update t set a = 2", "t"),
+            ("with t as (select 1 i), x as (select * from t) select * from x for update", ""),
             ("select * from unnest(array[1]) with ordinality u(a, b), t", "t"),
             ("select * from rows from (f(1), g(2)) x, t", "t"),
             ("select * from a join b using (i) join c using (i), d", "a b c d"),

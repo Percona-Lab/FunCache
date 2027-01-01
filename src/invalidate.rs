@@ -9,6 +9,7 @@ use crate::binlog::{Batch, Changed, GtidSet, Position, Reader};
 use crate::cache::{Entry, Times};
 use crate::config::Config;
 use crate::keys::{self, MAX_KEYS, Pin};
+use crate::log_in;
 use crate::mysql::backend::{BackConn, rows};
 use crate::mysql::wire::{frame, parse_error};
 use crate::policy::Mins;
@@ -560,15 +561,27 @@ pub fn start(app: &Arc<App>) {
         return;
     }
     tokio::spawn(async move {
-        loop {
-            let ours = match &a.state {
-                Some(s) => s.lead().await.unwrap_or(false),
-                None => true,
-            };
-            if ours {
-                Announcer::new(&a).run().await;
+        let mut stopping = a.common.ending.stopping.subscribe();
+        let read = async {
+            loop {
+                let ours = match &a.state {
+                    Some(s) => s.lead().await.unwrap_or(false),
+                    None => true,
+                };
+                if ours {
+                    Announcer::new(&a).run().await;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        let Some(s) = &a.state else { return read.await };
+        tokio::select! {
+            _ = read => {}
+            _ = stopping.wait_for(|s| *s) => {}
+        }
+        // Sessions may go on here for a while. Another proxy reads the log for them.
+        if let Err(e) = s.resign().await {
+            tracing::debug!("giving up reading the log: {e:#}");
         }
     });
 }
@@ -705,9 +718,9 @@ impl Announcer {
         }
         let mut servers = app.backend.servers.view.subscribe();
         let server = app.backend.servers.primary(Duration::from_secs(5)).await?;
-        let (user, pw) = app.cfg.invalidation_account(&server.address);
+        let account = app.cfg.invalidation_account(&server.address);
         let login = async || {
-            let l = app.backend.login(&server, &user, &pw, 0);
+            let l = async { log_in!(account, |u, p| app.backend.login(&server, u, p, 0).await) };
             tokio::time::timeout(Duration::from_secs(20), l).await.map_err(|_| anyhow!("no answer to the login"))?
         };
         let mut side = login().await?;

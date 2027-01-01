@@ -43,8 +43,8 @@ pub struct Job {
 /// For a client session, handled when it is idle.
 pub enum Msg {
     Refresh(Job),
-    /// Its server is no longer the right one.
-    Leave,
+    /// Its server is no longer the right one, or FunCache stops. Since when it waits.
+    Leave(Instant),
 }
 
 /// A client session, for KILL and for changes of the servers.
@@ -56,6 +56,7 @@ pub struct Open {
     /// Connected to read from replicas.
     pub reads: bool,
     pub to: mpsc::Sender<Msg>,
+    pub handle: Arc<Handle>,
     /// ms since epoch; 0 = the session is on the right server.
     pub wrong_since: AtomicU64,
     /// `Leave` was sent.
@@ -68,6 +69,8 @@ pub struct Open {
 pub struct Handle {
     /// ms since epoch when the session became idle outside a transaction; 0 = busy.
     pub idle_since: AtomicU64,
+    /// It has something that the server forgets when it ends, such as a temporary table.
+    pub keeps: AtomicBool,
     pub jobs: mpsc::Sender<Msg>,
 }
 
@@ -92,6 +95,7 @@ pub struct Common {
     /// Client connections of all groups.
     pub open: AtomicU64,
     next_conn: AtomicU32,
+    pub ending: crate::drain::Ending,
 }
 
 impl Common {
@@ -116,8 +120,15 @@ impl Common {
             cancel: DashMap::new(),
             open: AtomicU64::new(0),
             next_conn: AtomicU32::new(0),
+            ending: Default::default(),
             cfg,
         })
+    }
+
+    /// FunCache stops, and whoever has not logged in yet need not go on.
+    pub async fn too_late(&self) {
+        let _ = self.ending.stopping.subscribe().wait_for(|s| *s).await;
+        tokio::time::sleep(self.cfg.shutdown.delay.get() + Duration::from_secs(3)).await;
     }
 
     /// Give a group a part of local memory for itself, or none. What is left is for the others.
@@ -422,7 +433,7 @@ impl App {
                 if down > 0 && down + GONE_MS < now {
                     cut += 1;
                     c.cut.notify_one();
-                } else if !c.told.load(Relaxed) && c.to.try_send(Msg::Leave).is_ok() {
+                } else if !c.told.load(Relaxed) && c.to.try_send(Msg::Leave(Instant::now())).is_ok() {
                     told += 1;
                     c.told.store(true, Relaxed);
                 }

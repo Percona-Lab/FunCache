@@ -93,6 +93,9 @@ mod stub {
         pub async fn lead(&self) -> Result<bool> {
             match *self {}
         }
+        pub async fn resign(&self) -> Result<()> {
+            match *self {}
+        }
         pub async fn reader_place(&self) -> Result<Option<Vec<u8>>> {
             match *self {}
         }
@@ -465,6 +468,17 @@ mod real {
                     tr.set(&k, &self.lease_value());
                 }
                 Ok(!other)
+            })
+        }
+        /// Let another proxy read the log at once.
+        pub async fn resign(&self) -> Result<()> {
+            let k = self.k("s/i/lead", b"");
+            retry!(self, tr, {
+                let held = tr.get(&k, false).await?;
+                if held.is_some_and(|v| v[..8.min(v.len())] == self.node.to_be_bytes()) {
+                    tr.clear(&k);
+                }
+                Ok(())
             })
         }
         /// Up to where the binary log has been read, as stored by `announce`.

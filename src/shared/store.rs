@@ -91,6 +91,18 @@ pub struct Store {
     size: u64,
     /// No results of nodes that were there at this time are here, ms since epoch.
     pub settled: AtomicU64,
+    pub meters: Meters,
+}
+
+/// For the metrics of a node.
+#[derive(Default)]
+pub struct Meters {
+    /// Connections of proxies and other nodes.
+    pub connected: AtomicU64,
+    pub handed_over: AtomicU64,
+    /// 1 = FoundationDB has answered the last time.
+    pub state_answers: AtomicU64,
+    pub leaving: AtomicU64,
 }
 
 impl Store {
@@ -105,6 +117,7 @@ impl Store {
             version: AtomicU64::new(now_ms() << 20),
             size,
             settled: AtomicU64::new(0),
+            meters: Default::default(),
         }
     }
 

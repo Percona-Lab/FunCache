@@ -498,6 +498,24 @@ pub struct Shape {
     pub nondeterministic: bool,
     /// Reads only rows or documents whose key it names, as far as the text tells: see `crate::keys`.
     pub pinned: bool,
+    /// Leaves something in the session that the cache need not know about: a lock with a name, LISTEN, a cursor.
+    pub keeps: bool,
+}
+
+/// See `Shape::keeps`.
+pub fn keeps(sql: &[u8], toks: &[Tok]) -> bool {
+    const LOCKS: [&str; 5] = [
+        "get_lock",
+        "pg_advisory_lock",
+        "pg_advisory_lock_shared",
+        "pg_try_advisory_lock",
+        "pg_try_advisory_lock_shared",
+    ];
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| word_eq(sql, t, w));
+    is(0, "listen")
+        || is(0, "handler")
+        || is(0, "declare") && toks.iter().any(|t| word_eq(sql, t, "hold"))
+        || toks.iter().any(|t| t.t == T::Word && LOCKS.iter().any(|w| word_eq(sql, t, w)))
 }
 
 pub fn word_eq(sql: &[u8], t: &Tok, w: &str) -> bool {
@@ -651,6 +669,7 @@ pub fn shape(sql: &[u8], sc: &Scan) -> Shape {
         functions: vec![],
         nondeterministic,
         pinned: kind == Kind::Select && crate::keys::pinned(sql, sc, true),
+        keeps: keeps(sql, toks),
     }
 }
 
@@ -1207,6 +1226,20 @@ mod tests {
             [b("set global transaction isolation level serializable"), b("set transaction read only")],
             [None; 2]
         );
+    }
+    #[test]
+    fn what_stays_in_a_session() {
+        for (q, yes) in [
+            ("select get_lock('a', 1)", true),
+            ("SELECT pg_advisory_lock(1)", true),
+            ("listen x", true),
+            ("declare c cursor with hold for select 1", true),
+            ("declare c cursor for select 1", false),
+            ("select pg_advisory_xact_lock(1)", false),
+            ("select 'get_lock'", false),
+        ] {
+            assert_eq!(sh(q).keeps, yes, "{q}");
+        }
     }
     fn sh(q: &str) -> Shape {
         shape(q.as_bytes(), &scan(q.as_bytes(), false))
