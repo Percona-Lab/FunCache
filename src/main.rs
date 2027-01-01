@@ -438,6 +438,11 @@ struct Flush {
 }
 
 fn main() -> Result<()> {
+    let given = |names: &[&str]| std::env::args().skip(1).any(|a| names.contains(&a.as_str()));
+    if given(&["--version", "-V"]) && given(&["--json"]) {
+        println!("{}", version::json());
+        return Ok(());
+    }
     let cli = Cli::parse();
     let run = match &cli.cmd {
         Cmd::Serve { config, .. } => Some((config.as_ref(), false)),

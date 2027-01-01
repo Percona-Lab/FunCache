@@ -90,7 +90,7 @@ class Proxy:
                                      f'[mirror]\naddress = {a}\nuser = "mir"\npassword = "{PW}"\n{more}')
         self.f = f; self.p = subprocess.Popen([FC, "serve", "-c", f + ".toml"], stdout=open(f + ".log", "w"), stderr=subprocess.STDOUT, env=os.environ | {"FUNCACHE_LOG": "funcache=debug"}); procs.append(self.p)
         for _ in range(200):
-            try: socket.create_connection(("127.0.0.1", self.admin), 1).close(); return
+            try: [socket.create_connection(("127.0.0.1", p), 1).close() for p in (self.admin, self.port)]; return
             except OSError: time.sleep(0.05)
         sys.exit("FunCache does not start: " + open(f + ".log").read())
     def connect(self, **o): return connect(self.port, **o)

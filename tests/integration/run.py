@@ -30,8 +30,8 @@ procs = {}
 
 
 class Proxy:
-    def __init__(self, name, extra="", rules="", server=None, socket=None):
-        self.name, self.port, self.admin = name, free_port(), free_port()
+    def __init__(self, name, extra="", rules="", server=None, socket=None, exe=None):
+        self.exe = exe or BIN; self.name, self.port, self.admin = name, free_port(), free_port()
         self.log = f"{TMP}/{name}.log"
         with open(f"{TMP}/{name}.rules.toml", "w") as f:
             f.write(rules)
@@ -53,7 +53,7 @@ class Proxy:
     def start(self):
         # With few files allowed at first, as login shells often have it: the proxy has to raise the limit itself.
         at = os.path.getsize(self.log) if os.path.exists(self.log) else 0
-        self.p = subprocess.Popen(["sh", "-c", 'ulimit -Sn 256; exec "$0" "$@"', BIN, "serve", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
+        self.p = subprocess.Popen(["sh", "-c", 'ulimit -Sn 256; exec "$0" "$@"', self.exe, "serve", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
         procs[self.name] = self
         for _ in range(200):
             # Something else can listen on the port: another test run at the same time.
@@ -74,7 +74,7 @@ class Proxy:
         raise Exception(f"{self.name} does not listen")
 
     def ctl(self, *a, ok=True):
-        r = subprocess.run([BIN, "--admin", f"127.0.0.1:{self.admin}", *a], capture_output=True, text=True)
+        r = subprocess.run([self.exe, "--admin", f"127.0.0.1:{self.admin}", *a], capture_output=True, text=True)
         if ok and r.returncode:
             raise Exception(f"{a}: {r.stderr}")
         return r.stdout if ok else (r.returncode, r.stderr)
@@ -2510,16 +2510,16 @@ CONFIGS = {
 class Node:
     """A cache node. The proxies with this prefix find it by themselves."""
     all = []
-    def __init__(self, prefix, name, size="64MB", leave="2s", port=None, called=None, file=None):
+    def __init__(self, prefix, name, size="64MB", leave="2s", port=None, called=None, file=None, exe=None):
         """`called`: its name for the others, apart from the address."""
-        self.name, self.port = name, port or free_port(); self.log = f"{TMP}/{name}.log"; self.conf = f"{TMP}/{name}.toml"; self.health = free_port()
+        self.exe = exe or BIN; self.name, self.port = name, port or free_port(); self.log = f"{TMP}/{name}.log"; self.conf = f"{TMP}/{name}.toml"; self.health = free_port()
         self.args = ["--node-name", called, "--node-address", f"127.0.0.1:{self.port}"] if called else []
-        open(self.conf, "w").write(f'[fdb]\ncluster_file = "{FDB}"\nprefix = "{prefix}-{RUN}"\n[health]\nlisten = "127.0.0.1:{self.health}"\nmetrics = true\n'
+        open(self.conf, "w").write(f'[fdb]\ncluster_file = "{FDB}"\nprefix = "{prefix}-{RUN}"\n' + (f'[health]\nlisten = "127.0.0.1:{self.health}"\nmetrics = true\n' if not exe else "") +
                                    f'[node]\nlisten = "127.0.0.1:{self.port}"\nsize = "{size}"\nleave_time = "{leave}"\n')
         Node.all.append(self); self.start()
     def start(self):
         at = os.path.getsize(self.log) if os.path.exists(self.log) else 0
-        self.p = subprocess.Popen([BIN, "node", "-c", self.conf, *self.args], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
+        self.p = subprocess.Popen([self.exe, "node", "-c", self.conf, *self.args], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
         until(lambda: "MB for results" in open(self.log).read()[at:], f"{self.name} started", 15)
 
 
@@ -3566,7 +3566,7 @@ def state_for_programs():
 @test()
 def memory_within_a_limit():
     """Close to the limit: caches get smaller first, at last there are no new connections, and all comes back."""
-    d = direct(db=DB); q(d, "create table lim2 (id int primary key, b longtext)"); q(d, "insert into lim2 select seq, repeat(md5(seq), 30000) from (with recursive s as (select 1 seq union all select seq + 1 from s where seq < 60) select * from s) x" if not MARIADB else "insert into lim2 select seq, repeat(md5(seq), 30000) from seq_1_to_60")
+    d = direct(db=DB); q(d, "create table lim2 (id int primary key, b longtext)"); q(d, "insert into lim2 select seq, repeat(lpad(seq, 32, 'x'), 30000) from (with recursive s as (select 1 seq union all select seq + 1 from s where seq < 60) select * from s) x" if not MARIADB else "insert into lim2 select seq, repeat(lpad(seq, 32, 'x'), 30000) from seq_1_to_60")
     P = Proxy("limit", 'max_connections = 50\n[memory]\nlimit = "300MB"\n[cache]\nlocal_size = "50%"\n'); show = lambda: http(P, "GET", "/v1/status")[1]; state = lambda: http(P, "GET", "/v1/state")[1]
     until(lambda: show()["memory"].get("limit"), "the limit is known"); m = show()["memory"]; eq(m["limit"], 300 << 20); assert 0 < m["counted"] < 100 << 20, m
     eq(show()["local_cache"]["max_bytes"] >> 20, 150, "50%"); c = P.connect(); fill = lambda n=60: [q(c, f"/* sqlcache: ttl=60s */ select b from lim2 where id = {i}") for i in range(1, n + 1)]; fill(); eq(state()["problems"], [])
@@ -3581,6 +3581,75 @@ def memory_within_a_limit():
     for bad, why in (('local_size = "0%"', "%"), ('local_size = "101%"', "%")):
         open(f"{TMP}/limit-bad.toml", "w").write(f'listen = "127.0.0.1:1"\n[backend]\naddress = "127.0.0.1:1"\n[cache]\n{bad}\n'); r = subprocess.run([BIN, "check", "-c", f"{TMP}/limit-bad.toml"], capture_output=True, text=True); assert r.returncode and why in r.stderr, r
     log = open(P.log).read(); assert "no new connections" in log and "at most 300 MB" in log, log[-2000:]
+
+
+@test()
+def version_for_programs():
+    v = json.loads(subprocess.run([BIN, "--version", "--json"], capture_output=True, text=True, check=True).stdout); text = subprocess.run([BIN, "--version"], capture_output=True, text=True).stdout
+    eq(sorted(v), ["fdb_api", "fdb_client", "protocols", "state", "tree", "version", "wire"]); assert text.startswith(f"funcache {v['version']} (tree {v['tree']})"), text
+    eq((v["wire"], v["state"], v["protocols"]), (1, 1, ["mysql", "postgresql", "mongodb"])); assert (v["fdb_api"], v["fdb_client"]) == (None, None) or v["fdb_api"] == 740 and re.match(r"[78]\.\d+\.\d+$", v["fdb_client"]), v
+
+
+# ---------------------------------------------------------------- two versions together
+
+OLD = os.environ.get("FUNCACHE_OLD")
+
+
+def update(order):
+    """Replace all processes of the last release one by one while clients work, and go back again. Both versions use the state of
+    the other, share results, and lose no more than the connections of the proxy that is stopped."""
+    r = direct(db=DB); t = f"upd_{order}"; q(r, f"create table {t} (id int primary key, v int)"); q(r, f"insert into {t} values (1, 0)"); p = f"upd{order}"
+    conf = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "{p}-{RUN}"\n[shared]\nshare = "always"\n'
+    nodes = [Node(p, f"{p}-n{i}", exe=OLD) for i in (1, 2)]; proxies = [Proxy(f"{p}-{x}", conf, exe=OLD) for x in "ab"]; A, B = proxies
+    A.ctl("set", "table", f"{DB}.{t}", "--ttl", "1s"); up = lambda P: sum(n["available"] and not n["leaving"] for n in json.loads(P.ctl("status"))["shared_cache"]["nodes"])
+    until(lambda: up(A) == up(B) == 2, "both nodes are known", 15); ver = lambda P: json.loads(P.ctl("status"))["version"]; old, n = ver(A), [0]
+    changed, stop, busy, wrong, done = [time.time()], threading.Event(), set(), [], [0]; gone = {}
+    def client(i):
+        rnd = random.Random(i); c = None; P = None
+        while not stop.is_set():
+            try:
+                if c is None: P = rnd.choice([x for x in proxies if x not in busy] or proxies); c = P.connect(read_timeout=10)
+                v, = q(c, f"select v from {t} where id = 1")[0]; now = time.time(); done[0] += 1
+                # The next value was written more than the time to live ago, and one second for what takes time here.
+                if v + 1 < len(changed) and changed[v + 1] < now - 2.0: wrong.append(f"{now - changed[v + 1]:.1f} s old from {P.name}")
+                time.sleep(0.002)
+            except Exception as e:
+                if P not in busy and gone.get(P, 0) + 1 < time.time(): wrong.append(f"{P.name}: {type(e).__name__} {e}")
+                c = None; time.sleep(0.02)
+    def writer():
+        w = direct(db=DB)
+        while not stop.is_set(): time.sleep(0.05); changed.append(time.time()); q(w, f"update {t} set v = {len(changed) - 1}")
+    work = [threading.Thread(target=client, args=(i,)) for i in range(8)] + [threading.Thread(target=writer)]; [x.start() for x in work]
+    def replace(x, exe):
+        busy.add(x); x.p.terminate(); x.p.wait(); x.exe = exe; x.start(); gone[x] = time.time(); busy.discard(x)
+    def check(what):
+        until(lambda: up(A) == up(B) == 2, f"{what}: both nodes are used", 20); n[0] += 1
+        for X, Y in ((A, B), (B, A)):
+            a, b = X.connect(), Y.connect(); s = lambda i: f"/* sqlcache: ttl=5m, prefetch=off */ select {i}, '{X.name} {n[0]}' from {t}"
+            [q(a, s(i)) for i in range(40)]; time.sleep(0.4); h = Y.totals()["hit_shared"]; [q(b, s(i)) for i in range(40)]; eq(Y.totals()["hit_shared"] - h >= 40, True, f"{what}: results of {X.name} are found by {Y.name}")
+            X.ctl("set", "user", f"{p}{n[0]}", "--ttl", "7s"); until(lambda: f"{p}{n[0]}" in str(http(Y, "GET", "/v1/rules")[1]), f"{what}: rules of {X.name} are known to {Y.name}", 10)
+            X.ctl("unset", "user", f"{p}{n[0]}"); until(lambda: f"{p}{n[0]}" not in str(http(Y, "GET", "/v1/rules")[1]), f"{what}: and removed", 10)
+            m = Y.totals()["miss"]; X.ctl("flush", "--all"); time.sleep(0.5); q(b, s(1)); assert Y.totals()["miss"] > m, f"{what}: flush of {X.name} counts for {Y.name}"
+            a.close(); b.close()
+    check("the last release")
+    for x in (nodes + proxies if order == "nodes" else proxies + nodes):
+        replace(x, BIN)
+        if x in (nodes[0], proxies[0], nodes[1], proxies[1]): check(f"{x.name} is new")
+    eq((ver(A) != old, ver(B) != old), (True, True)); owned_rules(A, "k8s:x", {"users": {"kept": {"ttl": "9s"}}}); http(A, "PUT", "/v1/rules/users/nobody", {"ttl": "3s"})
+    for x in (proxies + nodes if order == "nodes" else nodes + proxies): replace(x, OLD)
+    check("back to the last release"); eq((ver(A), ver(B)), (old, old)); assert "kept" in str(http(A, "GET", "/v1/rules")[1]), "rules of the new version stay"
+    stop.set(); [x.join() for x in work]; eq(wrong[:5], [], f"{len(wrong)} problems in {done[0]} queries"); assert done[0] > 2000, done
+    for x in nodes + proxies:
+        text = open(x.log).read(); bad = [l for l in text.splitlines() if "panicked" in l or "unreadable" in l or "ERROR" in l]; eq(bad[:3], [], x.name)
+    [x.p.terminate() for x in nodes + proxies]
+    return f"{done[0]} queries, {old}"
+
+
+if OLD and FDB:
+    @test()
+    def updated_nodes_first(): return update("nodes")
+    @test()
+    def updated_proxies_first(): return update("proxies")
 
 
 # ---------------------------------------------------------------- rules with an owner, and what is left of a server group

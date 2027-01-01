@@ -18,6 +18,14 @@ Each release has the same parts, and leaves out those with nothing to say:
 An assistant that is connected to FunCache reads the notes up to the version of its proxy as the MCP resource `funcache://docs/releases`. Those of later releases are in
 [this file on GitHub](https://github.com/Percona-Lab/FunCache/blob/main/docs/releases.md).
 
+**What we promise about versions,** from 27.1.2 on, and what each release is tested for before it is published:
+
+- Proxies and cache nodes of two releases that follow each other work together, so they can be replaced one after another, in any order. They share results, rules and limits. Should a release change the protocol of the cache nodes, *Before you upgrade* says so: then each proxy only uses the nodes of its own kind, without errors, and new results have to be made once.
+- A release reads what the one before it has written into FoundationDB. And the one before can go on, or be installed again, while or after the new one runs. What a newer version has written and an older one does not know, it leaves alone.
+- A format in FoundationDB that the release before could not read would be used only one release later, or when you ask for it with a command that *Before you upgrade* names. Until now there is none.
+
+`funcache --version --json` is for programs: `wire` is the version of the protocol of cache nodes, and `state` that of the data in FoundationDB. If they are the same, two versions fit together. Also there are `version`, `tree` (the source), `fdb_client` (the version of the client library on this machine), `fdb_api` (what it has to support) and `protocols`. If you skip releases, read the notes of all of them.
+
 A new version of FunCache ends the connections of the proxy that it replaces, and its local results are gone. So replace proxies one after another, at a time when the database can take the additional queries.
 
 ## 27.1.2 (not released yet)
@@ -48,6 +56,7 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 - **Memory within a container limit:** with `memory.limit = "auto"`, FunCache knows the limit of its container and does less before it is reached, instead of being killed: first its caches get smaller, and only at last it refuses new connections. `cache.local_size` and `node.size` can be a percentage such as `"60%"`. [More](running.md#memory-in-a-container).
 - **`funcache_load`** for adding and removing proxies automatically: processor time and connections as a part of what the proxy may use. [More](running.md#state-for-programs).
 - **Galera: all proxies write to the same node,** also those that start later. They agree on it in FoundationDB. Until now, a proxy that started after a failover could take another node than the rest. `backend.writer = "first"` always uses the first usable node of the list instead. [More](server-groups.md#one-primary-with-replicas).
+- **A promise about versions:** which ones work together, and that you can go back. [Above](#release-notes). `funcache --version --json` has the versions of the protocol and the data for programs.
 - **Ctrl-C and query timeouts work behind a load balancer:** a proxy that gets a `KILL` or a cancel request for a connection of another proxy passes it on; for MySQL and MariaDB with FoundationDB. [More](connections.md#ending-queries-with-several-proxies).
 - **MongoDB: `loadBalanced=true`** in the connection string, which clients need if several proxies are behind one address. [More](mongodb.md#several-proxies-behind-one-address).
 - **Proxies can have a name:** `name` or `--name`, by default that of the host.

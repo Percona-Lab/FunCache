@@ -158,7 +158,11 @@ mod stub {
 }
 
 #[cfg(feature = "fdb")]
-pub use real::{Fdb, client_version};
+pub use real::{Fdb, client_version, library_version};
+#[cfg(not(feature = "fdb"))]
+pub fn library_version() -> Option<String> {
+    None
+}
 #[cfg(not(feature = "fdb"))]
 pub fn client_version() -> Option<String> {
     None
@@ -212,6 +216,18 @@ mod real {
     unsafe extern "C" {
         fn fdb_get_client_version() -> *const std::ffi::c_char;
     }
+    fn network() {
+        NETWORK.get_or_init(|| {
+            // Called once per process. The network thread runs until the process exits, so the
+            // guard is deliberately leaked; no transaction can outlive it.
+            std::mem::forget(foundationdb::boot());
+        });
+    }
+    /// The same for a process that does nothing else.
+    pub fn library_version() -> Option<String> {
+        network();
+        client_version()
+    }
     /// Of the library that the system has loaded. None if it is not used: it crashes if asked before it is set up.
     pub fn client_version() -> Option<String> {
         NETWORK.get()?;
@@ -248,11 +264,7 @@ mod real {
             Ok(all.into_iter().collect::<Vec<_>>().join(", "))
         }
         pub fn open(cluster_file: &str, prefix: &str, node: u64, timeout_ms: u64) -> Result<Self> {
-            NETWORK.get_or_init(|| {
-                // Called once per process. The network thread runs until the process exits, so the
-                // guard is deliberately leaked; no transaction can outlive it.
-                std::mem::forget(foundationdb::boot());
-            });
+            network();
             anyhow::ensure!(std::path::Path::new(cluster_file).exists(), "no cluster file at {cluster_file}");
             let db = Database::from_path(cluster_file).with_context(|| format!("opening {cluster_file}"))?;
             Ok(Fdb {
