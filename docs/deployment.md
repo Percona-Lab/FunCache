@@ -14,19 +14,7 @@ All of them use the same program and settings. You can start with one and change
 
 ## On each application server
 
-```
- application server 1                    application server 2 ... n
-┌──────────────────────────────┐       ┌──────────────────────────────┐
-│ application                  │       │ application                  │
-│    │ Unix socket             │       │    │ Unix socket             │
-│ FunCache                     │       │ FunCache                     │
-│   small local cache:         │       │   small local cache:         │
-│   all popular results        │       │   all popular results        │
-└────┬──────────────┬──────────┘       └────┬──────────────┬──────────┘
-     │ misses       │ expensive queries     │              │
-     ▼              ▼ only                  ▼              ▼
-  database      cache nodes: results of expensive queries, and who is running them
-```
+The left side of the picture.
 
 - **Fast queries** are answered from memory on the same machine. If they are not there, the database is asked: going to a shared cache first would take longer than it saves.
 - **Expensive queries** are looked up on a [cache node](shared-cache.md). If another application server has put the result there, it is taken from it. If another one is running the query, this one waits for its result instead of running it again.
@@ -114,7 +102,7 @@ expensive queries by itself.
 
 ## Central proxies
 
-The application servers only change the address they connect to. Behind it are a few servers, for example three, and each is a FunCache and a cache node in one process:
+The right side of the picture. The application servers only change the address they connect to. Behind it are a few servers, for example three, and each is a FunCache and a cache node in one process:
 
 ```toml
 listen = "0.0.0.0:3306"
