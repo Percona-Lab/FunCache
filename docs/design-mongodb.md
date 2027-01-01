@@ -1,6 +1,6 @@
 # MongoDB: design
 
-> **January 2027, being built.** Steps 1 to 5 [below](#order-of-work) work ([how to use it](mongodb.md)) and have tests with a single server, a replica set and a sharded cluster; the others do not exist yet. What was measured is marked as such: MongoDB 8.3.18 and PyMongo 4.20 on one machine. Written with an AI assistant; it may
+> **January 2027, being built.** Steps 1 to 5 [below](#order-of-work) work ([how to use it](mongodb.md)) and have tests with a single server, a replica set and a sharded cluster; the others do not exist yet. What was measured is marked as such: MongoDB 8.3.18 on one machine. Written with an AI assistant; it may
 > contain mistakes.
 
 The aim is the same as for [MySQL](design.md) and [PostgreSQL](postgresql.md): a transparent proxy that does not change what an application sees, knows no passwords, caches only what it has been told to, and ends results when their data

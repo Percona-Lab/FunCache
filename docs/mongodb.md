@@ -1,6 +1,6 @@
 # MongoDB
 
-> **Experimental, a first part.** Tested with MongoDB 8.3.18 and PyMongo 4.20 only. [What is missing](#what-is-missing). Why it is built this way: [design](design-mongodb.md). Written with an AI assistant; it may contain mistakes.
+> **Experimental, a first part.** Tested with MongoDB 8.3.18 and the drivers for Python, Node.js, Java and Go. [What is missing](#what-is-missing). Why it is built this way: [design](design-mongodb.md). Written with an AI assistant; it may contain mistakes.
 
 FunCache can be in front of a single server, a replica set, or a sharded cluster, and keeps results of `find`, `aggregate`, `count` and `distinct`.
 
@@ -36,6 +36,8 @@ funcache set table shop.items --ttl 1m              # `table` is a collection
 ```
 
 Rules, limits, reports, refreshes, [cache nodes](shared-cache.md) and the MCP server work as [for SQL](query-rules.md). Results with several parts (`getMore`) are kept when a client has fetched all of them.
+
+The order of the conditions in a filter does not matter: `{a: 1, b: 2}` and `{b: 2, a: 1}` are one pattern and have one result. Go, for example, sends the fields of a `bson.M` in another order each time. For the same reason, use `bson.D` there for stages such as `$group`, where the order does count.
 
 **Never cached:** anything in a transaction, tailable cursors, `$changeStream`, read concern `linearizable` and `snapshot`. With `$rand`, `$sample`, `$$NOW`, `$where` or `$function` only if a comment or a rule for that pattern says so.
 
@@ -122,4 +124,4 @@ Always all of them, whatever the TTL. A driver may send the next command over an
 - Refreshes with an account of its own (`prefetch.user`). They run in connections of clients that are idle.
 - Results that `mongos` has read from secondaries, while changes are followed.
 - Mirroring, limits per user from `users` in the configuration, X.509 certificates of clients, and compression between client and proxy.
-- Tests with drivers for other languages, other versions, and Percona Server for MongoDB.
+- Tests with other versions, and Percona Server for MongoDB.

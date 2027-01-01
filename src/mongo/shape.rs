@@ -17,6 +17,8 @@ enum Keep {
     Fields,
     /// Also 1, 0, -1, true and false: in a sort order or a projection.
     Flags,
+    /// The same where the order of the fields counts, too.
+    Order,
     /// Also words: names of collections.
     Words,
 }
@@ -33,14 +35,15 @@ fn value(out: &mut String, e: &Elem, keep: Keep, depth: usize) {
         return;
     }
     let n = e.int().filter(|n| matches!(e.t, INT32 | INT64 | 1) && (-1..=1).contains(n));
+    let flags = matches!(keep, Keep::Flags | Keep::Order);
     match (e.t, e.str()) {
         (DOC, _) => doc(out, e.val, keep, depth + 1),
         (ARRAY, _) => list(out, e.val, |out, x| value(out, &x, keep, depth + 1)),
         (_, Some(s)) if keep == Keep::Words || keep != Keep::Names && s.starts_with('$') => {
             write!(out, "{s:?}").unwrap()
         }
-        (BOOL, _) if keep == Keep::Flags => out.push_str(if e.yes() { "true" } else { "false" }),
-        _ if keep == Keep::Flags && n.is_some() => write!(out, "{}", n.unwrap()).unwrap(),
+        (BOOL, _) if flags => out.push_str(if e.yes() { "true" } else { "false" }),
+        _ if flags && n.is_some() => write!(out, "{}", n.unwrap()).unwrap(),
         _ => out.push('?'),
     }
 }
@@ -66,9 +69,17 @@ fn list(out: &mut String, b: &[u8], mut each: impl FnMut(&mut String, Elem)) {
     out.push(']');
 }
 
+/// By name. In some languages, such as Go, the fields of a map come in another order each time.
+fn sorted(b: &[u8]) -> Vec<Elem<'_>> {
+    let mut v: Vec<Elem> = elems(b).collect();
+    v.sort_by_key(|e| e.key);
+    v
+}
+
 fn doc(out: &mut String, b: &[u8], keep: Keep, depth: usize) {
     out.push('{');
-    for (i, e) in elems(b).enumerate() {
+    let all = if keep == Keep::Order { elems(b).collect() } else { sorted(b) };
+    for (i, e) in all.into_iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
@@ -78,7 +89,7 @@ fn doc(out: &mut String, b: &[u8], keep: Keep, depth: usize) {
             b"$expr" => Keep::Fields,
             b"$literal" => Keep::Names,
             // Inside of an expression, numbers are values.
-            k if keep == Keep::Flags && k.starts_with(b"$") => Keep::Fields,
+            k if matches!(keep, Keep::Flags | Keep::Order) && k.starts_with(b"$") => Keep::Fields,
             _ => keep,
         };
         value(out, &e, keep, depth);
@@ -97,10 +108,11 @@ fn pipeline(out: &mut String, b: &[u8], depth: usize) {
         out.push_str(": ");
         match (e.key, e.doc()) {
             (b"$match", _) => value(out, &e, Keep::Names, depth),
-            (b"$sort" | b"$project" | b"$unset", _) => value(out, &e, Keep::Flags, depth),
+            (b"$sort", _) => value(out, &e, Keep::Order, depth),
+            (b"$project" | b"$unset", _) => value(out, &e, Keep::Flags, depth),
             (b"$facet" | b"$lookup" | b"$unionWith" | b"$graphLookup" | b"$merge", Some(d)) => {
                 out.push('{');
-                for (i, x) in elems(d).enumerate() {
+                for (i, x) in sorted(d).into_iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
@@ -184,7 +196,7 @@ pub fn text(m: &Msg) -> String {
             for (k, name) in [("projection", "project"), ("sort", "sort")] {
                 if let Some(e) = m.get(k).filter(|e| e.val != empty) {
                     write!(out, ".{name}(").unwrap();
-                    value(&mut out, &e, Keep::Flags, 0);
+                    value(&mut out, &e, if k == "sort" { Keep::Order } else { Keep::Flags }, 0);
                     out.push(')');
                 }
             }
@@ -249,7 +261,7 @@ pub fn text(m: &Msg) -> String {
             out.push('.');
             key(&mut out, e.key);
             out.push('(');
-            let keep = if matches!(e.key, b"hint" | b"collation") { Keep::Flags } else { Keep::Names };
+            let keep = if matches!(e.key, b"hint" | b"collation") { Keep::Order } else { Keep::Names };
             value(&mut out, &e, keep, 0);
             out.push(')');
         }
@@ -549,10 +561,50 @@ pub fn directive(m: &Msg) -> Option<Directive> {
     }
 }
 
+/// A filter means the same with its conditions in another order. But not so for a document as a value.
+fn filter(d: &[u8], h: &mut blake3::Hasher, depth: usize) {
+    h.update(b"{");
+    for e in sorted(d) {
+        h.update(&(e.key.len() as u32).to_le_bytes()).update(e.key);
+        let operators = |d: &[u8]| elems(d).next().is_some() && elems(d).all(|e| e.key.starts_with(b"$"));
+        match (e.key, e.doc(), e.array()) {
+            (b"$and" | b"$or" | b"$nor", _, Some(a)) if depth < DEEP => {
+                for x in elems(a) {
+                    match x.doc() {
+                        Some(d) => filter(d, h, depth + 1),
+                        None => drop(h.update(x.raw)),
+                    }
+                }
+            }
+            (k, Some(d), _) if !k.starts_with(b"$") && operators(d) => {
+                for x in sorted(d) {
+                    h.update(x.raw);
+                }
+            }
+            _ => drop(h.update(e.raw)),
+        }
+        h.update(b";");
+    }
+    h.update(b"}");
+}
+
 /// Everything that decides about the result.
 pub fn canon(m: &Msg, h: &mut blake3::Hasher) {
+    let find = !matches!(m.command().key, b"aggregate");
     for e in elems(&m.body).filter(|e| !ASIDE.contains(&e.key)) {
-        h.update(e.raw);
+        match (e.key, e.doc(), e.array()) {
+            (b"filter" | b"query", Some(d), _) if find => filter(d, h, 0),
+            (b"pipeline", _, Some(p)) if !find => {
+                for stage in elems(p) {
+                    match stage.doc().and_then(|d| elems(d).next()).filter(|e| e.key == b"$match").and_then(|e| e.doc())
+                    {
+                        Some(d) => filter(d, h, 0),
+                        None => drop(h.update(stage.raw)),
+                    }
+                }
+            }
+            _ => drop(h.update(e.raw)),
+        }
     }
     for e in m.get("readConcern").and_then(|r| r.doc()).iter().flat_map(|d| elems(d)) {
         if e.key != b"afterClusterTime" {
@@ -665,6 +717,54 @@ mod tests {
         assert_eq!(of("find", r#"{"readConcern": {"level": "majority"}}"#).block, None);
         assert_eq!((of("ping", "{}").kind, of("dropDatabase", "{}").tables_unknown), (Kind::Other, true));
         assert_eq!(of("bulkWrite", r#"{"nsInfo": [{"ns": "x.Y"}, {"ns": "x.z"}]}"#).tables, ["x.y", "x.z"]);
+    }
+
+    #[test]
+    fn order_of_fields() {
+        // By hand: in `Value`, fields have no order.
+        let i = |k: &str, n: i32| Build::default().int(k, n).end();
+        let two = |a: &[u8], b: &[u8]| {
+            let raw = |d: &[u8]| d[4..d.len() - 1].to_vec();
+            Build::default().raw(&raw(a)).raw(&raw(b)).end()
+        };
+        let d = |k: &str, v: &[u8]| Build::default().doc(k, v).end();
+        let a = |k: &str, v: &[u8]| {
+            let list = d("0", v);
+            Build::default().raw(&[&[ARRAY][..], k.as_bytes(), b"\0", &list].concat()).end()
+        };
+        let of = |name: &str, more: Vec<u8>| {
+            let body = two(&Build::default().str(name, "a").str("$db", "d").end(), &more);
+            let m = Msg { body: body.into(), ..Default::default() };
+            let mut h = blake3::Hasher::new();
+            canon(&m, &mut h);
+            (text(&m), h.finalize())
+        };
+        let same = |n: &str, a: Vec<u8>, b: Vec<u8>| {
+            let (x, y) = (of(n, a), of(n, b));
+            (x.0 == y.0, x.1 == y.1)
+        };
+        let (x, y) = (i("x", 1), i("y", 2));
+        let (xy, yx) = (two(&x, &y), two(&y, &x));
+        assert_ne!(xy, yx);
+        let (lo, hi) = (i("$gt", 1), i("$lt", 2));
+        for (n, one, other) in [
+            ("find", d("filter", &xy), d("filter", &yx)),
+            ("find", d("filter", &d("x", &two(&lo, &hi))), d("filter", &d("x", &two(&hi, &lo)))),
+            ("count", d("query", &a("$or", &xy)), d("query", &a("$or", &yx))),
+            ("aggregate", a("pipeline", &d("$match", &xy)), a("pipeline", &d("$match", &yx))),
+        ] {
+            assert_eq!(same(n, one, other), (true, true), "{n}");
+        }
+        // A document as a value is something else then, and so is a sort order. Fields of a result are in this order.
+        for (n, one, other, pattern) in [
+            ("find", d("filter", &d("x", &xy)), d("filter", &d("x", &yx)), true),
+            ("find", d("filter", &xy), d("filter", &two(&i("x", 2), &i("y", 1))), true),
+            ("find", d("sort", &xy), d("sort", &yx), false),
+            ("aggregate", a("pipeline", &d("$sort", &xy)), a("pipeline", &d("$sort", &yx)), false),
+            ("aggregate", a("pipeline", &d("$group", &xy)), a("pipeline", &d("$group", &yx)), true),
+        ] {
+            assert_eq!(same(n, one, other), (pattern, false), "{n}");
+        }
     }
 
     #[test]

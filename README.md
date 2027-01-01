@@ -265,6 +265,7 @@ tests/integration/pgcache.py      # PostgreSQL: caching
 tests/integration/pgchanges.py    # PostgreSQL: following changes
 tests/integration/pgtopology.py   # PostgreSQL: three servers, failover, reading from replicas
 tests/integration/mongo.py one    # MongoDB: a single server; rs = replica set, sharded = sharded cluster
+tests/suites/mongo/run.sh URI DIRECT 1 # drivers for Node.js, Go and Java, through FunCache and past it
 tests/integration/mongotopology.py # failover, secondaries, several mongos
 tests/integration/logins.py mysql      # or percona, mariadb: every login method, with and without TLS on each side
 # Caching hints in frameworks, in Docker; the variables are explained in the file
