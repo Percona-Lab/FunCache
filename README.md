@@ -24,6 +24,8 @@ proxies share. If a node is lost, only its part of the results is. Rules and the
   which other queries are worth caching. With Prometheus metrics and a Grafana dashboard.
 - **Follows the primary and reads from replicas** with MySQL and MariaDB replication, Group Replication, Galera and PostgreSQL streaming replication, after
   setting nothing but a monitoring account. The lag of a replica counts as part of a result's age.
+- **Handles bad queries without a change in the application**: block a query pattern, limit how many of it run at once, or give it more or less time than
+  others. [Rules for queries](docs/query-rules.md), also for AI assistants.
 - **Serves many databases** with one set of proxies: a port, rules, optional quotas and usage figures for each server group,
   or for each user of a shared server.
 - **Protects the database** from single users or applications: limits for queries at the same time, database time and run time, which
@@ -64,6 +66,7 @@ all servers. Nodes can be added, removed and lost [while everything runs](docs/s
 | User | `funcache set user reports --ttl 10s` | Results for this user may be up to 10 s old. |
 | Table | `funcache set table shop.products --ttl 5m` | Data of this table may be up to 5 min old. |
 
+- A query rule can do more than caching: [block the query, or limit how many run and for how long](docs/query-rules.md).
 - A comment wins over a query rule, a query rule over the setting of the session, and that over user and table rules.
 - Table rules cache a query if **every** table in it has a rule. The shortest time counts.
 - With a user rule or a setting of the session, the table rules act as limits: the shorter time counts.

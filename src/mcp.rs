@@ -166,14 +166,22 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "set_query_rule",
-        title: "Cache a query pattern",
-        about: "Cache every query of a pattern, whatever its values. Fields that are not given stay as they are; null \
-                removes one. Get the id from report, list_queries or explain_query. A comment in the query counts more.",
-        changes: Some(false),
+        title: "Cache, block or limit a query pattern",
+        about: "For every query of a pattern, whatever its values, without a change in the application: cache it, refuse \
+                it, or limit how many run on the database at once and for how long. Fields that are not given stay as \
+                they are; null removes one. Get the id from report, list_queries or explain_query. A comment in the \
+                query counts more for caching. `blocked` breaks whatever needs the query: ask the user first, and \
+                prefer `database_running` if it may run now and then.",
+        changes: Some(true),
         args: r#""id":{"type":"string","pattern":"^[0-9a-f]{16}$"},
 @TTL,
 @MIN_TTL,
-"prefetch":{"type":["boolean","null"],"description":"Refresh popular results before they expire; the default comes from the configuration"}"#,
+"prefetch":{"type":["boolean","null"],"description":"Refresh popular results before they expire; the default comes from the configuration"},
+"blocked":{"type":["boolean","null"],"description":"true = do not run it, clients get an error"},
+"message":{"type":["string","null"],"description":"With blocked: what the error says, for example why and whom to ask"},
+"database_running":{"type":["integer","null"],"minimum":1,"description":"At most this many at the same time on the database, over all users and proxies. Others wait, also inside of transactions. Answers from the cache do not count"},
+"database_wait":{"type":["string","null"],"description":"How long they wait before they fail. Default 10s, 0s = as long as it takes"},
+"database_timeout":{"type":["string","null"],"description":"Longest run time of this query, for example 5m. Counts more than the limits of user, group, session and server, whether shorter or longer. 0s = no limit. MySQL: only for SELECT"}"#,
         required: &["id"],
     },
     Tool {
@@ -357,6 +365,11 @@ const DOCS: &[(&str, &str, &str)] = &[
         "server-groups",
         "Replicas, failover, server groups, users, limits, usage",
         include_str!("../docs/server-groups.md"),
+    ),
+    (
+        "query-rules",
+        "Rules for queries that cannot be changed: cache, block, limit how many run and for how long",
+        include_str!("../docs/query-rules.md"),
     ),
     (
         "invalidation",

@@ -7,6 +7,7 @@ use crate::cache::{Cmd, Ctx, Spec};
 use crate::config::{self, BackendTls};
 use crate::invalidate::Joined;
 use crate::net::{self, Peer, Sock};
+use crate::policy::RunLimit;
 use crate::topology::{Busy, Opened, Server, Topology};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -52,8 +53,8 @@ pub struct BackConn {
     pub caps: u32,
     pub user: String,
     pub server: Arc<Server>,
-    /// The longest run time that we have set for this session, in ms. 0 = what the client or the server has set.
-    pub limit_ms: u64,
+    /// The longest run time that we have set for this session. The default = what the client or the server has set.
+    pub limit: RunLimit,
     /// Does not report the current database. See `only_changes`.
     pub quiet: bool,
     /// When the server has read the privileges of the user.
@@ -255,7 +256,7 @@ impl Backend {
                 caps,
                 user: l.user,
                 server: s.clone(),
-                limit_ms: 0,
+                limit: RunLimit::default(),
                 quiet: false,
                 joined: Joined::default(),
                 pack: pack.map(|m| m.method(self.cfg.compression_level)),
@@ -282,7 +283,7 @@ impl Backend {
                 };
                 if let Ok(r) = r.await {
                     b.user = l.user;
-                    (b.limit_ms, b.quiet) = (0, false);
+                    (b.limit, b.quiet) = Default::default();
                     return Ok((b, r, true));
                 }
             }
@@ -365,35 +366,35 @@ impl BackConn {
         }
         Ok(())
     }
-    /// Let the server end queries that run longer than `ms`; 0 = as the client has it. If the client wants a shorter
-    /// time itself, that stays. Its own value is kept in a user variable, so this takes one round trip.
-    pub async fn limit_time(&mut self, ms: u64) -> Result<()> {
-        if ms == self.limit_ms {
+    /// Let the server end queries that run longer. The default = as the client has it. Its own value is kept in a user
+    /// variable, so this takes one round trip.
+    pub async fn limit_time(&mut self, limit: RunLimit) -> Result<()> {
+        if limit == self.limit {
             return Ok(());
         }
+        let RunLimit { ms, exact } = limit;
         let maria = self.server.info.load().as_ref().is_some_and(|i| i.version.contains("MariaDB"));
         // MySQL ends SELECT only, MariaDB all statements.
         let (var, max) = match maria {
             true => ("max_statement_time", format!("{}", ms as f64 / 1000.0)),
             false => ("max_execution_time", ms.to_string()),
         };
-        let shorter = |own: &str| match (ms, maria) {
+        let value = |own: &str| match (ms, maria) {
+            _ if exact => max.clone(),
             (0, true) => own.into(),
             (0, false) => format!("CAST({own} AS UNSIGNED)"),
             (_, true) => format!("IF({own}>0 AND {own}<{max},{own},{max})"),
             (_, false) => format!("CAST(IF({own}>0 AND {own}<{max},{own},{max}) AS UNSIGNED)"),
         };
-        let sql = match self.limit_ms {
-            0 => format!(
-                "SET @funcache_own_limit=@@SESSION.{var}, SESSION {var}={}",
-                shorter(&format!("@@SESSION.{var}"))
-            ),
-            _ => format!("SET SESSION {var}={}", shorter("@funcache_own_limit")),
+        let sql = if self.limit == RunLimit::default() {
+            format!("SET @funcache_own_limit=@@SESSION.{var}, SESSION {var}={}", value(&format!("@@SESSION.{var}")))
+        } else {
+            format!("SET SESSION {var}={}", value("@funcache_own_limit"))
         };
         let p = [&[3], sql.as_bytes()].concat();
         let x = exchange(&mut self.c, None, &frame(0, &p), Expect::Result, self.caps, Want::default()).await?;
         // Not tried again with this connection: for old servers without this setting.
-        self.limit_ms = ms;
+        self.limit = limit;
         if let Some(e) = x.error {
             static TOLD: AtomicBool = AtomicBool::new(false);
             if !TOLD.swap(true, Relaxed) {
@@ -413,7 +414,7 @@ pub async fn reset(b: &mut BackConn) -> Result<()> {
         tokio::time::timeout(t, exchange(&mut b.c, None, &frame(0, &[0x1f]), Expect::Result, b.caps, Want::default()))
             .await??;
     anyhow::ensure!(e.error.is_none(), "connection reset refused");
-    (b.limit_ms, b.quiet) = (0, false);
+    (b.limit, b.quiet) = Default::default();
     Ok(())
 }
 

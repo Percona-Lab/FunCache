@@ -7,6 +7,7 @@ use crate::app::App;
 use crate::cache::{Cmd, Spec};
 use crate::mysql::backend::{Backend, Exec};
 use crate::mysql::wire::Conn;
+use crate::policy::RunLimit;
 use crate::topology::{Opened, Server};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use aws_lc_rs::{digest, hmac, pbkdf2, rand};
@@ -18,8 +19,8 @@ pub struct Own {
     pub c: Conn,
     pub server: Arc<Server>,
     pub db: String,
-    /// statement_timeout in ms, as we have set it.
-    limit: u64,
+    /// statement_timeout, as we have set it.
+    limit: RunLimit,
     _open: Opened,
 }
 
@@ -62,7 +63,7 @@ pub async fn login(b: &Backend, s: &Arc<Server>, user: &str, pw: &str, db: &str,
     }
     let version = ready(&mut c).await?;
     super::session::note(s, &version);
-    Ok(Own { c, server: s.clone(), db: db.into(), limit: 0, _open: Opened::new(s) })
+    Ok(Own { c, server: s.clone(), db: db.into(), limit: RunLimit::default(), _open: Opened::new(s) })
 }
 
 /// To ask about the server as a whole: any database will do.
@@ -126,7 +127,7 @@ async fn scram(c: &mut Conn, pw: &str) -> Result<()> {
 }
 
 /// Run a query again with the prefetch account. None = there is none, or it can't do this one.
-pub async fn refresh(app: &App, spec: &Spec, cmd: &Cmd, max: usize, limit: u64) -> Result<Option<Exec>> {
+pub async fn refresh(app: &App, spec: &Spec, cmd: &Cmd, max: usize, limit: RunLimit) -> Result<Option<Exec>> {
     let (Some(user), Some(pw), true) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password, spec.ctx.replayable) else {
         return Ok(None);
     };
@@ -144,10 +145,10 @@ pub async fn refresh(app: &App, spec: &Spec, cmd: &Cmd, max: usize, limit: u64) 
     };
     if state != spec.ctx.id {
         replay(&mut own.c, spec, state == 0).await?;
-        own.limit = 0;
+        own.limit = RunLimit::default();
     }
     if own.limit != limit {
-        rows(&mut own.c, &format!("set statement_timeout = {limit}")).await?;
+        rows(&mut own.c, &format!("set statement_timeout = {}", limit.ms)).await?;
         own.limit = limit;
     }
     let x = rerun(&mut own.c, cmd, max).await?;

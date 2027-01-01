@@ -87,19 +87,67 @@ pub struct TableRule {
     pub hard: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRule {
-    #[serde(with = "dur")]
+    /// Results may be up to this old. 0 = never cache. Without it, the rule says nothing about caching.
+    #[serde(default, with = "dur", skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u64>,
     /// Up to this age, results may be used although the data has changed.
     #[serde(default, with = "dur", skip_serializing_if = "Option::is_none")]
     pub min_ttl: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefetch: Option<bool>,
+    /// Do not run it: every client gets an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+    /// What the error says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Database: at the same time, over all users and proxies. The next ones wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_running: Option<u64>,
+    /// How long they wait before they fail. 0 = as long as it takes.
+    #[serde(default, with = "dur", skip_serializing_if = "Option::is_none")]
+    pub database_wait: Option<u64>,
+    /// Longest run time, shorter or longer than the limits of the user, the session and the server. 0 = no limit.
+    #[serde(default, with = "dur", skip_serializing_if = "Option::is_none")]
+    pub database_timeout: Option<u64>,
     /// Free text, for example the query itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+impl QueryRule {
+    /// Does it say anything?
+    pub fn any(&self) -> bool {
+        *self != QueryRule { note: self.note.clone(), ..Default::default() }
+    }
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.message.as_ref().is_none_or(|m| m.len() <= 300), "message: at most 300 bytes");
+        anyhow::ensure!(self.message.is_none() || self.blocked, "a message needs blocked = true");
+        anyhow::ensure!(
+            self.database_running.is_none_or(|n| (1..=1_000_000).contains(&n)),
+            "database_running: 1 to 1000000. To stop the query altogether, use blocked"
+        );
+        anyhow::ensure!(
+            self.database_wait.is_none() || self.database_running.is_some(),
+            "database_wait needs database_running"
+        );
+        Ok(())
+    }
+}
+
+/// How long the server may run a query, in ms; 0 = no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RunLimit {
+    pub ms: u64,
+    /// Also if the client or the server has set a shorter one. Otherwise the shorter one counts.
+    pub exact: bool,
+}
+impl RunLimit {
+    pub fn at_most(ms: u64) -> Self {
+        RunLimit { ms, exact: false }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -153,10 +201,11 @@ pub enum No {
     SessionState,
     RulesUnknown,
     SessionOff,
+    Blocked,
 }
 
 impl No {
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 21;
     pub const ALL: [No; No::COUNT] = [
         No::Block(Block::NotSelect),
         No::Block(Block::MultiStatement),
@@ -178,6 +227,7 @@ impl No {
         No::SessionState,
         No::RulesUnknown,
         No::SessionOff,
+        No::Blocked,
     ];
     /// Position in `ALL`.
     pub fn index(self) -> usize {
@@ -283,6 +333,15 @@ impl Policy {
         t.get(full).or(wild).or_else(|| t.get("*"))
     }
 
+    /// The rule for a pattern.
+    pub fn query(&self, d: &Digest) -> Option<&QueryRule> {
+        let q = &self.rules.queries;
+        if q.is_empty() { None } else { q.get(&d.id_text) }
+    }
+    pub fn blocked(&self, d: &Digest) -> bool {
+        self.query(d).is_some_and(|q| q.blocked)
+    }
+
     /// Does it matter for the rules which of these tables is meant?
     pub fn differ(&self, names: &[String]) -> bool {
         names.iter().any(|t| self.table_rule(t).is_some()) && names.iter().any(|t| self.table_rule(t).is_none())
@@ -301,6 +360,9 @@ impl Policy {
     /// The specific sources name one query, so they may allow more than the broad ones; `hard` table limits apply to
     /// all. A session can turn off everything but comments.
     pub fn decide(&self, user: &str, reads: &Reads, d: &Digest, hints: Hints) -> Result<Grant, No> {
+        if self.blocked(d) {
+            return Err(No::Blocked);
+        }
         if let Some(b) = d.shape.block {
             return Err(No::Block(b));
         }
@@ -310,16 +372,15 @@ impl Policy {
         let ur = self.rules.users.get(user);
         let Hints { comment: dir, session } = self.hints(user, hints);
         let own = session.and_then(|s| s.ttl_ms);
-        let qr = self.rules.queries.get(&d.id_text);
+        let qr = self.query(d);
         let explicit = match (dir.and_then(|d| d.ttl_ms), qr) {
             (Some(0), _) => return Err(No::CommentOff),
             (Some(t), _) => Some((t, Source::Comment)),
             (None, _) if own == Some(0) => return Err(No::SessionOff),
-            (None, Some(q)) => match q.ttl.unwrap_or(0) {
-                0 => return Err(No::RuleOff),
-                t => Some((t, Source::Query)),
+            (None, q) => match q.and_then(|q| q.ttl) {
+                Some(0) => return Err(No::RuleOff),
+                t => t.map(|t| (t, Source::Query)),
             },
-            (None, None) => None,
         };
         if own.is_none() && explicit.is_none_or(|e| e.1 != Source::Comment) && ur.is_some_and(|u| u.ttl == Some(0)) {
             return Err(No::RuleOff);
@@ -386,8 +447,7 @@ impl Policy {
     pub fn mins(&self, user: &str, d: &Digest, reads: &Reads, hints: Hints, default: u64) -> Mins {
         let ur = self.rules.users.get(user);
         let Hints { comment: dir, session } = self.hints(user, hints);
-        let explicit =
-            dir.and_then(|d| d.min_ttl_ms).or_else(|| self.rules.queries.get(&d.id_text).and_then(|q| q.min_ttl));
+        let explicit = dir.and_then(|d| d.min_ttl_ms).or_else(|| self.query(d).and_then(|q| q.min_ttl));
         let base = explicit.or(session.and_then(|s| s.min_ttl_ms)).or(ur.and_then(|u| u.min_ttl)).unwrap_or(default);
         let one = |t: &String| match (explicit, self.table_rule(t)) {
             (Some(e), Some(TableRule { min_ttl: Some(m), hard: true, .. })) => e.min(*m),
@@ -460,6 +520,9 @@ impl Change {
                     n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()),
                     "a query id has 16 hex digits"
                 );
+                if let Change::Query(_, Some(q)) = &self {
+                    q.check()?;
+                }
             }
             Change::Quota(n, q) => {
                 anyhow::ensure!(n.as_deref() != Some(""), "empty user name");
@@ -512,6 +575,34 @@ mod tests {
     }
     use crate::{sql, stats::Digest};
 
+    #[test]
+    fn rules_that_only_limit() {
+        let id = |q: &str| Digest::new(q.as_bytes(), &sql::scan(q.as_bytes(), false)).id_text.clone();
+        let (q, w) = ("select a from t where id=1", "delete from t where id=1");
+        let mut p = policy(&format!(
+            "tables = {{ 'shop.t' = {{ ttl = '5s' }} }}\n\
+             queries = {{ '{}' = {{ database_running = 2, database_timeout = '5m' }}, '{}' = {{ blocked = true }} }}",
+            id(q),
+            id(w)
+        ));
+        let decide = |p: &Policy, q: &str| {
+            let sc = sql::scan(q.as_bytes(), false);
+            let d = Digest::new(q.as_bytes(), &sc);
+            let h = Hints { comment: sc.directive, session: None };
+            p.decide("u", &Reads::new(&d, "Shop"), &d, h).map(|g| (g.ttl_ms, g.source))
+        };
+        // Such a rule says nothing about caching: that is left to the others.
+        assert_eq!(decide(&p, q), Ok((5_000, Source::Table)));
+        assert_eq!(decide(&p, w), Err(No::Blocked));
+        p.rules.queries.get_mut(&id(q)).unwrap().blocked = true;
+        assert_eq!(decide(&p, "/* sqlcache: ttl=9s */ select a from t where id=7"), Err(No::Blocked));
+        let bad = |t: &str| Change::Query(id(q), Some(toml::from_str(t).unwrap())).check(false).is_err();
+        assert!(bad("database_running = 0") && bad("database_wait = '1s'") && bad("message = 'x'"));
+        assert!(!bad("blocked = true\nmessage = 'x'\ndatabase_running = 1\ndatabase_wait = '0s'"));
+        let empty: QueryRule = toml::from_str("note = 'x'").unwrap();
+        assert!(!empty.any());
+    }
+
     fn policy(t: &str) -> Policy {
         Policy { rules: toml::from_str(t).unwrap(), ..Default::default() }
     }
@@ -546,6 +637,26 @@ mod tests {
         assert_eq!(ask(&p, "app", "select * from items for update"), Err(No::Block(Block::LockingRead)));
     }
 
+    /// What docs/query-rules.md says about ids.
+    #[test]
+    fn same_id() {
+        let id = |q: &str| Digest::new(q.as_bytes(), &sql::scan(q.as_bytes(), false)).id_text.clone();
+        let a = id("select * from items where id = 7");
+        for q in [
+            "SELECT * FROM items WHERE id = 8",
+            "/* sqlcache: ttl=5s */ select *\n  from items where id=7 -- x",
+            "select * from items where id = 'x'",
+        ] {
+            assert_eq!(id(q), a, "{q}");
+        }
+        for q in [
+            "select a from items where id = 7",
+            "select * from Items2 where id = 7",
+            "select * from items where id > 7",
+        ] {
+            assert_ne!(id(q), a, "{q}");
+        }
+    }
     #[test]
     fn hints_of_a_session() {
         let q = "select a from items where id=7";

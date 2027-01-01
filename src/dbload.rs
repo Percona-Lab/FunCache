@@ -18,6 +18,8 @@ const WAIT_MS: u64 = 10_000;
 
 /// In what the proxies tell each other, before the name of a user: running queries, not connections.
 pub const DEMAND: char = '\u{1}';
+/// The same before the id of a query pattern.
+pub const PATTERN: char = '\u{2}';
 
 /// Queries that may run at the same time. Others stand in line; the first in the line is the next.
 #[derive(Default)]
@@ -90,6 +92,43 @@ impl Slots {
         l.running = all;
         Some(Slot(self.clone()))
     }
+    /// Wait for a slot; the time that it took. None = not before `until`.
+    async fn turn(self: &Arc<Self>, until: Option<Instant>) -> Option<(Slot, Duration)> {
+        let rx = match self.enter(false) {
+            Ok(s) => return Some((s, Duration::ZERO)),
+            Err(rx) => rx,
+        };
+        let start = Instant::now();
+        let got = match until {
+            Some(u) => tokio::time::timeout_at(u.into(), rx).await.ok(),
+            None => Some(rx.await),
+        };
+        let Some(Ok(s)) = got else {
+            self.line.lock().waiting.retain(|w| !w.is_closed());
+            return None;
+        };
+        Some((s, start.elapsed()))
+    }
+    /// For one pattern of queries. Inside of a transaction it has to wait too, as some applications do everything in one.
+    /// Others may need what this one has locked, so there always is an end.
+    pub async fn turn_of_pattern(
+        self: &Arc<Self>,
+        since: Instant,
+        wait: Option<u64>,
+        open: bool,
+    ) -> Result<(Slot, Duration), Late> {
+        let ms = wait.unwrap_or(WAIT_MS);
+        let ms = if ms == 0 && open { WAIT_MS } else { ms };
+        let until = (ms > 0).then(|| since + Duration::from_millis(ms));
+        self.turn(until).await.ok_or_else(|| {
+            let t = duration(since.elapsed().as_millis() as u64);
+            Late(format!("no turn after {t}, limit of {} at the same time", self.max.load(Relaxed)))
+        })
+    }
+    /// For a refresh: only if there is room.
+    pub fn turn_if_free(self: &Arc<Self>) -> Option<Slot> {
+        self.enter_if_free()
+    }
     /// Let in as many as there is room for.
     fn wake(self: &Arc<Self>) {
         loop {
@@ -104,7 +143,7 @@ impl Slots {
             next.map(|n| n.send(Slot(self.clone())));
         }
     }
-    fn set(self: &Arc<Self>, max: u64) {
+    pub fn set(self: &Arc<Self>, max: u64) {
         self.max.store(max, Relaxed);
         self.wake();
     }
@@ -120,12 +159,11 @@ impl Slots {
         l.told = std::mem::replace(&mut l.peak, now);
         l.told
     }
-    /// What the other proxies said. `user` is empty for the whole group.
-    pub fn set_elsewhere(self: &Arc<Self>, me: &str, all: &[(String, HashMap<String, u64>)], user: &str) {
+    /// What the other proxies said. `key`: `DEMAND` and the user, or nothing for the whole group; `PATTERN` and the id.
+    pub fn set_elsewhere(self: &Arc<Self>, me: &str, all: &[(String, HashMap<String, u64>)], key: &str) {
         if self.on() {
-            let key = format!("{DEMAND}{user}");
             let one =
-                |(p, n): &(String, HashMap<String, u64>)| Some((*n.get(&key).filter(|n| **n > 0)?, p.as_str() < me));
+                |(p, n): &(String, HashMap<String, u64>)| Some((*n.get(key).filter(|n| **n > 0)?, p.as_str() < me));
             self.line.lock().others = all.iter().filter_map(one).collect();
             self.wake();
         }
@@ -235,23 +273,12 @@ impl DbLimits {
             }
             h.time = Some(guess);
             if self.slots.on() {
-                h.slot = match self.slots.enter(false) {
-                    Ok(s) => Some(s),
-                    Err(rx) => {
-                        let start = Instant::now();
-                        let got = match until {
-                            Some(u) => tokio::time::timeout_at(u.into(), rx).await.ok(),
-                            None => Some(rx.await),
-                        };
-                        let Some(Ok(s)) = got else {
-                            self.slots.line.lock().waiting.retain(|w| !w.is_closed());
-                            let n = q.database_running.unwrap_or(0);
-                            return Err(late(format!("{n} database queries at the same time")));
-                        };
-                        w.time += start.elapsed();
-                        Some(s)
-                    }
+                let Some((s, t)) = self.slots.turn(until).await else {
+                    let n = q.database_running.unwrap_or(0);
+                    return Err(late(format!("{n} database queries at the same time")));
                 };
+                w.time += t;
+                h.slot = Some(s);
             }
         }
         h.start = Some(Instant::now());
@@ -364,7 +391,7 @@ mod tests {
         }
         assert_eq!([0, 1].map(|i| part(1, &[5, 5], i)), [1, 1]);
         l.slots.max.store(10, Relaxed);
-        l.slots.set_elsewhere("me", &[("a".into(), [(DEMAND.to_string() + "u", 90)].into())], "u");
+        l.slots.set_elsewhere("me", &[("a".into(), [(DEMAND.to_string() + "u", 90)].into())], "\u{1}u");
         let _a = enter(&l).await.unwrap();
         let l2 = l.clone();
         let b = tokio::spawn(async move { enter(&l2).await.is_ok() });

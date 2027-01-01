@@ -309,7 +309,11 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
         notes.push("What the session has set has nothing that can be understood. Example: ttl=30s");
     }
     let min = |t: Option<u64>| t.is_some_and(|t| t > 0);
-    let q_min = policy.rules.queries.get(&d.id_text).and_then(|q| q.min_ttl);
+    let rule = policy.query(&d);
+    if let Some(r) = rule {
+        v["rule"] = json!(r);
+    }
+    let q_min = rule.and_then(|q| q.min_ttl);
     if !a.changes.on && (min(sc.directive.or(hints.session).and_then(|d| d.min_ttl_ms)) || min(q_min)) {
         notes
             .push("min_ttl has no effect: this server group does not follow changes in the database ([invalidation]).");
@@ -769,10 +773,16 @@ struct Report {
     /// Server time that a cache could have saved with a 10 s TTL, roughly.
     could_save_ms: f64,
     rule: Option<Value>,
+    /// On the database now, with this proxy, if the rule limits it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    running: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<u64>,
 }
 
 fn row_report(r: Row, a: &App) -> Report {
     let c = &r.c;
+    let now = u64::from_str_radix(&r.id, 16).ok().and_then(|id| a.patterns.get(&id).map(|s| s.now()));
     let avg_ms = if c.backend_calls == 0 { 0.0 } else { c.backend_us as f64 / c.backend_calls as f64 / 1000.0 };
     Report {
         hit_pct: pct(c.hits(), c.calls),
@@ -782,6 +792,8 @@ fn row_report(r: Row, a: &App) -> Report {
         outdated_pct: std::array::from_fn(|i| (c.checked[i] > 0).then(|| pct(c.outdated[i], c.checked[i]))),
         could_save_ms: (c.backend_us as f64 / 1000.0 * pct(c.would_hit[1], c.sampled) / 100.0).round(),
         rule: a.policy.load().rules.queries.get(&r.id).and_then(|q| serde_json::to_value(q).ok()),
+        running: now.map(|n| n.0),
+        waiting: now.map(|n| n.1),
         row: r,
     }
 }
@@ -876,7 +888,9 @@ async fn patch_table(One(a): One, Path(n): Path<String>, Json(new): Fields) -> O
 async fn patch_query(One(a): One, Path(n): Path<String>, Json(new): Fields) -> Out {
     let old = a.policy.load().rules.queries.get(&n).cloned();
     let note = note_for(&a, &n);
-    merge(&a, old, new, |r: QueryRule| Change::Query(n, Some(QueryRule { note: r.note.or(note), ..r }))).await
+    may_block(&note, new.get("blocked") == Some(&Value::Bool(true)))?;
+    let all = |r: QueryRule| Some(QueryRule { note: r.note.clone().or(note), ..r }).filter(|r| r.any());
+    merge(&a, old, new, |r| Change::Query(n, all(r))).await
 }
 
 /// Change what is given. null = as configured.
@@ -911,8 +925,34 @@ fn note_for(a: &App, id: &str) -> Option<String> {
     let i = u64::from_str_radix(id, 16).ok()?;
     a.reg.digests.get(&i).map(|d| d.text.chars().take(200).collect())
 }
+/// Without these, a session cannot work, or a transaction not end.
+fn may_block(text: &Option<String>, blocked: bool) -> Result<(), Fail> {
+    const NEEDED: [&str; 14] = [
+        "begin",
+        "start",
+        "commit",
+        "rollback",
+        "abort",
+        "end",
+        "savepoint",
+        "release",
+        "set",
+        "reset",
+        "use",
+        "discard",
+        "deallocate",
+        "close",
+    ];
+    let first = text.as_ref().and_then(|t| t.split(|c: char| !c.is_ascii_alphabetic()).next()).unwrap_or("");
+    if blocked && NEEDED.iter().any(|n| first.eq_ignore_ascii_case(n)) {
+        let why = format!("{first} controls sessions or transactions, which would not work any more without it");
+        return Err(Fail(StatusCode::BAD_REQUEST, why));
+    }
+    Ok(())
+}
 async fn put_query(One(a): One, Path(n): Path<String>, Json(mut r): Json<QueryRule>) -> Out {
     r.note = r.note.or_else(|| note_for(&a, &n));
+    may_block(&r.note, r.blocked)?;
     change(&a, Change::Query(n, Some(r))).await
 }
 async fn del_query(One(a): One, Path(n): Path<String>) -> Out {

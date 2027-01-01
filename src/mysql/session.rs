@@ -8,8 +8,8 @@ use crate::app::{App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, exact};
 use crate::limiter::Work;
 use crate::net::{Peer, Sock, proxy_header};
-use crate::policy::{No, qualify};
-use crate::query::{self, Core, Fault, Member, Placed, Protocol, enter_database, first16};
+use crate::policy::{No, RunLimit, qualify};
+use crate::query::{self, Core, Fault, Member, Placed, Protocol, Refusal, enter_database, first16};
 use crate::sql::{self, Block, Boundary, Directive, Effect, Kind, SetVar};
 use crate::stats::{Client, Digest, Doing, inc, now_ms};
 use crate::tenants::Refused;
@@ -452,7 +452,7 @@ impl Session {
                     }
                     if let Some(behind) = self.q.behind_ms().filter(|_| job.spec.ctx.id == self.q.ctx && idle) {
                         // On error the connection is in an unknown state, so the session ends.
-                        self.back.limit_time(self.q.app.db_timeout(&self.q.seat.0)).await?;
+                        self.back.limit_time(self.q.app.db_timeout(&self.q.seat.0, Some(&job.spec.digest))).await?;
                         let mut x = rerun(&mut self.back, &job.spec, &job.cmd, self.q.app.cfg.cache.max_result.0 as usize).await?;
                         x.behind_ms = behind;
                         let _ = job.reply.send(x);
@@ -571,7 +571,7 @@ impl Session {
                             .any(|v| v.name.contains("max_execution_time") || v.name.contains("max_statement_time"))
                     {
                         // Set ours again before the next query.
-                        (self.back.limit_ms, self.back.quiet) = (0, false);
+                        (self.back.limit, self.back.quiet) = Default::default();
                     }
                     for v in vars {
                         self.q.opaque |= unsafe_charset_name(&v.sql);
@@ -649,7 +649,7 @@ impl Session {
 
     /// After a reset of the session or another login.
     fn clear_state(&mut self) {
-        (self.back.limit_ms, self.back.quiet) = (0, false);
+        (self.back.limit, self.back.quiet) = Default::default();
         self.set_log.clear();
         self.stmts.clear();
         self.q.clear();
@@ -755,6 +755,9 @@ impl Session {
             sc.canon(&mut h, &q);
             let key = first16(h);
             return query::select(self, &f, key, &d, sc.directive, Cmd::Query(p.slice(1..))).await;
+        }
+        if query::blocked(self, &f, &d).await? {
+            return Ok(());
         }
         self.q.count(&d, Err(No::Block(d.shape.block.unwrap_or(Block::NotSelect))));
         let fx = sql::effects(&q, &sc);
@@ -901,6 +904,9 @@ impl Session {
             return query::select(self, &f, first16(h), &d, dir, Cmd::Stmt { sql, exec }).await;
         }
         let fx = st.effects.clone();
+        if query::blocked(self, &f, &d).await? {
+            return Ok(());
+        }
         self.q.count(&d, Err(No::Block(d.shape.block.unwrap_or(Block::NotSelect))));
         self.write(&f, Some(d), fx, false).await
     }
@@ -934,13 +940,13 @@ impl Protocol for Session {
     }
     fn fault(&self, x: &Exec) -> Option<Fault> {
         x.error.map(|e| match e {
-            3024 | 1969 if self.back.limit_ms > 0 => Fault::TimeLimit,
+            3024 | 1969 if self.back.limit.ms > 0 => Fault::TimeLimit,
             1317 | 3024 | 1969 | 1927 => Fault::Interrupted,
             _ => Fault::Other,
         })
     }
-    async fn limit_time(&mut self, ms: u64) -> Result<()> {
-        self.back.limit_time(ms).await
+    async fn limit_time(&mut self, limit: RunLimit) -> Result<()> {
+        self.back.limit_time(limit).await
     }
     async fn only_changes(&mut self) -> Result<()> {
         self.back.only_changes().await
@@ -957,7 +963,8 @@ impl Protocol for Session {
     async fn send_entry(&mut self, e: &Entry) -> Result<()> {
         Ok(self.client.send(&e.wire_for(self.status)).await?)
     }
-    async fn refuse(&mut self, f: &Bytes, why: &str) -> Result<()> {
-        Ok(self.client.send(&error(f[3].wrapping_add(1), 1226, "42000", why)).await?)
+    async fn refuse(&mut self, f: &Bytes, no: Refusal, why: &str) -> Result<()> {
+        let code = if let Refusal::Blocked = no { 1148 } else { 1226 };
+        Ok(self.client.send(&error(f[3].wrapping_add(1), code, "42000", why)).await?)
     }
 }

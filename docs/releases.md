@@ -41,12 +41,22 @@ Since December 31, 2026 shared results are in the memory of [cache nodes](shared
 Everything, as this is the first release. In short:
 
 * **Caching** by a comment in the query, by query pattern, user or table: [choosing what to cache](../README.md#choosing-what-to-cache).
+* **Rules for query patterns that hurt the server,** without a change to the application: refuse them, limit how many run at once, or give them their own time limit, longer or shorter than the default:
+  `funcache set query ID --blocked true`, `--database-running 2`, `--database-timeout 10m`. Nothing is limited by default: [query rules](query-rules.md).
 * **Results that end when their data changes:** `[invalidation]`, off by default: [following changes](invalidation.md).
 * **Several servers:** failover, reading from replicas, limits for groups and users: [server groups](server-groups.md).
 * **Shared results** on [cache nodes](shared-cache.md).
 * **Copies of the real load** for another server: `[mirror]`, off by default: [mirroring](mirroring.md).
 * **PostgreSQL**, experimental: `protocol = "postgresql"`: [what works](postgresql.md).
 * **To see whether it helps:** `funcache report`, [metrics and a dashboard](monitoring.md), an [MCP server and skills](mcp.md).
+
+### Changed
+
+* `funcache set query ID` changes only what you name; the rest of the rule stays. To take one setting back: `--min-ttl default`.
+
+### Fixed
+
+* **Large caches:** while a cache of many GB filled up, or millions of results expired at once, single queries could wait up to 0.3 s. Expired results are now removed by a thread of their own, in small steps.
 
 ### Known problems
 

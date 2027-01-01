@@ -221,7 +221,7 @@ impl Tenants {
             let n = others.iter().filter_map(|(_, n)| n.get(&t.name)).sum();
             t.elsewhere.store(n, Relaxed);
             t.peak.see(n + t.open.load(Relaxed));
-            t.db.slots.set_elsewhere(me, others, &t.name);
+            t.db.slots.set_elsewhere(me, others, &format!("{DEMAND}{}", t.name));
         }
     }
 

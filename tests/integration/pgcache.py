@@ -588,6 +588,34 @@ def limits(X):
         eq(r[0], "53400"); eq(slow(o2, "select 1")[0], "ok"); eq(o2.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
 
 
+@test
+def rules_for_bad_queries(X):
+    B = Proxy("badq", '[user_quotas.app]\ndatabase_timeout = "200ms"\n')
+    def pid(q): return B.http("POST", "/v1/explain", {"sql": q, "user": "app", "database": "shop"})["id"]
+    def rule(q, **r): i = pid(q); B.http("PATCH", "/v1/rules/queries/" + i, r); return i
+    def fails(c, q, p=None, **k):
+        try: c.execute(q, p, **k).fetchall(); return None
+        except psycopg.Error as e: return e.sqlstate
+    with B.connect() as c, B.connect("other") as o, B.connect("other") as o2:
+        v = "badq_t"; c.execute(f"drop table if exists {v}"); c.execute(f"create table {v} (id int primary key, a int)"); c.execute(f"insert into {v} select g, 0 from generate_series(1, 5) g"); c.execute(f"grant select on {v} to public")
+        w = f"update {v} set a = 1 where id = "; i = rule(w + "1", blocked=True, message="ask the DBA")
+        for prepare in (False, True): eq(fails(c, w + "%s", [2], prepare=prepare), "42501")
+        eq(fails(c, w + "1"), "42501"); eq(one(c, "select 1"), 1)
+        # An error ends the transaction, also this one: nothing of it stays.
+        T = psycopg.pq.TransactionStatus
+        c.execute("begin"); c.execute(f"update {v} set a = 7 where id = 3 and a = 0"); eq(fails(c, w + "1"), "42501"); eq(c.info.transaction_status, T.INERROR)
+        eq(fails(c, "select 1"), "25P02"); c.execute("commit"); eq(one(c, f"select sum(a)::int from {v}"), 0)
+        c.execute("begin"); c.execute("savepoint s"); eq(fails(c, w + "1"), "42501"); c.execute("rollback to s"); c.execute(f"update {v} set a = 7 where id = 3 and a = 0"); c.execute("commit"); eq(one(c, f"select sum(a)::int from {v}"), 7)
+        # Results in the cache are refused, too.
+        h = f"/* sqlcache: ttl=60s */ select a from {v} where id = "; eq(one(c, h + "3"), 7); j = rule(h + "3", blocked=True); eq(fails(c, h + "3"), "42501")
+        B.http("DELETE", "/v1/rules/queries/" + j); eq(one(c, h + "3"), 7)
+        # More time than the user has, and than the session wants.
+        s = f"select pg_sleep(0.4) from {v} where id = 1"; eq(fails(c, s), "57014"); rule(s, database_timeout="5s"); eq(fails(c, s), None)
+        c.execute("set statement_timeout = '100ms'"); eq(fails(c, s), None); eq(fails(c, "select pg_sleep(0.3)"), "57014"); eq(one(c, "show statement_timeout"), "100ms")
+        rule(s, database_timeout=None, database_running=1, database_wait="100ms")
+        t = threading.Thread(target=fails, args=(o, s)); t.start(); time.sleep(0.15); eq(fails(o2, s), "53400"); eq(one(o2, "select 1"), 1); t.join(); eq(fails(o2, s), None)
+
+
 def why(X, q):
     """Why the last run of this query was not answered from the cache."""
     return [(x["not_cached"], x["hit_local"], x["calls"], x["tables"]) for x in X.http("GET", "/v1/queries?limit=500") if x["text"].startswith(q)]
@@ -603,7 +631,7 @@ def main():
         print(f"{'ok    ' if not e else 'FAILED'} {t.__name__} {time.time() - t0:.1f} s" + (f"\n{e}" if e else ""), flush=True)
         return e
     # Those that measure times, or disturb others, are alone.
-    timed = {"rules_while_others_change_tables", "shared_tier", "same_query_at_the_same_time", "refreshes_by_idle_sessions", "refreshes_with_an_account", "limits"}
+    timed = {"rules_while_others_change_tables", "shared_tier", "same_query_at_the_same_time", "refreshes_by_idle_sessions", "refreshes_with_an_account", "limits", "rules_for_bad_queries"}
     with ThreadPoolExecutor(4) as x: r = list(x.map(run, [t for t in chosen if t.__name__ not in timed]))
     r += [run(t) for t in chosen if t.__name__ in timed]
     for p in procs:

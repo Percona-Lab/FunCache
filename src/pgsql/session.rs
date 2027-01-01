@@ -18,8 +18,8 @@ use crate::mysql::backend::{Exec, ServerInfo, Want};
 use crate::mysql::session::Port;
 use crate::mysql::wire::Conn;
 use crate::net::{Peer, Sock};
-use crate::policy::{InTransaction, No};
-use crate::query::{self, Core, Fault, Member, Placed, Protocol, enter_database, first16};
+use crate::policy::{InTransaction, No, RunLimit};
+use crate::query::{self, Core, Fault, Member, Placed, Protocol, Refusal, enter_database, first16};
 use crate::sql::{Block, Directive, Kind, Scan, session_directive, session_value};
 use crate::stats::{Client, Digest, Doing, add, inc, now_ms};
 use crate::tenants::Refused;
@@ -442,7 +442,7 @@ impl Session {
                             self.q.handle.idle_since.store(0, Relaxed);
                             if let Some(behind) = self.q.behind_ms().filter(|_| job.spec.ctx.id == self.q.ctx && idle) {
                                 self.calm = false;
-                                self.limit_time(self.q.app.db_timeout(&self.q.seat.0)).await?;
+                                self.limit_time(self.q.app.db_timeout(&self.q.seat.0, Some(&job.spec.digest))).await?;
                                 // A simple query makes the server forget the unnamed statement.
                                 if let (Cmd::Query(_), Some(s)) = (&job.cmd, self.stmts.get_mut(&b""[..])) {
                                     s.sent = false;
@@ -696,7 +696,7 @@ impl Session {
         }
         d.shape.functions.iter().all(|n| flags(n).unwrap_or(0) & ANYTHING == 0)
             || directive.is_some_and(|d| d.ttl_ms.is_some_and(|t| t > 0))
-            || self.q.policy.rules.queries.contains_key(&d.id_text)
+            || self.q.policy.query(d).is_some_and(|q| q.ttl.is_some())
     }
 
     fn scan(&self, q: &[u8]) -> (Scan, Arc<Digest>) {
@@ -940,6 +940,11 @@ impl Session {
     /// Anything that is not cached because of what it is. false = the session has ended.
     async fn general(&mut self, f: Bytes, mut items: Vec<Item>, new: Vec<(Bytes, Stmt)>, begins: bool) -> Result<bool> {
         let last = items.iter().rev().find_map(|i| i.digest.clone());
+        let bad = items.iter().filter_map(|i| i.digest.as_ref()).find(|d| self.q.policy.blocked(d)).cloned();
+        if let Some(d) = bad {
+            query::blocked(self, &f, &d).await?;
+            return Ok(true);
+        }
         for d in items.iter().filter_map(|i| i.digest.as_ref()) {
             let why = d.shape.block.map_or(No::Nondeterministic, No::Block);
             self.q.count(d, Err(why));
@@ -1431,8 +1436,8 @@ impl Protocol for Session {
             }
         })
     }
-    async fn limit_time(&mut self, ms: u64) -> Result<()> {
-        if self.state == b'E' || ms == 0 && self.limit.now == self.limit.own {
+    async fn limit_time(&mut self, RunLimit { ms, exact }: RunLimit) -> Result<()> {
+        if self.state == b'E' || ms == 0 && !exact && self.limit.now == self.limit.own {
             return Ok(());
         }
         if self.limit.own.is_none() {
@@ -1442,7 +1447,7 @@ impl Protocol for Session {
             self.limit = Limit { own: Some(own), now: Some(own) };
         }
         let own = self.limit.own.unwrap_or(0);
-        let want = if ms == 0 || own > 0 && own < ms { own } else { ms };
+        let want = if !exact && (ms == 0 || own > 0 && own < ms) { own } else { ms };
         if self.limit.now != Some(want) {
             if let Err(e) = ask(&mut self.back, &format!("set statement_timeout = {want}")).await? {
                 tracing::debug!("setting statement_timeout: {e}");
@@ -1477,9 +1482,18 @@ impl Protocol for Session {
     async fn send_entry(&mut self, e: &Entry) -> Result<()> {
         self.answer(&e.plain()).await
     }
-    async fn refuse(&mut self, _: &Bytes, why: &str) -> Result<()> {
-        // configuration_limit_exceeded
-        let b = [error("53400", why), self.ready()].concat();
+    async fn refuse(&mut self, _: &Bytes, no: Refusal, why: &str) -> Result<()> {
+        // With this server, an error ends the transaction, and clients rely on it: COMMIT must not keep the other half.
+        if self.state == b'T' {
+            let fail = build(b'Q', b"do $$begin raise exception 'refused by FunCache'; end$$\0");
+            let (x, seen) = exchange(&mut self.back, None, &fail, Want::default()).await?;
+            self.after(seen);
+            self.apply(vec![], Some(0), x.error.is_some(), b'T');
+            self.stmts.get_mut(&b""[..]).into_iter().for_each(|s| s.sent = false);
+        }
+        // insufficient_privilege, configuration_limit_exceeded
+        let code = if let Refusal::Blocked = no { "42501" } else { "53400" };
+        let b = [error(code, why), self.ready()].concat();
         Ok(self.client.send(&b).await?)
     }
 }

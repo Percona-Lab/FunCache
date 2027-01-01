@@ -2,13 +2,13 @@
 
 use crate::app::{Acquired, App, Handle};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, Times, wait};
-use crate::dbload::{Held, Late, Waited};
+use crate::dbload::{Held, Late, Slot, Waited};
 use crate::invalidate::Old;
 use crate::limiter::Work;
 use crate::mirror::{Begin, Offer, Skip, Trx};
 use crate::mysql::backend::{Exec, Want};
 use crate::pgsql::names::Names;
-use crate::policy::{Grant, InTransaction, Mins, No, Policy, Reads};
+use crate::policy::{Grant, InTransaction, Mins, No, Policy, Reads, RunLimit};
 use crate::prefetch::{insert, storable};
 use crate::sql::{Block, Directive, Hints};
 use crate::stats::{Digest, SOURCE_NAMES, Source, TTLS_MS, add, inc, now_ms};
@@ -33,6 +33,15 @@ pub enum Fault {
     Other,
 }
 
+/// Why FunCache does not run a query.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refusal {
+    /// Over a limit.
+    Limit,
+    /// By a rule.
+    Blocked,
+}
+
 /// A session of a client, for what depends on the protocol.
 pub trait Protocol {
     fn q(&mut self) -> &mut Core;
@@ -51,8 +60,8 @@ pub trait Protocol {
     /// What it takes to run queries of this session again.
     fn about(&mut self) -> Arc<Ctx>;
     fn fault(&self, x: &Exec) -> Option<Fault>;
-    /// Let the server end queries after this time in ms; 0 = no limit.
-    async fn limit_time(&mut self, ms: u64) -> Result<()>;
+    /// Let the server end queries after this time.
+    async fn limit_time(&mut self, limit: RunLimit) -> Result<()>;
     /// Let the server report only changes of the session that matter. See `Exec::unexplained`.
     async fn only_changes(&mut self) -> Result<()> {
         Ok(())
@@ -63,8 +72,8 @@ pub trait Protocol {
     async fn run(&mut self, frame: &Bytes, want: Want<'_>) -> Result<Exec>;
     async fn send(&mut self, response: &Bytes) -> Result<()>;
     async fn send_entry(&mut self, e: &Entry) -> Result<()>;
-    /// An error instead of a result: over a limit.
-    async fn refuse(&mut self, frame: &Bytes, why: &str) -> Result<()>;
+    /// An error instead of a result.
+    async fn refuse(&mut self, frame: &Bytes, no: Refusal, why: &str) -> Result<()>;
 }
 
 /// What sessions of all protocols have.
@@ -116,6 +125,8 @@ pub struct Core {
     guess: u64,
     /// What the current query holds of the limits of the database, for the user and the group.
     held: Vec<Held>,
+    /// The same of the limit for its pattern.
+    slot: Option<Slot>,
     /// For statistics: where the current answer came from, and why it could not come from the cache.
     pub source: Option<Source>,
     why: Option<usize>,
@@ -235,6 +246,7 @@ impl Core {
             hint: None,
             guess: 0,
             held: vec![],
+            slot: None,
             source: None,
             why: None,
             note: None,
@@ -570,9 +582,12 @@ impl Core {
     /// The server ran a query for the client.
     pub fn ran(&mut self, d: &Digest, x: &Exec, fault: Option<Fault>) {
         self.held.drain(..).for_each(|h| h.done(x.us));
+        self.slot = None;
         if fault == Some(Fault::TimeLimit) {
             [&self.app.reg.t().db_timed_out, &self.seat.0.u().db_timed_out].into_iter().for_each(inc);
-        } else if self.seat.0.db.overran(x.us) || self.app.db.overran(x.us) {
+        } else if (self.seat.0.db.overran(x.us) || self.app.db.overran(x.us))
+            && self.policy.query(d).is_none_or(|q| q.database_timeout.is_none())
+        {
             [&self.app.reg.t().db_overran, &self.seat.0.u().db_overran].into_iter().for_each(inc);
         }
         self.charge(if self.why.is_some() { Work::Pass } else { Work::Fill }, x.bytes);
@@ -631,6 +646,10 @@ pub async fn select<P: Protocol>(
     let q = s.q();
     let plan = q.plan(d, directive);
     let ok = plan.grant.map(drop).and_then(|_| if fit { q.allowed(d) } else { Err(No::SessionState) });
+    if plan.grant == Err(No::Blocked) {
+        return blocked(s, f, d).await.map(drop);
+    }
+    let q = s.q();
     q.count(d, ok);
     let run = q.app.reg.stripes.trace.follows(key);
     q.note = run.is_some().then(|| Note { since: Instant::now(), why: "", us: 0, db_us: 0, bytes: 0 });
@@ -688,6 +707,18 @@ pub fn mirror<P: Protocol>(s: &mut P, whole: bool, d: &Arc<Digest>, cmd: &Cmd, r
     if m.only_misses() && !ran { s.q().offer = Some(o) } else { s.q().give(o) }
 }
 
+/// If a rule forbids this query, the client gets an error.
+pub async fn blocked<P: Protocol>(s: &mut P, f: &Bytes, d: &Digest) -> Result<bool> {
+    let q = s.q();
+    let Some(r) = q.policy.query(d).filter(|r| r.blocked) else { return Ok(false) };
+    let why = r.message.as_ref().map(|m| format!(": {m}")).unwrap_or_default();
+    q.count(d, Err(No::Blocked));
+    q.source = None;
+    inc(&d.c.refused);
+    s.refuse(f, Refusal::Blocked, &format!("query '{}' is blocked{why} (FunCache)", d.id_text)).await?;
+    Ok(true)
+}
+
 /// Before a query runs on the database: wait until the limits of the user and the group allow it.
 /// false = they did not in time, and the client has got an error.
 pub async fn enter_database<P: Protocol>(s: &mut P, f: &Bytes, d: Option<&Digest>, since: Instant) -> Result<bool> {
@@ -695,17 +726,28 @@ pub async fn enter_database<P: Protocol>(s: &mut P, f: &Bytes, d: Option<&Digest
     let tenant = s.q().seat.0.clone();
     // Not between a statement and the question what it did, which only MySQL knows.
     if s.q().names.is_some() || d.is_none_or(|d| d.shape.block != Some(Block::SessionFunction)) {
-        s.limit_time(app.db_timeout(&tenant)).await?;
+        s.limit_time(app.db_timeout(&tenant, d)).await?;
     }
-    if !tenant.db.on() && !app.db.on() {
+    let pattern = d.and_then(|d| app.slots_of(d).map(|s| (s, d)));
+    if !tenant.db.on() && !app.db.on() && pattern.is_none() {
         return Ok(true);
     }
     // Others may be waiting for this session.
     let free = s.q().locked || s.q().open;
+    let longest = d.and_then(|d| s.q().policy.query(d)?.database_wait);
     let c = d.map(|d| &d.c);
     let guess = c.and_then(|c| c.backend_us.load(Relaxed).checked_div(c.backend_calls.load(Relaxed))).unwrap_or(0);
     let mut wait = std::pin::pin!(async {
         let (mut held, mut all) = (vec![], Waited::default());
+        // First, so that those who wait here take nothing from other queries of the user.
+        let slot = match &pattern {
+            Some((p, _)) => {
+                let (slot, t) = p.turn_of_pattern(since, longest, free).await.map_err(|e| (e, "query"))?;
+                all.time = t;
+                Some(slot)
+            }
+            None => None,
+        };
         for (l, who) in [(&tenant.db, "user"), (&app.db, "server group")] {
             if l.on() {
                 let (h, w) = l.enter(since, guess, free).await.map_err(|e| (e, who))?;
@@ -713,7 +755,7 @@ pub async fn enter_database<P: Protocol>(s: &mut P, f: &Bytes, d: Option<&Digest
                 all = Waited { time: all.time + w.time, would: all.would || w.would };
             }
         }
-        Ok::<_, (Late, &str)>((held, all))
+        Ok::<_, (Late, &str)>((held, slot, all))
     });
     // Do not run it for a client that has gone meanwhile.
     let mut watch = true;
@@ -729,25 +771,33 @@ pub async fn enter_database<P: Protocol>(s: &mut P, f: &Bytes, d: Option<&Digest
     };
     let (t, u) = (app.reg.t(), tenant.u());
     let us = match &r {
-        Ok((_, w)) => w.time.as_micros() as u64,
+        Ok((.., w)) => w.time.as_micros() as u64,
         Err(_) => since.elapsed().as_micros() as u64,
     };
     if us > 0 {
         [&t.db_waited, &u.db_waited].into_iter().for_each(inc);
         [&t.db_waited_us, &u.db_waited_us].into_iter().for_each(|c| add(c, us));
+        if let Some(c) = c {
+            inc(&c.waited);
+            add(&c.waited_us, us);
+        }
     }
     match r {
-        Ok((held, w)) => {
+        Ok((held, slot, w)) => {
             [&t.db_would_wait, &u.db_would_wait].into_iter().for_each(|c| add(c, w.would as u64));
-            s.q().held = held;
+            (s.q().held, s.q().slot) = (held, slot);
             Ok(true)
         }
         Err((Late(why), who)) => {
-            [&t.db_refused, &u.db_refused].into_iter().for_each(inc);
+            [&t.db_refused, &u.db_refused].into_iter().chain(c.map(|c| &c.refused)).for_each(inc);
             s.q().source = None;
-            let name = if who == "user" { &tenant.name } else { &app.cfg.cluster };
+            let name = match (who, &pattern) {
+                ("user", _) => &tenant.name,
+                ("query", Some((_, d))) => &d.id_text,
+                _ => &app.cfg.cluster,
+            };
             let m = format!("{who} '{name}': {why} (FunCache)");
-            s.refuse(f, &m).await?;
+            s.refuse(f, Refusal::Limit, &m).await?;
             Ok(false)
         }
     }

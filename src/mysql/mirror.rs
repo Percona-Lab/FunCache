@@ -3,6 +3,7 @@
 use super::backend::{BackConn, Backend, Exec, Want, exchange, reset, rows, state_commands};
 use super::wire::{Expect, frame, len3, parse_error};
 use crate::cache::{Cmd, Ctx};
+use crate::policy::RunLimit;
 use crate::topology::Server;
 use anyhow::{Result, ensure};
 use bytes::Bytes;
@@ -78,7 +79,7 @@ impl Link {
             let r = self.tell(3, sql).await?;
             ensure!(r.is_none(), "{sql}: {}", r.unwrap_or_default());
         }
-        self.b.limit_time(limit.as_millis() as u64).await?;
+        self.b.limit_time(RunLimit::at_most(limit.as_millis() as u64)).await?;
         self.ctx = Some(c.clone());
         Ok(())
     }

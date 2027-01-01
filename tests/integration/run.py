@@ -2194,7 +2194,7 @@ def minimum_ttl(P):
     done = tool(P, "set_query_rule", id=id_, min_ttl="10m")
     assert '"min_ttl":"600s"' in done and '"ttl":"300s"' in done, done
     a = one(c, sql); q(r, "update mint set a='x'"); time.sleep(0.6); eq(one(c, sql), a, "minimum from the rule")
-    P.ctl("set", "query", id_, "--ttl", "5m", "--prefetch", "false")
+    P.ctl("set", "query", id_, "--ttl", "5m", "--min-ttl", "default")
     until(lambda: one(c, sql) != a, "the rule has no minimum any more", 3)
     P.ctl("set", "table", f"{DB}.{t}", "--ttl", "5m", "--min-ttl", "0", "--hard")
     a = keeps(c, s, "limit of the table"); q(r, "update mint set a='y'"); renewed(c, s, a, "limit of the table")
@@ -2652,6 +2652,62 @@ def database_timeout(P):
     x = P.connector(L.u, L.u + "-pw"); y = x.cursor()
     y.execute("select 1"); y.fetchall(); x.cmd_reset_connection(); y = x.cursor()
     y.execute(f"select @@{var}"); eq(float(y.fetchall()[0][0]) / unit, 0.3, "after a reset")
+
+
+@test("load1", "load2")
+def rules_for_bad_queries(P, Q):
+    """Without a change in the application: refuse a pattern, limit how many of it run, give it more or less time."""
+    L = Load(P, Q); v = table("slowb", rows=3, slow=0.4); table("dbb")
+    c, e = L.at(), L.at(Q)
+    def pid(P, sql):
+        return json.loads(P.ctl("explain", "--user", L.u, "--database", DB, sql))["id"]
+    def rule(sql, *a):
+        i = pid(P, sql); P.ctl("set", "query", i, *a)
+        until(lambda: "-".join(a) and json.loads(Q.ctl("rules"))["rules"]["queries"].get(i) == json.loads(P.ctl("rules"))["rules"]["queries"].get(i), "rule at the other proxy", 5)
+        return i
+    # Refused: as text, prepared, from the cache, in a transaction, for writes; whatever the values.
+    s = f"/* sqlcache: ttl=60s */ select a from dbb where id=%s"
+    one(c, s % 1); i = rule(s % 1, "--blocked", "true", "--message", "ask the DBA")
+    for k in (c, e):
+        x = raises(1148, lambda: one(k, s % 1)); assert "ask the DBA" in str(x) and i in str(x), x
+        raises(1148, lambda: one(k, "select a from dbb where id=2")); eq(one(k, "select count(*) from dbb"), 5)
+    pc = P.connector(L.u, L.u + "-pw"); p = pc.cursor(prepared=True)
+    raises(1148, lambda: (p.execute("select a from dbb where id=?", (1,)), p.fetchall()))
+    w = "update dbb set a='w' where id=3"; rule(w, "--blocked", "true")
+    q(c, "begin"); q(c, "update dbb set a='y' where id=1 and a<>'y'"); raises(1148, lambda: q(c, w)); q(c, "commit")
+    eq(one(direct(db=DB), "select group_concat(a order by id) from dbb where id in (1,3)").split(",")[0], "y"); ne(one(direct(db=DB), "select a from dbb where id=3"), "w")
+    x = json.loads(P.ctl("explain", "--user", L.u, "--database", DB, s % 5)); eq((x["cached"], x["reason"]), (False, "blocked"))
+    row = [x for x in json.loads(P.ctl("queries", "--json", "--limit", "1000", "--sort", "calls")) if x["id"] == i][0]
+    assert row["refused"] >= 3 and row["not_cached"] == "blocked", row
+    code, err = P.ctl("set", "query", pid(P, "commit"), "--blocked", "true", ok=False); assert code and "transactions" in err, err
+    rule(s % 1, "--blocked", "default", "--message", "default"); eq(one(c, s % 1), one(e, s % 1))
+    assert i not in json.loads(P.ctl("rules"))["rules"]["queries"], "an empty rule stays"
+    # At most one at a time, over both proxies; others of the same user do not wait.
+    h = f"select u from {v} where id=%d"; n = rule(h % 1, "--database-running", "1", "--database-wait", "5s")
+    cs = [L.at(p) for p in (P, P, P)]
+    t = time.time(); parallel(3, lambda k: one(cs[k], h % (k + 1))); assert time.time() - t > 1.1, time.time() - t
+    with cf.ThreadPoolExecutor(2) as ex:
+        a = ex.submit(one, cs[0], h % 1); time.sleep(0.1)
+        t = time.time(); one(cs[1], "select count(*) from dbb"); assert time.time() - t < 0.2, "another query waited"
+        P.ctl("set", "query", n, "--database-wait", "100ms"); time.sleep(0.05)
+        x = raises(1226, lambda: one(cs[1], h % 2)); assert n in str(x) and "1 at the same time" in str(x), x
+        a.result()
+        a = ex.submit(one, cs[0], h % 1); time.sleep(0.1)
+        q(cs[2], "begin"); raises(1226, lambda: one(cs[2], h % 2)); q(cs[2], "commit")
+        a.result()
+    row = [x for x in json.loads(P.ctl("queries", "--json", "--limit", "1000", "--sort", "calls")) if x["id"] == n][0]
+    eq((row["running"], row["waiting"]), (0, 0)); assert row["refused"] >= 2 and row["waited"] >= 2, row
+    P.ctl("unset", "query", n)
+    # More time than everybody else, and less. With only one row, MySQL interrupts the sleep without an error.
+    g = f"select u from {v} where id > 1"
+    var, unit, code = ("max_statement_time", 1, 1969) if MARIADB else ("max_execution_time", 1000, 3024)
+    L.limit(database_timeout="100ms"); raises(code, lambda: one(c, g))
+    n = rule(g, "--database-timeout", "10s"); one(c, g); raises(code, lambda: one(c, f"select max(u) from {v} where id>1"))
+    P.ctl("set", "quota", "--user", L.u, "--database-timeout", "default"); q(c, f"set session {var}={0.1 * unit:g}")
+    one(c, g); raises(code, lambda: one(c, f"select max(u) from {v} where id>1"))
+    eq(float(one(c, f"select @@{var}")) / unit, 0.1, "the value of the client")
+    d = L.at(); P.ctl("set", "query", n, "--database-timeout", "100ms"); raises(code, lambda: one(d, g)); one(d, f"select max(u) from {v} where id>1")
+    r = tool(P, "set_query_rule", id=n, database_timeout=None, blocked=True); raises(1148, lambda: one(d, g)); P.ctl("unset", "query", n); one(d, g)
 
 
 @test("load1")

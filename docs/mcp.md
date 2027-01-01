@@ -55,7 +55,8 @@ For programs that start MCP servers themselves, `funcache mcp` does the same on 
 
 | Change something | |
 |---|---|
-| `set_query_rule`, `set_table_rule`, `set_user_rule`, `remove_rule` | Caching rules |
+| `set_query_rule` | Cache a query pattern, block it, limit how many run at once, or give it more or less time: [rules for queries](query-rules.md) |
+| `set_table_rule`, `set_user_rule`, `remove_rule` | Caching rules for tables and users; remove any rule |
 | `set_limits` | Limits for a server group, a user, or every user |
 | `suspend` | Refuse a user, or let them in again |
 | `flush` | Discard results |
@@ -67,7 +68,7 @@ taken back. The documentation of the running version is there as resources, `fun
 ### What an assistant can see and do
 
 - It sees the texts of query patterns, without their values (with full access also examples of [mirrored](mirroring.md) queries that failed, with values), and the names of users, tables and servers. It sees no results and no passwords, and cannot run SQL.
-- **With full access it can change what your applications get**: a rule for the wrong query gives them old data. Most assistants ask before
+- **With full access it can change what your applications get**: a rule for the wrong query gives them old data, or an error. Most assistants ask before
   they use a tool that changes something; keep it that way for production.
 - For looking only, use the second token, or `--read-only`. The tools that change something are then not offered, and refused.
 

@@ -1,6 +1,6 @@
 ---
 name: funcache-tuning
-description: Find out which MySQL or MariaDB queries are worth caching with FunCache, choose a TTL from measurements, set rules without changing the application, check the effect and take changes back. Use when asked to reduce database load or speed up reads with FunCache, to review whether the cache helps, to set or change caching rules, or to interpret funcache report output.
+description: Find out which MySQL or MariaDB queries are worth caching with FunCache, choose a TTL from measurements, set rules without changing the application, check the effect and take changes back; also block bad queries, limit how many of them run, or give a query more or less time. Use when asked to reduce database load or speed up reads with FunCache, to review whether the cache helps, to set or change caching rules, to keep one bad query from filling the server when the application cannot be changed, or to interpret funcache report output.
 license: Apache-2.0
 compatibility: Needs the FunCache MCP server or the funcache command with access to the admin interface of a running proxy.
 metadata:
@@ -44,6 +44,18 @@ Use the MCP tools of FunCache if they are there, otherwise the command line (`FU
 6. **Note what was there before.** The MCP tools return it as `Before`. With the command line, run `funcache rules` first.
 7. **Check after a few minutes** with `report` and a short `since`: did "database time saved" go up, is the query answered from the
    cache, do its refreshes get used? If not, remove the rule. A rule that saves nothing is only a risk.
+
+## Queries that hurt the server
+
+Caching does not help with a query that is slow each time and always different. `set_query_rule` can handle its pattern without a change in the application
+(`funcache://docs/query-rules`):
+
+1. **Find it**: `list_queries` sorted by `load`, then look at `avg_ms` and `calls`. `explain_query` gives the id of a statement from a log or a process list.
+2. **Limit before you block.** `database_running: 1` or `2` keeps it from filling the server, and it still works. Start near the usual number: `calls` x `avg_ms` / length of the period is
+   how many run at the same time on average.
+3. **`blocked: true` breaks whatever needs the query.** Ask first, unless you were told to block it. Give a `message` that says why and whom to ask: developers see it in their logs.
+4. **More time for one query**: `database_timeout` on its pattern counts more than all other limits. Better than a higher limit for the whole user.
+5. **Check** `refused`, `waited`, `running` and `waiting` of the pattern in `list_queries` after a few minutes. Many refusals: raise the limit or the wait, or tell the owner of the application.
 
 ## If the reasons are not clear
 

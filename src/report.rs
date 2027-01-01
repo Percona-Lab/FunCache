@@ -956,6 +956,9 @@ pub fn remedy(reason: &str) -> &'static str {
         "tables_unknown" => "Write a comment or a rule for the pattern: table rules cannot be used for this statement.",
         "in_transaction" => "Read outside of the transaction, or allow it with in_transaction = until_write.",
         "rules_unknown" => "FoundationDB did not answer since FunCache was started. It is asked every second.",
+        "blocked" => {
+            "A rule for its pattern has blocked = true: clients get an error. Change or remove the rule to allow it."
+        }
         "session_state" => "Avoid unusual session settings, temporary tables and locks on this connection.",
         _ => "Nothing: a statement like this always goes to the database.",
     }
@@ -982,6 +985,7 @@ pub fn why(reason: &str) -> &str {
         "system_table" => "reads system tables",
         "in_transaction" => "inside a transaction",
         "session_state" => "unusual session state",
+        "blocked" => "blocked by a rule",
         "rules_unknown" => "the rules could not be read yet",
         x => x,
     }
@@ -1411,12 +1415,18 @@ pub fn queries_text(v: &Value) -> String {
     ])];
     for r in v.as_array().into_iter().flatten() {
         let int = |k: &str| n(r[k].as_u64().unwrap_or(0));
-        let cache = match (r["rule"]["ttl"].as_str(), r["not_cached"].as_str(), r["ttl_ms"].as_u64()) {
+        let mut cache: String = match (r["rule"]["ttl"].as_str(), r["not_cached"].as_str(), r["ttl_ms"].as_u64()) {
             (Some(t), ..) => format!("rule {t}"),
             (None, None, Some(t)) if t > 0 => ttl(t),
             (None, Some(why), _) => why.into(),
             _ => "-".into(),
         };
+        if let Some(n) = r["rule"]["database_running"].as_u64() {
+            cache += &format!(", {n} at once");
+        }
+        if let Some(t) = r["rule"]["database_timeout"].as_str() {
+            cache += &format!(", runs up to {t}");
+        }
         t.push(vec![
             r["id"].as_str().unwrap_or("").into(),
             int("calls"),

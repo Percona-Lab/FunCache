@@ -255,17 +255,40 @@ enum Set {
         #[command(flatten)]
         limits: Box<Limits>,
     },
-    /// Cache a query pattern
+    /// Cache, block or limit a query pattern; what is not given stays as it is
     Query {
         id: String,
-        #[arg(long)]
-        ttl: String,
-        /// Up to this age, use results although the data has changed (needs [invalidation])
-        #[arg(long)]
-        min_ttl: Option<String>,
-        #[arg(long)]
-        prefetch: Option<bool>,
+        #[command(flatten)]
+        rule: Box<PatternRule>,
     },
+}
+
+/// "default" takes back what was set.
+#[derive(clap::Args, serde::Serialize)]
+struct PatternRule {
+    /// Cache results for this long; 0 = never cache
+    #[arg(long)]
+    ttl: Option<String>,
+    /// Up to this age, use results although the data has changed (needs [invalidation])
+    #[arg(long)]
+    min_ttl: Option<String>,
+    #[arg(long)]
+    prefetch: Option<String>,
+    /// true = do not run it: clients get an error
+    #[arg(long)]
+    blocked: Option<String>,
+    /// What the error says, for example whom to ask
+    #[arg(long)]
+    message: Option<String>,
+    /// Database: this many at the same time, over all users and proxies. Others wait
+    #[arg(long)]
+    database_running: Option<String>,
+    /// How long they wait before they fail (default 10s); 0s = as long as it takes
+    #[arg(long)]
+    database_wait: Option<String>,
+    /// Longest run time; counts more than all other limits, shorter or longer. 0s = no limit
+    #[arg(long)]
+    database_timeout: Option<String>,
 }
 
 /// A number or text; "default" = as configured.
@@ -651,11 +674,22 @@ fn ctl(cli: &Cli) -> Result<()> {
                 anyhow::ensure!(!b.is_empty(), "say which limit to change, see --help");
                 call("PATCH", &quota_of(user), Some(Value::Object(b)))
             }
-            Set::Query { id, ttl, min_ttl, prefetch } => call(
-                "PUT",
-                &format!("/v1/rules/queries/{}", enc(id)),
-                Some(json!({ "ttl": ttl, "min_ttl": min_ttl, "prefetch": prefetch })),
-            ),
+            Set::Query { id, rule } => {
+                let mut b = serde_json::Map::new();
+                let Value::Object(all) = serde_json::to_value(rule)? else { unreachable!() };
+                for (k, v) in all {
+                    let Some(v) = v.as_str() else { continue };
+                    let v = match (k.as_str(), v) {
+                        (_, "default") => Value::Null,
+                        ("prefetch" | "blocked", v) => json!(v.parse::<bool>().with_context(|| format!("{k}: {v}"))?),
+                        ("database_running", v) => json!(v.parse::<u64>().with_context(|| format!("{k}: {v}"))?),
+                        (_, v) => json!(v),
+                    };
+                    b.insert(k, v);
+                }
+                anyhow::ensure!(!b.is_empty(), "say what to set, see --help");
+                call("PATCH", &format!("/v1/rules/queries/{}", enc(id)), Some(Value::Object(b)))
+            }
         }),
         Cmd::Unset(u) => done(match u {
             Unset::Quota { user } => call("DELETE", &quota_of(user), None),

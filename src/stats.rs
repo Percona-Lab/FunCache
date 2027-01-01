@@ -121,6 +121,11 @@ counters!(
         /// ... or never used.
         refresh_unused: AtomicU64,
         refresh_unused_us: AtomicU64,
+        /// Waited for a limit of the database, of whatever kind; and got an error instead of an answer: blocked, or
+        /// waited too long.
+        waited: AtomicU64,
+        waited_us: AtomicU64,
+        refused: AtomicU64,
         /// Popular results that expired without a refresh.
         refresh_missed: AtomicU64,
         refresh_missed_us: AtomicU64,

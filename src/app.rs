@@ -4,14 +4,14 @@ use crate::cache::fdb::Fdb;
 use crate::cache::{Cmd, Ctx, Key, Local, Same, Spec, Stored};
 use crate::config::Config;
 use crate::config::Quota;
-use crate::dbload::DbLimits;
+use crate::dbload::{DEMAND, DbLimits, PATTERN, Slots};
 use crate::invalidate::Changes;
 use crate::limiter::{Limiter, Rate, Work};
 use crate::mirror::Mirror;
 use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
 use crate::mysql::tls::{Acceptor, acceptor};
-use crate::policy::{Change, Policy, Rules};
+use crate::policy::{Change, Policy, Rules, RunLimit};
 use crate::prefetch::Scheduler;
 use crate::report::History;
 use crate::shared::wire::{self, Answer};
@@ -157,6 +157,8 @@ pub struct App {
     /// Of the whole group.
     pub limit: Arc<Limiter>,
     pub db: Arc<DbLimits>,
+    /// Query patterns of which only some may run at the same time.
+    pub patterns: DashMap<u64, Arc<Slots>>,
     /// Connections of the group to other proxies.
     pub elsewhere: AtomicU64,
     pub ledger: Ledger,
@@ -197,6 +199,10 @@ const READS_GRACE_MS: u64 = 2_000;
 /// Client connection ids start here, far above the ids a server hands out.
 pub const FIRST_CONN_ID: u32 = 0x8000_0000;
 
+fn pattern_key(id: u64) -> String {
+    format!("{PATTERN}{id:016x}")
+}
+
 impl App {
     pub fn new(common: &Arc<Common>, cfg: Config) -> Result<Self> {
         let state = common.state.as_ref().map(|s| Arc::new(s.group(&cfg.cluster)));
@@ -226,6 +232,7 @@ impl App {
             tenants: Tenants::new(&cfg, state.clone()),
             limit: Limiter::new("g", state.clone(), Rate::units(&cfg.quota)),
             db: DbLimits::new("g", state.clone(), &cfg.quota),
+            patterns: Default::default(),
             elsewhere: AtomicU64::new(0),
             ledger: Default::default(),
             history: cfg.stats.history.then(Default::default),
@@ -313,9 +320,18 @@ impl App {
         tenant.limit.settle(guess, cost);
     }
 
-    /// The longest run time of a query for a user, in ms: the shorter limit of user and group. 0 = none.
-    pub fn db_timeout(&self, tenant: &Tenant) -> u64 {
-        [self.db.timeout(), tenant.db.timeout()].into_iter().flatten().min().unwrap_or(0)
+    /// The longest run time of a query for a user: what the rule for its pattern says, or the shorter limit of user and
+    /// group.
+    pub fn db_timeout(&self, tenant: &Tenant, d: Option<&Digest>) -> RunLimit {
+        let p = self.policy.load();
+        if let Some(ms) = d.and_then(|d| p.query(d)?.database_timeout) {
+            return RunLimit { ms, exact: true };
+        }
+        RunLimit::at_most([self.db.timeout(), tenant.db.timeout()].into_iter().flatten().min().unwrap_or(0))
+    }
+    /// If only some queries of this pattern may run at the same time.
+    pub fn slots_of(&self, d: &Digest) -> Option<Arc<Slots>> {
+        if self.patterns.is_empty() { None } else { self.patterns.get(&d.id).map(|s| s.clone()) }
     }
 
     /// Does the quota allow another result in the shared cache? (The nodes make room by themselves.) What this proxy stored since the last look at the real
@@ -423,6 +439,17 @@ impl App {
                 self.set_quota(quota);
             }
             self.tenants.apply(&p.rules.user_quotas, &self.local());
+            let limited: HashMap<u64, u64> = (p.rules.queries.iter())
+                .filter_map(|(id, q)| Some((u64::from_str_radix(id, 16).ok()?, q.database_running?)))
+                .collect();
+            self.patterns.retain(|id, s| {
+                let on = limited.contains_key(id);
+                if !on {
+                    s.set(0);
+                }
+                on
+            });
+            limited.iter().for_each(|(id, max)| self.patterns.entry(*id).or_default().set(*max));
             self.policy.store(Arc::new(p));
             self.conn_ids.iter().filter(|c| self.suspended(&c.user.lock())).for_each(|c| c.cut.notify_one());
         }
@@ -478,13 +505,16 @@ impl App {
         mine.insert(String::new(), self.reg.open.load(Relaxed));
         mine.extend(self.tenants.demand());
         if self.db.slots.on() {
-            mine.insert(crate::dbload::DEMAND.into(), self.db.slots.demand());
+            mine.insert(DEMAND.into(), self.db.slots.demand());
         }
+        let wanted = |p: dashmap::mapref::multiple::RefMulti<u64, Arc<Slots>>| (pattern_key(*p.key()), p.demand());
+        mine.extend(self.patterns.iter().map(wanted).filter(|x| x.1 > 0));
         let others = s.connections(&self.node, &mine, 6 * self.cfg.fdb.exchange_interval.0).await?;
         let n = others.iter().filter_map(|(_, n)| n.get("")).sum();
         self.elsewhere.store(n, Relaxed);
         self.reg.peak.see(n + self.reg.open.load(Relaxed));
-        self.db.slots.set_elsewhere(&self.node, &others, "");
+        self.db.slots.set_elsewhere(&self.node, &others, &DEMAND.to_string());
+        self.patterns.iter().for_each(|p| p.set_elsewhere(&self.node, &others, &pattern_key(*p.key())));
         self.tenants.set_elsewhere(&self.node, &others);
         Ok(())
     }

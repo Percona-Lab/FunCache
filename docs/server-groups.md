@@ -289,6 +289,8 @@ database_wait = "10s"            # wait this long for a turn, then fail; 0s = as
 - **Several proxies** divide `database_running` by how many queries want to run on each. They tell each other every 2.5 s (`fdb.exchange_interval`), so it can be exceeded for that long
   when the load moves. Each proxy with queries may run at least one.
 
+**Only one query is the problem?** [A rule for its pattern](query-rules.md) can limit or block it, or give it more time than `database_timeout` allows the others.
+
 **Database time can hit the victim.** If one tenant slows the server down, the queries of all others take longer, and use up more of their time. Waiting for locks counts too. Combine it with
 `database_running`, or set it for those who cause the load.
 

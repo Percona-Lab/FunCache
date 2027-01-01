@@ -21,6 +21,7 @@ look at `overview` (MCP) or `funcache status` and `funcache servers`; lines with
 | `no_rule` | Neither a comment nor a rule allows it. The result may also depend on the user: give the right one |
 | `nondeterministic` | `NOW()`, `RAND()` and similar are not cached by table or user rules. Use a comment or a rule for the pattern |
 | `rule_off`, `comment_off`, `table_limit` | A rule or comment with TTL 0 forbids it |
+| `blocked` | A rule for the pattern refuses it: clients get an error |
 | `session_off` | The connection has set `@sqlcache` (PostgreSQL: `sqlcache.hint`) to `off`. Set it to `''`, or give the query a comment |
 | `in_transaction` | In a transaction or with autocommit off. See the skill `funcache-in-code` for each framework |
 | `session_state` | The connection has temporary tables, locks, or ran `CALL`. A new or reset connection helps |
@@ -86,6 +87,8 @@ short time is normal while large results are on their way. Builds until December
 | 1226 with "no turn after" | The user or group has reached a limit of the database (`database_running`, `database_time`, `database_queries`), and waited for `database_wait`. See `users`, `groups` |
 | 3024 or 1969 | The server ended a query that ran too long: `database_timeout`, or a limit of the client or server |
 | 1040 | `max_connections` of the server or of the proxy |
+| 1148 (PostgreSQL 42501) with "is blocked" | A rule for this query pattern has `blocked`, see `list_rules`. The error has the id |
+| 1226 (PostgreSQL 53400) with "query '...': no turn after" | The rule for this pattern allows only `database_running` at the same time |
 | 3118 with "suspended (FunCache)" | An administrator suspended the user or the group, see `list_rules` |
 | Connection lost | Idle connections are closed when another server becomes the primary. Applications must connect again; pools should test connections |
 | "no local port is free" in the log | More than about 28,000 connections from one address: set `backend.source` |

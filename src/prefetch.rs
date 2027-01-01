@@ -428,6 +428,13 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
         Acquired::Busy => return Next::Retry,
         Acquired::Run(l) => l,
     };
+    let _slot = match app.slots_of(&spec.digest).map(|s| s.turn_if_free()) {
+        Some(None) => {
+            no("limits");
+            return Next::Retry;
+        }
+        s => s,
+    };
     let mut held = vec![];
     for l in [&tenant.db, &app.db].into_iter().filter(|l| l.on()) {
         let Some(h) = l.enter_if_free().await else {
@@ -502,7 +509,7 @@ pub fn storable(x: &Exec, (created, pos): (u64, u64), ttl_ms: u64, client_run: u
 /// idle client session of the same user in the same state. None = nothing free.
 async fn execute(app: &Arc<App>, spec: &Arc<Spec>, cmd: &Cmd, last_us: u64) -> Result<Option<Exec>> {
     let max = app.cfg.cache.max_result.0 as usize;
-    let limit = app.db_timeout(&spec.ctx.tenant);
+    let limit = app.db_timeout(&spec.ctx.tenant, Some(&spec.digest));
     if app.postgresql() {
         if let Some(x) = crate::pgsql::auth::refresh(app, spec, cmd, max, limit).await? {
             return Ok(Some(x));
