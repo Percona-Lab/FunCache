@@ -29,8 +29,14 @@ struct Joined {
     moving: AbortHandle,
 }
 
-pub struct Node {
+/// What others want to know of the node of this process.
+pub struct Me {
     pub store: Arc<Store>,
+    pub record: Record,
+}
+
+pub struct Node {
+    pub me: Arc<Me>,
     leave_time: Duration,
     joined: Arc<Mutex<Option<Joined>>>,
     joining: AbortHandle,
@@ -75,9 +81,18 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>, health: &Arc<Health>) -> Resu
         }
     });
     let name = cfg.node.name.clone().filter(|n| *n != address).unwrap_or_default();
-    let record =
-        Record { name, address, size: cfg.node.size.0, joined: now_ms(), seen: now_ms(), leaving: false, cert };
-    let plan = Plan { listener, tls, record, store: store.clone(), ready_wait: cfg.node.ready_wait.get() };
+    let record = Record {
+        name,
+        address,
+        size: cfg.node.size.0,
+        joined: now_ms(),
+        seen: now_ms(),
+        leaving: false,
+        cert,
+        wire: super::wire::VERSION,
+    };
+    let me = Arc::new(Me { store: store.clone(), record: record.clone() });
+    let plan = Plan { listener, tls, record, store, ready_wait: cfg.node.ready_wait.get() };
     let joined = Arc::new(Mutex::new(None));
     let (state, health, place) = (state.clone(), health.clone(), joined.clone());
     let joining = tokio::spawn(async move {
@@ -89,7 +104,7 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>, health: &Arc<Health>) -> Resu
         mover.refilled(limit).await;
         health.done("refilling");
     });
-    Ok(Some(Node { store, leave_time: cfg.node.leave_time.get(), joined, joining: joining.abort_handle() }))
+    Ok(Some(Node { me, leave_time: cfg.node.leave_time.get(), joined, joining: joining.abort_handle() }))
 }
 
 async fn join(plan: Plan, state: &Arc<Fdb>) -> Joined {

@@ -6,10 +6,12 @@ use super::wire::{Conn, Expect, Io, Refused, Scanner, cap, frame, get_lenenc, ge
 use crate::cache::{Cmd, Ctx, Spec};
 use crate::config::{self, BackendTls};
 use crate::invalidate::Joined;
+use crate::live::Live;
 use crate::net::{self, Peer, Sock};
 use crate::policy::RunLimit;
 use crate::topology::{Busy, Opened, Server, Topology};
 use anyhow::{Context, Result, anyhow, bail};
+use arc_swap::ArcSwapOption;
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -72,9 +74,9 @@ struct Idle {
 }
 
 pub struct Backend {
-    pub cfg: config::Backend,
-    pool_cfg: config::Pool,
-    tls: Option<tokio_rustls::TlsConnector>,
+    pub cfg: Live<config::Backend>,
+    pool_cfg: Live<config::Pool>,
+    tls: ArcSwapOption<tokio_rustls::TlsConnector>,
     pub servers: Arc<Topology>,
     idle: Mutex<Vec<Idle>>,
     pub connects: AtomicU64,
@@ -86,19 +88,13 @@ pub struct Backend {
 impl Backend {
     pub fn new(all: &config::Config) -> Result<Self> {
         let (cfg, pool) = (&all.backend, &all.pool);
-        let tls = (cfg.tls != BackendTls::Disabled).then(|| super::tls::connector(cfg)).transpose()?;
-        for a in cfg.address.0.iter().filter(|a| !net::is_path(a)) {
-            a.rsplit_once(':').with_context(|| format!("backend.address: use host:port, not {a:?}"))?;
-        }
+        let tls = Self::check(cfg)?;
         let servers = Arc::new(Topology::new(all));
-        for s in servers.servers.load().iter().filter(|s| tls.is_some() && !net::is_path(&s.address)) {
-            anyhow::ensure!(s.name.is_some(), "backend.address: bad host name in {}", s.address);
-        }
         Ok(Backend {
             plain: Default::default(),
-            cfg: cfg.clone(),
-            pool_cfg: pool.clone(),
-            tls,
+            cfg: Live::new(cfg.clone()),
+            pool_cfg: Live::new(pool.clone()),
+            tls: ArcSwapOption::new(tls),
             servers,
             idle: Mutex::new(vec![]),
             connects: AtomicU64::new(0),
@@ -106,9 +102,34 @@ impl Backend {
         })
     }
 
+    /// Can these settings be used? Returns what makes TLS connections.
+    pub fn check(cfg: &config::Backend) -> Result<Option<Arc<tokio_rustls::TlsConnector>>> {
+        let tls = (cfg.tls != BackendTls::Disabled).then(|| super::tls::connector(cfg)).transpose()?;
+        for a in cfg.address.0.iter().filter(|a| !net::is_path(a)) {
+            a.rsplit_once(':').with_context(|| format!("backend.address: use host:port, not {a:?}"))?;
+            anyhow::ensure!(
+                tls.is_none() || crate::topology::name_of(a).is_some(),
+                "backend.address: bad host name in {a}"
+            );
+        }
+        Ok(tls.map(Arc::new))
+    }
+    /// Other settings for new connections. `tls` is from `check`.
+    pub fn apply(self: &Arc<Self>, all: &config::Config, tls: Option<Arc<tokio_rustls::TlsConnector>>) {
+        self.tls.store(tls);
+        self.cfg.set(all.backend.clone());
+        self.pool_cfg.set(all.pool.clone());
+        self.servers.apply(self, all);
+    }
+    /// The file with the certificate of the authority has changed.
+    pub fn read_ca(&self) -> Result<()> {
+        self.tls.store(Self::check(&self.cfg)?);
+        Ok(())
+    }
+
     /// TLS on an open connection, checked as configured.
     pub async fn encrypt(&self, s: &Server, c: &mut Conn) -> Result<()> {
-        let conn = self.tls.as_ref().context("TLS is off")?;
+        let conn = self.tls.load_full().context("TLS is off")?;
         let name = s.name.clone().context("bad host name")?;
         let Io::Plain(tcp) = std::mem::replace(&mut c.io, Io::Gone) else { bail!("already encrypted") };
         c.io = Io::Client(Box::new(conn.connect(name, tcp).await.context("TLS to the server")?));
@@ -175,8 +196,8 @@ impl Backend {
         Err(last)
     }
 
-    /// `client`: for whom the connection is, or None if it is for the proxy itself.
-    async fn greet(&self, s: &Server, client: Peer) -> Result<(Conn, u32, u8)> {
+    /// Returns the first packet, too.
+    async fn reach(&self, s: &Server, client: Peer) -> Result<(Conn, u8, Bytes)> {
         let t = self.cfg.connect_timeout.get();
         let go = async {
             let sock = self.dial(&s.address).await?;
@@ -188,14 +209,20 @@ impl Backend {
             let (seq, p) = c.packet().await?;
             Ok::<_, std::io::Error>((c, seq, p))
         };
-        let (c, seq, p) = tokio::time::timeout(t, go)
-            .await
-            .map_err(|_| anyhow!("timeout"))
-            .and_then(|r| Ok(r?))
-            .with_context(|| match PORTS_USED.swap(false, Relaxed) {
+        tokio::time::timeout(t, go).await.map_err(|_| anyhow!("timeout")).and_then(|r| Ok(r?)).with_context(|| {
+            match PORTS_USED.swap(false, Relaxed) {
                 true => format!("connecting to {}: no local port is free; add addresses to backend.source", s.address),
                 false => format!("connecting to {}", s.address),
-            })?;
+            }
+        })
+    }
+    /// Does it answer?
+    pub async fn probe(&self, s: &Server) -> Result<()> {
+        self.greet(s, Peer(None)).await.map(drop)
+    }
+    /// `client`: for whom the connection is, or None if it is for the proxy itself.
+    async fn greet(&self, s: &Server, client: Peer) -> Result<(Conn, u32, u8)> {
+        let (c, seq, p) = s.tried(self.reach(s, client).await)?;
         self.connects.fetch_add(1, Relaxed);
         s.connects.fetch_add(1, Relaxed);
         if p.first() == Some(&0xff) {
@@ -230,7 +257,7 @@ impl Backend {
             l.caps |= m.cap();
             l.zstd = self.cfg.compression_level;
         }
-        match &self.tls {
+        match &*self.tls.load() {
             // Nothing leaves the machine.
             _ if c.is_unix() => {}
             Some(_) if server_caps & cap::SSL != 0 => {
@@ -769,6 +796,9 @@ impl Dedicated {
         v.retain(|c| Arc::ptr_eq(&c.0.server, server));
         let at = v.iter().position(|c| c.1 == ctx).or(v.len().checked_sub(1))?;
         Some(v.swap_remove(at))
+    }
+    pub fn clear(&self) {
+        self.0.lock().clear();
     }
     pub fn put(&self, caps: u32, b: BackConn, ctx: u128) {
         self.0.lock().entry(caps).or_default().push((b, ctx));

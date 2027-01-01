@@ -45,7 +45,22 @@ struct Link {
     back: AtomicU64,
     was_up: AtomicBool,
     away: AtomicBool,
-    timeout: Duration,
+    timeout: Patience,
+}
+
+/// How long to wait for a node. Can change.
+#[derive(Clone)]
+pub struct Patience(Arc<AtomicU64>);
+impl Patience {
+    pub fn new(t: Duration) -> Self {
+        Patience(Arc::new(AtomicU64::new(t.as_millis() as u64)))
+    }
+    pub fn get(&self) -> Duration {
+        Duration::from_millis(self.0.load(Relaxed))
+    }
+    pub fn set(&self, t: Duration) {
+        self.0.store(t.as_millis() as u64, Relaxed);
+    }
 }
 
 enum Slot {
@@ -102,7 +117,7 @@ pub struct Reply {
 }
 
 impl Peer {
-    pub(super) fn connect(record: Record, secret: [u8; 32], timeout: Duration) -> Arc<Self> {
+    pub(super) fn connect(record: Record, secret: [u8; 32], timeout: Patience) -> Arc<Self> {
         let link = Arc::new(Link {
             address: record.address.clone(),
             label: record.label(),
@@ -157,7 +172,7 @@ impl Peer {
         live.pending.lock().as_mut().context("connection lost")?.insert(id, Slot::For(tx));
         let lease = matches!(ask, Ask::Get { lease: true, .. }).then_some(key);
         let mut w = Waiting { live: live.clone(), id, rx, lease };
-        let t = self.link.timeout;
+        let t = self.link.timeout.get();
         let sent = tokio::time::timeout(t, live.tx.send(wire::frame(id, ask, data))).await;
         ensure!(matches!(sent, Ok(Ok(()))), "cannot send");
         let (mut limit, mut waited, mut more) = (t, false, 10);
@@ -304,7 +319,7 @@ impl Link {
         };
         // Something is always on its way, so that silence means that the node is gone.
         let check = async {
-            let every = (self.timeout / 2).max(Duration::from_millis(50)).min(super::QUIET / 6);
+            let every = (self.timeout.get() / 2).max(Duration::from_millis(50)).min(super::QUIET / 6);
             let ping = Ask::Stats { group: String::new() };
             loop {
                 let asked = live.now();
@@ -314,7 +329,7 @@ impl Link {
                 let silent = || live.heard.load(Relaxed) < asked;
                 tokio::time::sleep(every).await;
                 if silent() {
-                    tokio::time::sleep(self.timeout.saturating_sub(every)).await;
+                    tokio::time::sleep(self.timeout.get().saturating_sub(every)).await;
                 }
                 // It cannot answer before it has all of a large result.
                 while silent() && live.large.load(Relaxed) && live.silent_for() < super::QUIET {

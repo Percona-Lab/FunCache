@@ -1,6 +1,6 @@
 //! HTTP interface for operators: status, query statistics, rules, flushes, Prometheus metrics.
 
-use crate::app::{App, NodeInfo};
+use crate::app::{App, Common, NodeInfo};
 use crate::config::{Compress, Mcp, Quota, Share};
 use crate::dbload::DbLimits;
 use crate::limiter::Limiter;
@@ -8,12 +8,13 @@ use crate::mcp::{self, Access};
 use crate::policy::{Change, InTransaction, No, QueryRule, Reads, Source, TableRule, UserRule};
 use crate::report::{self, pct};
 use crate::sharing;
+use crate::state::Code;
 use crate::stats::{self, BUCKETS_US, Digest, HistCounts, Row, SOURCE_NAMES, now_ms};
 use crate::tenants::{Tenant, UsageCounts};
-use crate::topology::Server;
+use crate::topology::{Server, View};
 use crate::usage::{Used, hour, hour_text};
 use anyhow::Result;
-use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::extract::{FromRef, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware::{Next, from_fn_with_state};
@@ -39,7 +40,23 @@ impl From<anyhow::Error> for Fail {
 }
 type Out = Result<Json<Value>, Fail>;
 /// All server groups; at least one.
-type S = State<Arc<Vec<Arc<App>>>>;
+type S = State<Groups>;
+#[derive(Clone)]
+struct Groups(Arc<Vec<Arc<App>>>);
+impl std::ops::Deref for Groups {
+    type Target = Vec<Arc<App>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+/// The groups can come and go.
+#[derive(Clone)]
+struct Process(Arc<Common>);
+impl FromRef<Process> for Groups {
+    fn from_ref(p: &Process) -> Self {
+        Groups(p.0.groups.load_full())
+    }
+}
 
 #[derive(Deserialize)]
 struct AskGroup {
@@ -61,9 +78,10 @@ fn names(all: &[Arc<App>]) -> String {
 
 /// For requests about one group.
 struct One(Arc<App>);
-impl FromRequestParts<Arc<Vec<Arc<App>>>> for One {
+impl FromRequestParts<Process> for One {
     type Rejection = Fail;
-    async fn from_request_parts(p: &mut Parts, all: &Arc<Vec<Arc<App>>>) -> Result<Self, Fail> {
+    async fn from_request_parts(p: &mut Parts, all: &Process) -> Result<Self, Fail> {
+        let all = &Groups::from_ref(all);
         match &chosen(all, &p.uri)?[..] {
             [a] => Ok(One(a.clone())),
             v => Err(Fail(StatusCode::BAD_REQUEST, format!("say which server group (--server-group): {}", names(v)))),
@@ -71,12 +89,12 @@ impl FromRequestParts<Arc<Vec<Arc<App>>>> for One {
     }
 }
 
-pub fn router(all: Vec<Arc<App>>) -> Router {
-    let app = Arc::new(all);
-    let mode = app[0].cfg.admin.mcp;
+pub fn router(common: &Arc<Common>) -> Router {
+    let app = Process(common.clone());
     let api = Router::new()
         .route("/metrics", get(metrics))
         .route("/v1/status", get(status))
+        .route("/v1/state", get(show_state))
         .route("/v1/groups", get(groups))
         .route("/v1/users", get(users))
         .route("/v1/usage", get(usage))
@@ -94,17 +112,30 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
         .route("/v1/flush", post(flush))
         .route("/v1/trace", get(trace_status).post(trace_start).delete(trace_stop))
         .route("/v1/trace/data", get(trace_data))
+        .route("/v1/reload", post(reload))
         .route("/v1/mirror", get(mirror).patch(patch_mirror))
         .with_state(app.clone());
-    let all = match mode {
-        Mcp::Off => api,
-        _ => api.clone().merge(Router::new().route("/mcp", post(mcp::serve)).with_state(mcp::Inside(api))),
-    };
-    all.layer(from_fn_with_state(app, auth))
+    let mcp = Router::new().route("/mcp", post(mcp::serve)).with_state(mcp::Inside(api.clone()));
+    api.merge(mcp).layer(from_fn_with_state(app, auth))
 }
 
-async fn auth(State(app): S, mut req: Request, next: Next) -> Response {
-    let cfg = &app[0].cfg.admin;
+/// For programs: see `crate::state`.
+async fn show_state(State(p): State<Process>) -> Json<Value> {
+    Json(crate::state::show(&p.0, None))
+}
+
+/// Read the configuration file again.
+async fn reload(State(p): State<Process>) -> Out {
+    let r = p.0.reload.get().ok_or_else(|| Fail(StatusCode::SERVICE_UNAVAILABLE, "not started yet".into()))?;
+    r.reload(&p.0).await?;
+    Ok(Json(json!(r.status())))
+}
+
+async fn auth(State(p): State<Process>, mut req: Request, next: Next) -> Response {
+    let cfg = &p.0.cfg.admin;
+    if cfg.mcp == Mcp::Off && req.uri().path() == "/mcp" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut access = Access::Full;
     if let Some(t) = cfg.token() {
         let given = req
@@ -179,7 +210,7 @@ async fn trace_status(One(a): One) -> Out {
             "read_your_writes": c.cache.read_your_writes,
             "prefetch": { "enabled": c.prefetch.enabled, "min_hits": c.prefetch.min_hits, "max_age_ms": c.prefetch.max_age.0,
                 "concurrency": c.prefetch.concurrency, "max_slowdown": c.prefetch.max_slowdown, "max_saturation": c.prefetch.max_saturation, "borrow_max_ms": c.prefetch.borrow_max.0, "account": c.prefetch.login().is_some() },
-            "invalidation": { "enabled": a.changes.on, "by": a.changes.by(), "min_ttl_ms": c.invalidation.min_ttl.0, "fallback_ttl_ms": c.invalidation.fallback_ttl.0 },
+            "invalidation": { "enabled": a.changes.on(), "by": a.changes.by(), "min_ttl_ms": c.invalidation.min_ttl.0, "fallback_ttl_ms": c.invalidation.fallback_ttl.0 },
             "shared": a.shared.is_some().then(|| json!({ "share": format!("{:?}", c.shared.share), "min_ttl_ms": c.shared.min_ttl.0, "lookup_us": latency })),
             "pool": c.pool.enabled,
         },
@@ -188,15 +219,17 @@ async fn trace_status(One(a): One) -> Out {
 
 /// Examples have values from queries: not for those who may only read.
 async fn mirror(One(a): One, Extension(access): Extension<Access>) -> Out {
-    Ok(Json(match &a.mirror {
+    Ok(Json(match &*a.mirror.load() {
         Some(m) => m.status(access == Access::Full),
         None => json!({ "configured": false, "server_group": a.cfg.cluster, "on": false }),
     }))
 }
 /// Of this proxy, until it is started again.
 async fn patch_mirror(One(a): One, Json(c): Json<crate::mirror::Change>) -> Out {
-    let m =
-        a.mirror.as_ref().ok_or_else(|| anyhow::anyhow!("set [mirror] address and user in the configuration first"))?;
+    let m = a
+        .mirror
+        .load_full()
+        .ok_or_else(|| anyhow::anyhow!("set [mirror] address and user in the configuration first"))?;
     m.change(&c)?;
     Ok(Json(m.status(true)))
 }
@@ -272,12 +305,12 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
                 Source::User => "the rule for the user",
                 Source::Table => "the rules for its tables",
             });
-            if a.changes.on {
-                let m = policy.mins(&q.user, &d, &reads, hints, a.changes.min_ttl);
+            if a.changes.on() {
+                let m = policy.mins(&q.user, &d, &reads, hints, a.changes.min_ttl());
                 v["min_ttl_ms"] = json!(m.least.min(g.ttl_ms));
                 v["ends_early"] = json!(match m.unknown {
                     true => "when any table changes, because it is not known which ones it reads",
-                    false if a.changes.writes => "when a write to one of its tables passes through FunCache",
+                    false if a.changes.writes() => "when a write to one of its tables passes through FunCache",
                     false => "when one of its tables changes",
                 });
             }
@@ -314,7 +347,7 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
         v["rule"] = json!(r);
     }
     let q_min = rule.and_then(|q| q.min_ttl);
-    if !a.changes.on && (min(sc.directive.or(hints.session).and_then(|d| d.min_ttl_ms)) || min(q_min)) {
+    if !a.changes.on() && (min(sc.directive.or(hints.session).and_then(|d| d.min_ttl_ms)) || min(q_min)) {
         notes
             .push("min_ttl has no effect: this server group does not follow changes in the database ([invalidation]).");
     }
@@ -530,7 +563,7 @@ async fn changes(State(all): S, uri: Uri) -> Out {
 }
 fn changes_of(a: &App) -> Value {
     let (c, t) = (&a.changes, a.reg.stripes.totals());
-    if !c.on {
+    if !c.on() {
         return json!({ "server_group": a.cfg.cluster, "enabled": false });
     }
     let b = c.beat();
@@ -552,7 +585,7 @@ fn changes_of(a: &App) -> Value {
         "views_of_unknown_content": b.unknown_views,
         "databases_followed": b.databases,
         "databases_not_followed": b.missing,
-        "min_ttl_ms": c.min_ttl,
+        "min_ttl_ms": c.min_ttl(),
         // Queries that went to the database because of changes, and how many of the results were younger than this.
         "asked_again": t.changed,
         "asked_again_younger_than": by_age,
@@ -564,21 +597,23 @@ async fn servers(State(all): S, uri: Uri) -> Out {
     Ok(Json(chosen(&all, &uri)?.iter().flat_map(|a| servers_of(a)).collect()))
 }
 
-/// Role of a server for the proxy: primary, read, or none.
-fn servers_of(a: &App) -> Vec<Value> {
-    let v = a.backend.servers.now();
-    let role = |s: &Arc<Server>| match () {
+/// What a server is for the proxy.
+pub fn role_of(v: &View, s: &Arc<Server>) -> &'static str {
+    match () {
         _ if v.primary.as_ref().is_some_and(|p| Arc::ptr_eq(p, s)) => "primary",
         _ if v.reads.iter().any(|r| Arc::ptr_eq(r, s)) => "replica",
         _ => "not used",
-    };
+    }
+}
+fn servers_of(a: &App) -> Vec<Value> {
+    let v = a.backend.servers.now();
     let one = |s: &Arc<Server>| {
         let seen = s.seen.load();
         json!({
             "server_group": a.cfg.cluster,
             "address": s.address,
-            "found": !s.configured,
-            "role": role(s),
+            "found": !s.configured(),
+            "role": role_of(&v, s),
             "version": s.info.load().as_ref().map(|i| i.version.clone()),
             "sessions": s.sessions.load(Relaxed),
             "connects": s.connects.load(Relaxed),
@@ -612,10 +647,12 @@ async fn status_of(a: &App) -> Value {
     let t = a.reg.stripes.totals();
     let mut v = json!({
         "node": a.node,
+        "name": a.common.name,
         "server_group": a.cfg.cluster,
         "version": crate::version::VERSION,
         "tree": crate::version::TREE,
         "uptime_s": (now_ms() - a.started) / 1000,
+        "config": a.common.reload.get().map(|r| r.status()),
         "backend": {
             "address": p.map(|p| p.address.clone()),
             "version": p.and_then(|p| Some(p.info.load().as_ref()?.version.clone())),
@@ -642,12 +679,13 @@ async fn status_of(a: &App) -> Value {
         "memory": { "process": crate::memory::process(), "in_use": crate::memory::allocated(),
             "overhead": crate::memory::overhead() },
         "shared_state": state,
+        "foundationdb": a.state.as_ref().map(|_| a.common.about.foundationdb(&a.common, state == "ok")),
         "invalidation": changes_of(a),
         "running_queries_shared_by_clients": a.local().flights.len(),
         "totals": totals(a),
         "nodes": nodes,
     });
-    if let Some(m) = &a.mirror {
+    if let Some(m) = &*a.mirror.load() {
         let f = m.figures();
         let servers = f
             .servers
@@ -688,7 +726,7 @@ fn totals(a: &App) -> Value {
 /// The last day if not said otherwise, so that a new problem is not hidden by the months before. None: since the start.
 fn period(a: &App, since: Option<&str>) -> Result<Option<u64>, Fail> {
     match since {
-        None => Ok(a.history.as_ref().map(|_| report::DAY_MS)),
+        None => Ok(a.history.load().as_ref().map(|_| report::DAY_MS)),
         Some("start") => Ok(None),
         Some(s) => match crate::sql::parse_duration_ms(s).filter(|m| *m > 0) {
             None => {
@@ -700,15 +738,15 @@ fn period(a: &App, since: Option<&str>) -> Result<Option<u64>, Fail> {
 }
 
 /// What the connections do now.
-struct Connections {
+pub struct Connections {
     clients: u64,
-    active: u64,
-    in_transaction: u64,
+    pub active: u64,
+    pub in_transaction: u64,
     back: u64,
     back_active: u64,
     pool: u64,
 }
-fn connections(a: &App) -> Connections {
+pub fn connections(a: &App) -> Connections {
     let [active, in_transaction] = a.reg.stripes.doing();
     let servers = a.backend.servers.servers.load();
     let sum = |f: fn(&Server) -> u64| servers.iter().map(|s| f(s)).sum();
@@ -1052,6 +1090,7 @@ pub fn metrics_text(all: &[Arc<App>]) -> String {
         p.cluster = a.cfg.cluster.clone();
         metrics_of(a, &mut p);
     }
+    let names: Vec<&str> = all.iter().map(|a| a.cfg.cluster.as_str()).collect();
     // Of the process, not of a server group.
     p.cluster.clear();
     let e = &all[0].common.ending;
@@ -1063,11 +1102,34 @@ pub fn metrics_text(all: &[Arc<App>]) -> String {
         "Connections ended because the proxy stops: they were idle, had finished their work, or had not in time.",
         &[("idle", n(&e.idle)), ("finished", n(&e.finished)), ("cut", n(&e.cut))],
     );
+    problems(&mut p, &all[0].common, &names);
     p.metrics.concat()
 }
 
+/// A line for each code, also if there is none of it: then an alert is easy to write.
+fn problems(p: &mut Page, c: &Common, groups: &[&str]) {
+    p.head("problems", "gauge", "Problems that exist now, as in GET /v1/state.");
+    let all = c.about.problems();
+    let mut line = |code: Code, group: Option<&str>| {
+        let n = all.iter().filter(|x| x.code == code && x.server_group.as_deref() == group).count();
+        let name = code.name();
+        let labels = [("code", name.as_str()), ("db_cluster", group.unwrap_or(""))];
+        p.line("problems", &labels[..1 + group.is_some() as usize], n as f64);
+    };
+    for (code, of_group) in Code::ALL {
+        match of_group {
+            true => groups.iter().for_each(|g| line(code, Some(g))),
+            false => line(code, None),
+        }
+    }
+    p.head("certificate_expires_seconds", "gauge", "How long the certificate in this file is still valid.");
+    for (file, left) in c.about.certificates() {
+        p.line("certificate_expires_seconds", &[("file", &file)], left);
+    }
+}
+
 /// Of a process that is only a cache node.
-pub fn node_metrics(s: &crate::shared::store::Store) -> String {
+pub fn node_metrics(c: &Common, s: &crate::shared::store::Store) -> String {
     let mut p = Page::default();
     p.head("info", "gauge", "The version of FunCache.");
     p.line("info", &[("version", crate::version::VERSION), ("tree", crate::version::TREE)], 1.0);
@@ -1091,6 +1153,7 @@ pub fn node_metrics(s: &crate::shared::store::Store) -> String {
     ] {
         p.one(name, kind, help, v);
     }
+    problems(&mut p, c, &[]);
     p.metrics.concat()
 }
 
@@ -1151,7 +1214,7 @@ fn metrics_of(a: &App, p: &mut Page) {
         "Database time of queries that could not use the cache.",
         &used(t.not_cached_us.map(secs)),
     );
-    if a.changes.on && !a.changes.writes {
+    if a.changes.on() && !a.changes.writes() {
         let (c, b) = (&a.changes, a.changes.beat());
         p.one(
             "changes_followed",
@@ -1190,7 +1253,7 @@ fn metrics_of(a: &App, p: &mut Page) {
             t.unconfirmed,
         );
     }
-    if let Some(m) = &a.mirror {
+    if let Some(m) = &*a.mirror.load() {
         let f = m.figures();
         p.one("mirror_on", "gauge", "1 if SELECTs are mirrored to another server.", f.on as u8 as f64);
         p.head(
@@ -1639,7 +1702,7 @@ fn metrics_of(a: &App, p: &mut Page) {
                 ("database", |c| c.calls.saturating_sub(c.hits()) as f64),
             ],
         );
-        if a.changes.on {
+        if a.changes.on() {
             each(
                 "query_changed_total",
                 "Calls that went to the database because data had changed since the result was stored.",

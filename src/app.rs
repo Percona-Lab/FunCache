@@ -7,6 +7,7 @@ use crate::config::Quota;
 use crate::dbload::{DEMAND, DbLimits, PATTERN, Slots};
 use crate::invalidate::Changes;
 use crate::limiter::{Limiter, Rate, Work};
+use crate::live::Live;
 use crate::mirror::Mirror;
 use crate::mysql::auth::Rsa;
 use crate::mysql::backend::{Backend, Dedicated, Exec};
@@ -22,16 +23,16 @@ use crate::tenants::{Refused, Seat, Tenant, Tenants};
 use crate::topology::Server;
 use crate::usage::{Ledger, Used, hour};
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::future::{Either, OptionFuture, select};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 /// A refresh handed to an idle client session.
 pub struct Job {
@@ -77,8 +78,14 @@ pub struct Handle {
 /// What all server groups in this process share.
 pub struct Common {
     pub node: String,
+    /// Chosen by people; by default that of the host.
+    pub name: String,
+    pub about: crate::state::State,
     pub started: u64,
-    pub cfg: Config,
+    pub cfg: Live<Config>,
+    /// Server groups, in the order of the configuration.
+    pub groups: ArcSwap<Vec<Arc<App>>>,
+    pub reload: OnceLock<Arc<crate::reload::Reloader>>,
     pub state: Option<Arc<Fdb>>,
     /// The nodes with the shared cache.
     pub cluster: Option<Arc<Cluster>>,
@@ -87,15 +94,20 @@ pub struct Common {
     /// The parts of cache.local_size that groups have for themselves.
     parts: Mutex<HashMap<String, u64>>,
     pub rsa: Rsa,
-    pub tls: Option<Acceptor>,
+    pub tls: ArcSwapOption<Acceptor>,
     /// The same for PostgreSQL.
-    pub pg_tls: Option<Acceptor>,
+    pub pg_tls: ArcSwapOption<Acceptor>,
     /// For requests to cancel a query of PostgreSQL: which server has given out this key.
     pub cancel: DashMap<Bytes, (Arc<App>, Arc<Server>)>,
     /// Client connections of all groups.
     pub open: AtomicU64,
     next_conn: AtomicU32,
     pub ending: crate::drain::Ending,
+}
+
+fn host_name() -> String {
+    let read = |f: &str| std::fs::read_to_string(f).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    read("/proc/sys/kernel/hostname").or_else(|| read("/etc/hostname")).unwrap_or_else(|| "funcache".into())
 }
 
 impl Common {
@@ -109,19 +121,23 @@ impl Common {
         let cluster = state.clone().map(|s| Cluster::new(s, cfg.shared.timeout.get()));
         Ok(Common {
             node: format!("{node:016x}"),
+            name: cfg.name.clone().unwrap_or_else(host_name),
+            about: Default::default(),
             started: now_ms(),
             state,
             cluster,
             local: Arc::new(Local::new(cfg.cache.local_size.0, cfg.cache.max_result.0)),
             parts: Default::default(),
             rsa: Rsa::generate()?,
-            tls: acceptor(&cfg.tls, None)?,
-            pg_tls: acceptor(&cfg.tls, Some("postgresql"))?,
+            tls: ArcSwapOption::new(acceptor(&cfg.tls, None)?.map(Arc::new)),
+            pg_tls: ArcSwapOption::new(acceptor(&cfg.tls, Some("postgresql"))?.map(Arc::new)),
             cancel: DashMap::new(),
             open: AtomicU64::new(0),
             next_conn: AtomicU32::new(0),
             ending: Default::default(),
-            cfg,
+            groups: Default::default(),
+            reload: Default::default(),
+            cfg: Live::new(cfg),
         })
     }
 
@@ -132,12 +148,18 @@ impl Common {
     }
 
     /// Give a group a part of local memory for itself, or none. What is left is for the others.
-    fn set_part(&self, group: &str, size: Option<u64>) {
+    pub fn set_part(&self, group: &str, size: Option<u64>) {
         let mut parts = self.parts.lock();
         match size {
             Some(s) => parts.insert(group.into(), s),
             None => parts.remove(group),
         };
+        drop(parts);
+        self.resize();
+    }
+    /// Memory for the groups without a part for themselves.
+    pub fn resize(&self) {
+        let parts = self.parts.lock();
         let rest = self.cfg.cache.local_size.0.saturating_sub(parts.values().sum()).max(1 << 20);
         self.local.resize(rest);
     }
@@ -157,7 +179,11 @@ impl Common {
 /// One server group.
 pub struct App {
     pub common: Arc<Common>,
-    pub cfg: Config,
+    pub cfg: Live<Config>,
+    /// What runs for it, by purpose.
+    tasks: Mutex<Vec<(&'static str, tokio::task::AbortHandle)>>,
+    /// It was removed from the configuration.
+    pub gone: watch::Sender<bool>,
     pub node: String,
     pub started: u64,
     pub policy: ArcSwap<Policy>,
@@ -173,7 +199,7 @@ pub struct App {
     /// Connections of the group to other proxies.
     pub elsewhere: AtomicU64,
     pub ledger: Ledger,
-    pub history: Option<History>,
+    pub history: ArcSwapOption<History>,
     local: ArcSwap<Local>,
     /// As it applies now.
     pub quota: ArcSwap<Quota>,
@@ -182,7 +208,7 @@ pub struct App {
     pub state: Option<Arc<Fdb>>,
     pub backend: Arc<Backend>,
     /// Another server gets copies of queries.
-    pub mirror: Option<Arc<Mirror>>,
+    pub mirror: ArcSwapOption<Mirror>,
     pub dedicated: Dedicated,
     /// The same for PostgreSQL: connections of the prefetch account, and the state each was left in.
     pub pg_dedicated: Mutex<Vec<(crate::pgsql::auth::Own, u128)>>,
@@ -202,7 +228,16 @@ pub struct App {
     pub conn_ids: DashMap<u32, Open>,
     /// Did FoundationDB answer the last time?
     pub state_answers: AtomicBool,
+    /// Grows with each change of the rules.
+    pub rules_version: AtomicU64,
     change_lock: Mutex<()>,
+}
+
+/// What has to be made for other settings, and can fail.
+pub struct Made {
+    pub tls: Option<Arc<tokio_rustls::TlsConnector>>,
+    /// Another one, or none, instead of the one there is.
+    pub mirror: Option<Option<Arc<Mirror>>>,
 }
 
 /// A server that has not answered for this long, and has been replaced, will not answer its sessions either.
@@ -249,11 +284,11 @@ impl App {
             patterns: Default::default(),
             elsewhere: AtomicU64::new(0),
             ledger: Default::default(),
-            history: cfg.stats.history.then(Default::default),
+            history: ArcSwapOption::new(cfg.stats.history.then(Default::default)),
             reg,
             shared,
             state,
-            mirror: Mirror::new(&cfg, &backend)?,
+            mirror: ArcSwapOption::new(Mirror::new(&cfg, &backend)?),
             backend,
             dedicated: Default::default(),
             pg_dedicated: Default::default(),
@@ -267,8 +302,11 @@ impl App {
             sessions: DashMap::new(),
             conn_ids: DashMap::new(),
             state_answers: AtomicBool::new(true),
+            rules_version: AtomicU64::new(0),
             change_lock: Mutex::new(()),
-            cfg,
+            tasks: Default::default(),
+            gone: watch::Sender::new(false),
+            cfg: Live::new(cfg),
         };
         app.set_quota(quota);
         Ok(app)
@@ -278,6 +316,87 @@ impl App {
         if let Some(t) = told {
             self.told.insert(key, Arc::new(t.of(s.created)));
         }
+    }
+
+    /// Run something for as long as this group exists.
+    pub fn spawn(&self, purpose: &'static str, f: impl Future<Output = ()> + Send + 'static) {
+        let mut all = self.tasks.lock();
+        all.retain(|t| !t.1.is_finished());
+        all.push((purpose, tokio::spawn(f).abort_handle()));
+    }
+    pub fn end_tasks(&self, purpose: &str) {
+        self.tasks.lock().retain(|t| {
+            let ends = t.0 == purpose;
+            if ends {
+                t.1.abort();
+            }
+            !ends
+        });
+    }
+    pub fn gone(&self) -> bool {
+        *self.gone.borrow()
+    }
+
+    /// Other settings while it runs. They were checked before, and `tls` and `mirror` were made with them.
+    pub async fn apply(self: &Arc<Self>, cfg: Config, made: Made) {
+        let old = self.cfg.clone();
+        let differs = |f: fn(&Config) -> String| f(&old) != f(&cfg);
+        let log = differs(|c| format!("{:?} {:?}", c.invalidation, c.monitor));
+        let servers = log || differs(|c| format!("{:?} {:?} {:?}", c.backend, c.pool, c.reads.max_lag));
+        let refreshes = differs(|c| format!("{:?}", c.prefetch));
+        let follows = |c: &Config| (c.invalidation.enabled, c.invalidation.writes);
+        let quotas = differs(|c| format!("{:?} {:?} {:?}", c.quota, c.user_quota, c.user_quotas));
+        self.cfg.set(cfg);
+        let cfg = &*self.cfg;
+        if servers {
+            self.backend.apply(cfg, made.tls);
+        }
+        if log {
+            crate::invalidate::stop(self).await;
+            self.changes.set(&cfg.invalidation);
+            if follows(&old) != follows(cfg) {
+                self.forget_results();
+            }
+            crate::invalidate::start(self);
+        }
+        if refreshes {
+            self.refreshes.set(&cfg.prefetch);
+            self.dedicated.clear();
+            self.pg_dedicated.lock().clear();
+        }
+        match made.mirror {
+            Some(new) => self.mirror.swap(new).iter().for_each(|old| old.retire()),
+            None => self.mirror.load().iter().for_each(|m| m.apply(&cfg.mirror)),
+        }
+        if cfg.stats.history != old.stats.history {
+            self.history.store(cfg.stats.history.then(Default::default));
+        }
+        self.reg.set_sample(cfg.stats.sample);
+        if quotas {
+            self.tenants.configure(cfg);
+            self.apply_limits(&self.policy.load().rules);
+        }
+        // Sessions look at the settings again with their next query.
+        self.policy.rcu(|p| Policy { generation: p.generation + 1, ..Policy::clone(p) });
+    }
+    /// Remove what the local cache has of this group.
+    fn forget_results(&self) {
+        self.local().retain(|e| !Arc::ptr_eq(&e.spec.ctx.stats, &self.reg.stripes));
+    }
+    /// The group was removed: what ran for it ends, and its memory is free for others. Its sessions have ended.
+    pub async fn remove(&self) {
+        crate::invalidate::stop(self).await;
+        self.backend.servers.stop();
+        self.tasks.lock().drain(..).for_each(|t| t.1.abort());
+        if let Some(m) = self.mirror.swap(None) {
+            m.retire();
+        }
+        self.account().await;
+        if let Some(s) = &self.state {
+            let _ = s.forget_node(&self.node).await;
+        }
+        self.forget_results();
+        self.common.set_part(&self.cfg.cluster, None);
     }
 
     pub fn mongodb(&self) -> bool {
@@ -317,6 +436,9 @@ impl App {
 
     /// For a user that the server has let in.
     pub fn seat(&self, user: &str) -> Result<Seat, Refused> {
+        if self.gone() {
+            return Err(Refused::Suspended);
+        }
         if self.quota.load().suspended == Some(true) { Err(Refused::Suspended) } else { self.tenants.seat(user) }
     }
     pub fn suspended(&self, user: &str) -> bool {
@@ -387,9 +509,6 @@ impl App {
     /// Is a session where it belongs? Reading from the primary is always correct, so sessions that were placed there
     /// for lack of a replica stay.
     pub fn right_server(&self, c: &Open) -> bool {
-        if !self.backend.servers.monitored() {
-            return true;
-        }
         let v = self.backend.servers.now();
         let is = |s: &Arc<Server>| Arc::ptr_eq(s, &c.server);
         // While there is no primary, there is no better place to go.
@@ -457,13 +576,7 @@ impl App {
                 p.rules.tables.len(),
                 p.rules.queries.len()
             );
-            let quota = self.cfg.quota.with(p.rules.quota.as_ref().unwrap_or(&Quota::default())).effective();
-            if quota != **self.quota.load() {
-                let text = serde_json::to_string(&quota).unwrap_or_default();
-                tracing::info!("server group {}: new limits {text}", self.cfg.cluster);
-                self.set_quota(quota);
-            }
-            self.tenants.apply(&p.rules.user_quotas, &self.local());
+            self.apply_limits(&p.rules);
             let limited: HashMap<u64, u64> = (p.rules.queries.iter())
                 .filter_map(|(id, q)| Some((u64::from_str_radix(id, 16).ok()?, q.database_running?)))
                 .collect();
@@ -478,6 +591,17 @@ impl App {
             self.policy.store(Arc::new(p));
             self.conn_ids.iter().filter(|c| self.suspended(&c.user.lock())).for_each(|c| c.cut.notify_one());
         }
+    }
+
+    /// From the configuration, and what was set while running.
+    fn apply_limits(&self, rules: &Rules) {
+        let quota = self.cfg.quota.with(rules.quota.as_ref().unwrap_or(&Quota::default())).effective();
+        if quota != **self.quota.load() {
+            let text = serde_json::to_string(&quota).unwrap_or_default();
+            tracing::info!("server group {}: new limits {text}", self.cfg.cluster);
+            self.set_quota(quota);
+        }
+        self.tenants.apply(&rules.user_quotas, &self.local());
     }
 
     /// Add what was used since the last time to the records.
@@ -564,7 +688,7 @@ impl App {
             }
             return Ok(());
         };
-        let (mut rules, mut flushes, version, _) = match s.load().await {
+        let (mut rules, mut flushes, mut version, _) = match s.load().await {
             Ok(x) => x,
             // The application needs its database also when the shared cache is not there.
             Err(e) => {
@@ -578,9 +702,10 @@ impl App {
             if let Some(r) = from_file()? {
                 tracing::info!("importing rules from the policy file into FoundationDB");
                 s.change(&r.changes().collect::<Vec<_>>()).await?;
-                (rules, flushes, ..) = s.load().await?;
+                (rules, flushes, version, _) = s.load().await?;
             }
         }
+        self.rules_version.store(version, Relaxed);
         self.set_policy(Policy { rules, flushes, ..Default::default() });
         Ok(())
     }
@@ -595,7 +720,8 @@ impl App {
         }
         if let Some(s) = &self.state {
             s.change(&changes).await?;
-            let (rules, flushes, ..) = s.load().await?;
+            let (rules, flushes, version, _) = s.load().await?;
+            self.rules_version.store(version, Relaxed);
             self.set_policy(Policy { rules, flushes, ..Default::default() });
             return Ok(());
         }
@@ -905,9 +1031,7 @@ async fn probe(c: &Cluster) -> Result<()> {
 pub fn start_tasks(app: &Arc<App>) {
     app.backend.start_monitoring();
     crate::invalidate::start(app);
-    if app.backend.servers.monitored() {
-        tokio::spawn(app.clone().follow_servers());
-    }
+    app.spawn("servers", app.clone().follow_servers());
     let a = app.clone();
     let rt = tokio::runtime::Handle::current();
     let _ = std::thread::Builder::new().name("schedule".into()).spawn(move || {
@@ -918,14 +1042,14 @@ pub fn start_tasks(app: &Arc<App>) {
     let a = app.clone();
     let _ = std::thread::Builder::new().name("expire".into()).spawn(move || crate::prefetch::expire(a));
     let a = app.clone();
-    tokio::spawn(async move {
+    app.spawn("work", async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             a.backend.expire_idle();
         }
     });
     let a = app.clone();
-    tokio::spawn(async move {
+    app.spawn("work", async move {
         let mut i = 0;
         loop {
             i = (i + 1) % 4;
@@ -941,7 +1065,7 @@ pub fn start_tasks(app: &Arc<App>) {
         }
     });
     let a = app.clone();
-    tokio::spawn(async move {
+    app.spawn("work", async move {
         let mut last = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -956,18 +1080,16 @@ pub fn start_tasks(app: &Arc<App>) {
             }
         }
     });
-    if app.history.is_some() {
-        let a = app.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                a.history.iter().for_each(|h| h.tick(&a.reg));
-            }
-        });
-    }
+    let a = app.clone();
+    app.spawn("history", async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            a.history.load().iter().for_each(|h| h.tick(&a.reg));
+        }
+    });
     if let Some(s) = app.state.clone() {
         let a = app.clone();
-        tokio::spawn(async move {
+        app.spawn("work", async move {
             while a.policy.load().unread {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 match a.load_rules().await {
@@ -978,7 +1100,8 @@ pub fn start_tasks(app: &Arc<App>) {
             }
             loop {
                 match s.load().await {
-                    Ok((rules, flushes, _, changed)) => {
+                    Ok((rules, flushes, version, changed)) => {
+                        a.rules_version.store(version, Relaxed);
                         a.set_policy(Policy { rules, flushes, ..Default::default() });
                         // The timeout covers a lost watch.
                         let _ = tokio::time::timeout(Duration::from_secs(10), changed).await;
@@ -991,7 +1114,7 @@ pub fn start_tasks(app: &Arc<App>) {
             }
         });
         let (a, s) = (app.clone(), app.state.clone().unwrap());
-        tokio::spawn(async move {
+        app.spawn("work", async move {
             let mut last: HashMap<String, u64> = HashMap::new();
             loop {
                 if let Err(e) = publish(&a, &s, &mut last).await {
@@ -1003,7 +1126,7 @@ pub fn start_tasks(app: &Arc<App>) {
     }
     if let Some(s) = app.shared.clone() {
         let a = app.clone();
-        tokio::spawn(async move {
+        app.spawn("work", async move {
             if let Some(Err(e)) = OptionFuture::from(a.state.as_ref().map(|s| s.forget_results())).await {
                 tracing::debug!("removing results of older versions: {e:#}");
             }
@@ -1044,6 +1167,8 @@ pub fn start_tasks(app: &Arc<App>) {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
     pub node: String,
+    #[serde(default)]
+    pub name: String,
     pub listen: String,
     pub cluster: String,
     pub started: u64,
@@ -1058,6 +1183,7 @@ fn seen(r: &crate::stats::Row) -> u64 {
 async fn publish(a: &App, s: &Fdb, last: &mut HashMap<String, u64>) -> Result<()> {
     let info = NodeInfo {
         node: a.node.clone(),
+        name: a.common.name.clone(),
         listen: a.cfg.listen.to_string(),
         cluster: a.cfg.cluster.clone(),
         started: a.started,

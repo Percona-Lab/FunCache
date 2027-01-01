@@ -64,7 +64,7 @@ impl Source {
 }
 
 /// An account for connections of our own.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Login {
     pub user: Source,
     pub password: Source,
@@ -150,6 +150,32 @@ macro_rules! log_in {
             }
         }
     }};
+}
+
+/// All files with secrets, by the name of the setting.
+pub fn files(cfg: &Config) -> Vec<(String, String)> {
+    let mut all = vec![];
+    let mut one = |name: String, file: &Option<String>| all.extend(file.clone().map(|f| (name, f)));
+    one("admin.token_file".into(), &cfg.admin.token_file);
+    one("admin.read_token_file".into(), &cfg.admin.read_token_file);
+    for g in cfg.groups() {
+        let n = |s: &str| if cfg.group.is_empty() { s.to_string() } else { format!("group {}: {s}", g.cluster) };
+        let (m, i, p, c) = (&g.monitor, &g.invalidation, &g.prefetch, &g.mirror);
+        for (section, user, password) in [
+            ("monitor", &m.user_file, &m.password_file),
+            ("invalidation", &i.user_file, &i.password_file),
+            ("prefetch", &p.user_file, &p.password_file),
+            ("mirror", &c.user_file, &c.password_file),
+        ] {
+            one(n(&format!("{section}.user_file")), user);
+            one(n(&format!("{section}.password_file")), password);
+        }
+        for (s, a) in &m.servers {
+            one(n(&format!("monitor.servers.{s:?}.user_file")), &a.user_file);
+            one(n(&format!("monitor.servers.{s:?}.password_file")), &a.password_file);
+        }
+    }
+    all
 }
 
 /// At the start: both forms of a setting make no sense, and a file that is not there is a mistake.

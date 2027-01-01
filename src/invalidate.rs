@@ -20,6 +20,7 @@ use crate::topology::Server;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arc_swap::ArcSwapOption;
 use dashmap::DashMap;
+use futures_util::future::OptionFuture;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -55,6 +56,8 @@ pub struct Beat {
     pub server: String,
     pub position: String,
     pub problem: Option<String>,
+    /// The server does not let the account in.
+    pub no_login: bool,
     /// Views whose definition the account may not see: any change of data counts as a change of them.
     pub unknown_views: u64,
     /// PostgreSQL: the databases whose changes are known, in lower case. None = all.
@@ -166,9 +169,9 @@ pub struct Joined {
 pub struct Changes {
     stats: Arc<Stripes>,
     /// Do results end when their data changes?
-    pub on: bool,
+    on: AtomicBool,
     /// Only the writes that pass through FunCache are known.
-    pub writes: bool,
+    writes: AtomicBool,
     /// Without other proxies that tell their changes, and ours.
     alone: bool,
     /// When a client of this proxy last wrote to any table, and to one that is not known.
@@ -177,8 +180,8 @@ pub struct Changes {
     /// Tables that the other proxies have to hear of.
     news: Mutex<BTreeSet<String>>,
     tell: Notify,
-    pub min_ttl: u64,
-    fallback: u64,
+    min_ttl: AtomicU64,
+    fallback: AtomicU64,
     /// All changes up to this number are in `tables`.
     seq: AtomicU64,
     all: AtomicU64,
@@ -205,15 +208,15 @@ impl Changes {
         let i = &cfg.invalidation;
         Changes {
             stats,
-            on: i.enabled || i.writes,
-            writes: i.writes,
+            on: AtomicBool::new(i.enabled || i.writes),
+            writes: AtomicBool::new(i.writes),
             alone: cfg.fdb.cluster_file.is_none(),
             written: AtomicU64::new(0),
             written_all: AtomicU64::new(0),
             news: Default::default(),
             tell: Default::default(),
-            min_ttl: i.min_ttl.0,
-            fallback: i.fallback_ttl.0,
+            min_ttl: AtomicU64::new(i.min_ttl.0),
+            fallback: AtomicU64::new(i.fallback_ttl.0),
             seq: AtomicU64::new(0),
             all: AtomicU64::new(0),
             tables: Default::default(),
@@ -229,13 +232,39 @@ impl Changes {
         }
     }
 
+    pub fn on(&self) -> bool {
+        self.on.load(Relaxed)
+    }
+    pub fn writes(&self) -> bool {
+        self.writes.load(Relaxed)
+    }
+    pub fn min_ttl(&self) -> u64 {
+        self.min_ttl.load(Relaxed)
+    }
+    /// Other settings, while it runs. What was stored before did not follow changes in the same way, so it must not be
+    /// used any more: the caller removes it where it can.
+    pub fn set(&self, i: &crate::config::Invalidation) {
+        self.min_ttl.store(i.min_ttl.0, Relaxed);
+        self.fallback.store(i.fallback_ttl.0, Relaxed);
+        if (self.on(), self.writes()) == (i.enabled || i.writes, i.writes) {
+            return;
+        }
+        let now = now_ms();
+        self.written_all.fetch_max(now, Relaxed);
+        self.written.fetch_max(now, Release);
+        self.working.store(false, Relaxed);
+        *self.confirmed.lock() = None;
+        self.writes.store(i.writes, Relaxed);
+        self.on.store(i.enabled || i.writes, Release);
+    }
+
     /// Do results end with changes?
     pub fn ends_results(&self) -> bool {
-        self.on || self.writes
+        self.on() || self.writes()
     }
     /// For a query that starts now, on data from this time: the changes that it sees for sure.
     pub fn position(&self, created: u64, behind_ms: u64) -> u64 {
-        if !self.on {
+        if !self.on() {
             return 0;
         }
         if behind_ms == 0 {
@@ -249,7 +278,7 @@ impl Changes {
     /// Does a result still show the data as it is, or as old as is accepted?
     /// `pin`: see `Mark::concerns`.
     pub fn check(&self, s: &Times, user: &str, tables: &[String], mins: &Mins, pin: Option<Pin>) -> Result<(), Old> {
-        if !self.on {
+        if !self.on() {
             return Ok(());
         }
         self.allowed(user, s.pos)?;
@@ -259,7 +288,7 @@ impl Changes {
     }
     /// The same for a result in local memory, which remembers what has been checked.
     pub fn check_entry(&self, e: &Entry, user: &str, tables: &[String], mins: &Mins) -> Result<(), Old> {
-        if !self.on {
+        if !self.on() {
             return Ok(());
         }
         // Not remembered: others may share the result.
@@ -284,7 +313,7 @@ impl Changes {
     /// Is there any change that will count sooner or later?
     pub fn any(&self, e: &Entry) -> bool {
         let s = Times { pos: e.s.pos.max(e.checked.load(Relaxed)), ..e.s };
-        self.on && self.changed(&s, u64::MAX, e.spec.tables(), &e.spec.mins, e.pin()).is_err()
+        self.on() && self.changed(&s, u64::MAX, e.spec.tables(), &e.spec.mins, e.pin()).is_err()
     }
     /// Has the user kept all privileges since? Otherwise the server has to decide again.
     pub fn allowed(&self, user: &str, pos: u64) -> Result<(), Old> {
@@ -307,7 +336,7 @@ impl Changes {
 
     /// Are all changes of these tables known? They are all in the same database, unless it is MySQL.
     fn follows(&self, tables: &[String], mins: &Mins) -> bool {
-        self.writes
+        self.writes()
             || self.working.load(Relaxed)
                 && self.databases.load().as_ref().is_none_or(|d| match tables.first() {
                     Some(t) => d.iter().any(|d| t.starts_with(d.as_str())),
@@ -315,12 +344,12 @@ impl Changes {
                 })
     }
     fn confirmed(&self, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
-        let ok = self.follows(tables, mins) || age < self.fallback.max(mins.least);
+        let ok = self.follows(tables, mins) || age < self.fallback.load(Relaxed).max(mins.least);
         if ok { Ok(()) } else { Err(Old::Unconfirmed) }
     }
     /// Has a client of this proxy written anything since the query started?
     fn written_since(&self, s: &Times) -> bool {
-        self.writes && self.written.load(Acquire) >= s.created
+        self.writes() && self.written.load(Acquire) >= s.created
     }
     fn changed(&self, s: &Times, age: u64, tables: &[String], mins: &Mins, pin: Option<Pin>) -> Result<(), Old> {
         let (pos, created) = (s.pos, s.created);
@@ -342,7 +371,7 @@ impl Changes {
     }
     /// A client has written to this table, None = to any: older results end here, at once.
     pub fn stamp(&self, table: Option<&str>) {
-        if !self.writes {
+        if !self.writes() {
             return;
         }
         let now = now_ms();
@@ -358,7 +387,7 @@ impl Changes {
     }
     /// The same when it is done and visible, also for the other proxies.
     pub fn wrote(&self, table: Option<&str>) {
-        if !self.writes {
+        if !self.writes() {
             return;
         }
         self.stamp(table);
@@ -445,7 +474,7 @@ impl Changes {
         }
     }
     fn tick(&self, group: &str) {
-        if self.writes {
+        if self.writes() {
             return;
         }
         let ok = self.confirmed.lock().is_some_and(|t| t.elapsed() < LATE);
@@ -454,17 +483,17 @@ impl Changes {
                 tracing::info!("{group}: following changes in the database");
             } else {
                 let why = self.beat.lock().problem.clone().unwrap_or("no news from the reader".into());
-                let ttl = crate::policy::duration(self.fallback);
+                let ttl = crate::policy::duration(self.fallback.load(Relaxed));
                 tracing::warn!("{group}: changes in the database are not known, using a TTL of {ttl}: {why}");
             }
         }
     }
     /// How changes are found.
     pub fn by(&self) -> Option<&'static str> {
-        self.on.then_some(if self.writes { "writes" } else { "log" })
+        self.on().then_some(if self.writes() { "writes" } else { "log" })
     }
     pub fn working(&self) -> bool {
-        self.on && (self.writes || self.working.load(Relaxed))
+        self.on() && (self.writes() || self.working.load(Relaxed))
     }
     pub fn beat(&self) -> Beat {
         self.beat.lock().clone()
@@ -526,13 +555,24 @@ fn learn(app: &App, news: News) {
     app.changes.apply(news);
 }
 
+/// The tasks that `start` starts.
+const FOLLOW: &str = "changes";
+/// For other settings, or because the group is gone.
+pub async fn stop(app: &App) {
+    app.end_tasks(FOLLOW);
+    // Only if it is ours.
+    if let Some(Err(e)) = OptionFuture::from(app.state.as_ref().map(|s| s.resign())).await {
+        tracing::debug!("giving up reading the log: {e:#}");
+    }
+}
+
 /// Follow the changes, and be the one who reads the log if nobody else does.
 pub fn start(app: &Arc<App>) {
-    if !app.changes.on || app.changes.writes && app.state.is_none() {
+    if !app.changes.on() || app.changes.writes() && app.state.is_none() {
         return;
     }
     let a = app.clone();
-    tokio::spawn(async move {
+    app.spawn(FOLLOW, async move {
         let name = a.cfg.cluster.clone();
         loop {
             match &a.state {
@@ -556,11 +596,11 @@ pub fn start(app: &Arc<App>) {
         }
     });
     let a = app.clone();
-    if app.changes.writes {
-        tokio::spawn(tell(a));
+    if app.changes.writes() {
+        app.spawn(FOLLOW, tell(a));
         return;
     }
-    tokio::spawn(async move {
+    app.spawn(FOLLOW, async move {
         let mut stopping = a.common.ending.stopping.subscribe();
         let read = async {
             loop {
@@ -616,6 +656,8 @@ pub struct Announcer {
     pub beat: Beat,
     /// None = unknown: what is cached can't be trusted.
     pub place: Option<Place>,
+    /// Set before a login: the server, and its connections so far.
+    pub login: Option<(Arc<Server>, u64)>,
     _renew: Option<Abort<()>>,
 }
 
@@ -649,7 +691,11 @@ impl Announcer {
             }))
         });
         let beat = Beat { n: app.changes.beat().n, node: app.node.clone(), ..Default::default() };
-        Announcer { app: app.clone(), beat, place: None, _renew: renew }
+        Announcer { app: app.clone(), beat, place: None, login: None, _renew: renew }
+    }
+
+    pub fn logs_in(&mut self, s: &Arc<Server>) {
+        self.login = Some((s.clone(), s.connects.load(Relaxed)));
     }
 
     async fn run(mut self) {
@@ -669,6 +715,9 @@ impl Announcer {
                 self.place = None;
             }
             let why = format!("{e:#}");
+            // It answered, but did not let us in.
+            let refused = |(s, n): (Arc<Server>, u64)| s.connects.load(Relaxed) > n;
+            self.beat.no_login = self.login.take().is_some_and(refused);
             if self.beat.problem.as_ref() != Some(&why) {
                 tracing::warn!("{}: following changes: {why}", self.app.cfg.cluster);
             }
@@ -723,7 +772,9 @@ impl Announcer {
             let l = async { log_in!(account, |u, p| app.backend.login(&server, u, p, 0).await) };
             tokio::time::timeout(Duration::from_secs(20), l).await.map_err(|_| anyhow!("no answer to the login"))?
         };
+        self.logs_in(&server);
         let mut side = login().await?;
+        self.login = None;
         let kind = Kind::find(&mut side, &server).await?;
         let mut dump = login().await?;
         // Nothing between this and asking for the log: after a reset, the server would leave out changes with numbers that we
@@ -1303,7 +1354,7 @@ mod tests {
     /// A writer that was held up must not put back the time of a later write.
     #[test]
     fn many_write_to_one_table() {
-        let c = Changes { writes: true, ..changes() };
+        let c = Changes { writes: true.into(), ..changes() };
         let (t, m) = (["d.a".to_string()], mins(&[0], false));
         let end = Instant::now() + std::time::Duration::from_millis(500);
         std::thread::scope(|s| {

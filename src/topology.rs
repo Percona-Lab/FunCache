@@ -3,6 +3,7 @@
 //! The monitoring user only looks. Nothing here changes a server; failover is somebody else's job.
 
 use crate::config::{Config, Monitor, Protocol};
+use crate::live::Live;
 use crate::log_in;
 use crate::mongo;
 use crate::mysql::backend::{BackConn, Backend, ServerInfo, rows};
@@ -18,19 +19,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::task::AbortHandle;
 
 type Row = HashMap<String, Option<String>>;
 
 pub struct Server {
     pub address: String,
     /// Named in the configuration, as opposed to found.
-    pub configured: bool,
+    configured: AtomicBool,
     /// For TLS.
     pub name: Option<ServerName<'static>>,
     pub info: ArcSwapOption<ServerInfo>,
     pub seen: ArcSwap<Seen>,
     pub sessions: AtomicU64,
     pub connects: AtomicU64,
+    /// Why the last connection could not be opened.
+    pub away: Mutex<Option<String>>,
     /// Connections of any kind, and those with a command running now.
     pub open: AtomicU64,
     pub active: AtomicU64,
@@ -47,6 +51,9 @@ pub struct Seen {
     pub error: Option<String>,
     /// Since when it does not answer.
     pub down_since: u64,
+    /// It answers, but does not let the monitor in.
+    #[serde(skip)]
+    pub no_login: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -92,10 +99,26 @@ pub struct View {
     pub problem: Option<String>,
 }
 
-pub struct Topology {
-    cfg: Monitor,
+/// The settings that are needed here.
+struct Settings {
+    monitor: Monitor,
     reader: Option<crate::secrets::Login>,
     max_lag: u64,
+}
+impl Settings {
+    fn of(cfg: &Config) -> Self {
+        Settings {
+            monitor: cfg.monitor.clone(),
+            reader: cfg.invalidation.enabled.then(|| cfg.invalidation_account("")),
+            max_lag: cfg.reads.max_lag.0,
+        }
+    }
+}
+
+pub struct Topology {
+    cfg: Live<Settings>,
+    /// Who asks which server.
+    watchers: Mutex<Vec<(Arc<Server>, AbortHandle)>>,
     pub servers: ArcSwap<Vec<Arc<Server>>>,
     pub view: watch::Sender<Arc<View>>,
     /// The last primary, also while there is none.
@@ -122,17 +145,21 @@ const ROUNDING_MS: u64 = 1_000;
 const MAX_SERVERS: usize = 64;
 const FORGET_MS: u64 = 600_000;
 
-fn server(address: &str, configured: bool) -> Arc<Server> {
-    // For a Unix socket there is no name, and no TLS.
+/// For a Unix socket there is no name, and no TLS.
+pub fn name_of(address: &str) -> Option<ServerName<'static>> {
     let host = address.rsplit_once(':').map_or(address, |x| x.0).trim_matches(['[', ']']).to_string();
+    ServerName::try_from(host).ok()
+}
+fn server(address: &str, configured: bool) -> Arc<Server> {
     Arc::new(Server {
         address: address.into(),
-        configured,
-        name: ServerName::try_from(host).ok(),
+        configured: AtomicBool::new(configured),
+        name: name_of(address),
         info: Default::default(),
         seen: Default::default(),
         sessions: AtomicU64::new(0),
         connects: AtomicU64::new(0),
+        away: Default::default(),
         open: AtomicU64::new(0),
         active: AtomicU64::new(0),
         stray: AtomicBool::new(false),
@@ -171,6 +198,18 @@ impl Drop for Busy {
 }
 
 impl Server {
+    /// Somebody has tried to connect.
+    pub fn tried<T>(&self, r: Result<T>) -> Result<T> {
+        let mut away = self.away.lock();
+        if r.is_err() || away.is_some() {
+            *away = r.as_ref().err().map(|e| format!("{e:#}"));
+        }
+        drop(away);
+        r
+    }
+    pub fn configured(&self) -> bool {
+        self.configured.load(Relaxed)
+    }
     /// How old the data here can be, at most. None = unknown.
     pub fn behind_ms(&self) -> Option<u64> {
         let s = self.seen.load();
@@ -187,9 +226,8 @@ impl Topology {
         let fixed = !cfg.monitor.on() && cfg.protocol != Protocol::Mongodb;
         let view = View { kind: "single", primary: fixed.then(|| first.clone()), ..Default::default() };
         Topology {
-            cfg: cfg.monitor.clone(),
-            reader: cfg.invalidation.enabled.then(|| cfg.invalidation_account("")),
-            max_lag: cfg.reads.max_lag.0,
+            cfg: Live::new(Settings::of(cfg)),
+            watchers: Default::default(),
             servers: ArcSwap::from_pointee(servers),
             view: watch::Sender::new(Arc::new(view)),
             last: Mutex::new(fixed.then_some(first)),
@@ -202,7 +240,7 @@ impl Topology {
 
     pub fn monitored(&self) -> bool {
         // MongoDB tells everybody.
-        self.cfg.on() || self.protocol == Protocol::Mongodb
+        self.cfg.monitor.on() || self.protocol == Protocol::Mongodb
     }
     pub fn now(&self) -> Arc<View> {
         self.view.borrow().clone()
@@ -244,14 +282,77 @@ impl Topology {
         }
     }
 
+    /// Nobody asks the servers any more.
+    pub fn stop(&self) {
+        self.watchers.lock().drain(..).for_each(|w| w.1.abort());
+    }
+
+    /// Other servers, or another way to look at them. Sessions on servers that remain are not touched.
+    pub fn apply(self: &Arc<Self>, b: &Arc<Backend>, all: &Config) {
+        // Keeps those who watch the servers from changing the list meanwhile.
+        let mut last = self.last.lock();
+        let new = Settings::of(all);
+        let same = format!("{:?}", new.monitor) == format!("{:?}", self.cfg.monitor) && new.reader == self.cfg.reader;
+        self.cfg.set(new);
+        let old = self.servers.load_full();
+        let named = |s: &Arc<Server>| all.backend.address.0.contains(&s.address);
+        let peers: HashSet<String> = (old.iter().filter(|s| named(s)))
+            .filter_map(|s| s.seen.load().facts.clone())
+            .flat_map(|f| f.peers.into_iter().map(|p| p.0.to_lowercase()))
+            .collect();
+        let found = self.monitored() && self.cfg.monitor.discover;
+        let stays = |s: &&Arc<Server>| {
+            named(s) || found && (!s.configured() || peers.contains(&s.address.to_lowercase())) && old.iter().any(named)
+        };
+        let of = |a: &String| old.iter().find(|s| s.address == *a).cloned().unwrap_or_else(|| server(a, true));
+        let mut servers: Vec<_> = all.backend.address.0.iter().map(of).collect();
+        servers.iter().for_each(|s| s.configured.store(true, Relaxed));
+        for s in old.iter().filter(stays).filter(|s| !named(s)) {
+            s.configured.store(false, Relaxed);
+            servers.push(s.clone());
+        }
+        let here = |s: &Arc<Server>| servers.iter().any(|x| Arc::ptr_eq(x, s));
+        if last.as_ref().is_some_and(|l| !here(l)) {
+            *last = None;
+        }
+        if !old.iter().any(here) {
+            // Another cluster, perhaps.
+            *self.top.lock() = None;
+            *self.past.lock() = Default::default();
+            self.twins.lock().clear();
+        }
+        self.watchers.lock().retain(|(s, w)| {
+            let stays = same && here(s);
+            if !stays {
+                w.abort();
+            }
+            stays
+        });
+        self.servers.store(Arc::new(servers.clone()));
+        if !self.monitored() {
+            servers.iter().for_each(|s| s.seen.store(Default::default()));
+            *last = Some(servers[0].clone());
+            self.view.send_replace(Arc::new(View { kind: "single", primary: last.clone(), ..Default::default() }));
+            return;
+        }
+        for s in &servers {
+            if !self.watchers.lock().iter().any(|w| Arc::ptr_eq(&w.0, s)) {
+                self.watch(b, s.clone());
+            }
+        }
+        self.decide(&mut last, &servers);
+    }
+
     fn watch(self: &Arc<Self>, b: &Arc<Backend>, s: Arc<Server>) {
         let (me, b) = (self.clone(), b.clone());
-        tokio::spawn(async move {
-            let account = me.cfg.login(&s.address);
+        let server = s.clone();
+        let task = tokio::spawn(async move {
+            let account = me.cfg.monitor.login(&s.address);
             let mut conn: Option<Look> = None;
             let mut failed = 0;
             loop {
                 let at = now_ms();
+                let (new, before) = (conn.is_none(), s.connects.load(Relaxed));
                 let look = async {
                     if conn.is_none() {
                         conn = Some(match me.protocol {
@@ -264,7 +365,7 @@ impl Topology {
                             }
                         });
                     }
-                    let reader = me.reader.as_ref().map(|r| r.name()).unwrap_or_default();
+                    let reader = me.cfg.reader.as_ref().map(|r| r.name()).unwrap_or_default();
                     match conn.as_mut().unwrap() {
                         Look::Mysql(c) => facts(c, &reader).await,
                         Look::Postgresql(c) => {
@@ -280,12 +381,18 @@ impl Topology {
                         }
                     }
                 };
-                let limit = Duration::from_millis(me.cfg.interval.0.max(2_000));
+                let limit = Duration::from_millis(me.cfg.monitor.interval.0.max(2_000));
                 let r = tokio::time::timeout(limit, look).await.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")));
                 match r {
                     Ok(f) => {
                         failed = 0;
-                        s.seen.store(Arc::new(Seen { at, facts: Some(f), error: None, down_since: 0 }));
+                        s.seen.store(Arc::new(Seen {
+                            at,
+                            facts: Some(f),
+                            error: None,
+                            down_since: 0,
+                            no_login: false,
+                        }));
                     }
                     Err(e) => {
                         conn = None;
@@ -297,14 +404,21 @@ impl Topology {
                         if old.error.is_none() {
                             tracing::warn!("{}: {e:#}", s.address);
                         }
+                        let no_login = new && s.connects.load(Relaxed) > before;
                         let down_since = if old.down_since > 0 { old.down_since } else { at };
-                        s.seen.store(Arc::new(Seen { at, facts: None, error: Some(format!("{e:#}")), down_since }));
+                        s.seen.store(Arc::new(Seen {
+                            at,
+                            facts: None,
+                            error: Some(format!("{e:#}")),
+                            down_since,
+                            no_login,
+                        }));
                     }
                 }
                 if !me.update(&b, &s) {
                     return;
                 }
-                let time = me.cfg.interval.get();
+                let time = me.cfg.monitor.interval.get();
                 match &mut conn {
                     // Told at once when something changes.
                     Some(Look::Mongodb(c, Some(v))) => {
@@ -318,6 +432,9 @@ impl Topology {
                 }
             }
         });
+        let mut all = self.watchers.lock();
+        all.retain(|w| !w.1.is_finished());
+        all.push((server, task.abort_handle()));
     }
 
     /// PostgreSQL: a replica has everything that the primary had written when it was at the same position. The time of the
@@ -332,7 +449,7 @@ impl Topology {
                     *past = (who, Default::default());
                 }
                 past.1.push_back((at, w.lsn));
-                let keep = (2 * self.max_lag).max(60_000);
+                let keep = (2 * self.cfg.max_lag).max(60_000);
                 while past.1.front().is_some_and(|p| p.0 + keep < at) {
                     past.1.pop_front();
                 }
@@ -350,8 +467,11 @@ impl Topology {
         let mut servers = Vec::clone(&self.servers.load());
         let seen: Vec<Arc<Seen>> = servers.iter().map(|s| s.seen.load_full()).collect();
         let id = |i: usize| seen[i].facts.as_ref().map(|f| f.id.as_str());
+        if !servers.iter().any(|x| Arc::ptr_eq(x, s)) {
+            return false; // other settings came meanwhile
+        }
         // The same server under another address, or found once and gone for long.
-        if let Some(me) = servers.iter().position(|x| Arc::ptr_eq(x, s)).filter(|_| !s.configured) {
+        if let Some(me) = servers.iter().position(|x| Arc::ptr_eq(x, s)).filter(|_| !s.configured()) {
             let twin = id(me).is_some() && (0..servers.len()).any(|i| i != me && id(i) == id(me));
             let gone = seen[me].down_since > 0 && seen[me].down_since + FORGET_MS < now_ms();
             if twin {
@@ -363,7 +483,7 @@ impl Topology {
                 return false;
             }
         }
-        if self.cfg.discover {
+        if self.cfg.monitor.discover {
             let known: HashSet<String> = servers.iter().map(|s| s.address.to_lowercase()).collect();
             let ids: HashSet<String> = seen.iter().filter_map(|s| Some(s.facts.as_ref()?.id.clone())).collect();
             for (a, id) in s.seen.load().facts.iter().flat_map(|f| f.peers.clone()) {
@@ -380,6 +500,13 @@ impl Topology {
                 self.servers.store(Arc::new(servers.clone()));
             }
         }
+        self.decide(&mut last, &servers);
+        true
+    }
+
+    /// Who is what, from what is known of the servers.
+    fn decide(&self, last: &mut Option<Arc<Server>>, servers: &[Arc<Server>]) {
+        let seen: Vec<Arc<Seen>> = servers.iter().map(|s| s.seen.load_full()).collect();
         let old = self.now();
         let at = |s: &Arc<Server>| servers.iter().position(|x| Arc::ptr_eq(x, s));
         let look: Vec<Option<Facts>> = servers.iter().map(|s| s.seen.load().facts.clone()).collect();
@@ -389,7 +516,7 @@ impl Topology {
         let d = if self.protocol != Protocol::Mysql {
             let mut top = self.top.lock();
             let of = if self.protocol == Protocol::Mongodb { mongo::topology::decide } else { pg::decide };
-            let d = of(&look, before, &was, &top, self.max_lag);
+            let d = of(&look, before, &was, &top, self.cfg.max_lag);
             let of = d.primary.and_then(|i| look[i].as_ref()?.wal.clone());
             // Also a replica can be the first to tell of a promotion.
             let system = of.as_ref().or(top.as_ref()).map(|w| w.system.clone());
@@ -398,7 +525,7 @@ impl Topology {
             *top = new;
             d
         } else {
-            decide(&look, before, &was, &stray, self.max_lag)
+            decide(&look, before, &was, &stray, self.cfg.max_lag)
         };
         for (i, f) in look.iter().enumerate() {
             let Some(f) = f else { continue };
@@ -425,7 +552,7 @@ impl Topology {
             && old.problem == new.problem
             && old.kind == new.kind
         {
-            return true;
+            return;
         }
         // While servers are still being asked for the first time, there is nothing to complain about.
         let starting = seen.iter().any(|s| s.at == 0);
@@ -446,7 +573,6 @@ impl Topology {
             *last = new.primary.clone();
         }
         self.view.send_replace(Arc::new(new));
-        true
     }
 }
 

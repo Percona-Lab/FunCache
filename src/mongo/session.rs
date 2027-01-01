@@ -444,7 +444,7 @@ impl Session {
         let key = self.now.command().key.to_vec();
         // Their transaction is not repeated there.
         let query = inside && d.shape.kind == Kind::Select && d.shape.block.is_none();
-        if query && self.q.app.mirror.as_ref().is_some_and(|m| m.on()) {
+        if query && self.q.app.mirror.load().as_ref().is_some_and(|m| m.on()) {
             query::mirror(self, true, &d, &Cmd::Query(shape::plain(&self.now).into()), true);
         }
         self.q.count(&d, Err(d.shape.block.filter(|_| !inside).map_or(No::InTransaction, No::Block)));

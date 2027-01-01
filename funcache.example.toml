@@ -10,6 +10,11 @@ protocol = "mysql"
 listen = "127.0.0.1:3307"
 # Permissions of the Unix sockets.
 socket_mode = "0777"
+# Name of this process, for people. Default: that of the host. Also `--name`.
+# name = "shop-0"
+# Look at this file so often, and apply what has changed without ending connections. 0s: only with SIGHUP,
+# `funcache reload`, or POST /v1/reload.
+reload_interval = "0s"
 # Load balancers that may tell who the client is (PROXY protocol, versions 1 and 2), as addresses or networks.
 # proxy_protocol_from = ["10.0.0.7", "10.0.1.0/24"]
 # Compression that clients may use, and the level for zlib (1 to 9). With zstd, clients choose the level.

@@ -34,6 +34,9 @@ mod stub {
         pub fn open(_: &str, _: &str, _: u64, _: u64) -> Result<Self> {
             anyhow::bail!("this binary was built without FoundationDB support")
         }
+        pub async fn server_version(&self) -> Result<String> {
+            match *self {}
+        }
         pub fn group(&self, _: &str) -> Self {
             match *self {}
         }
@@ -115,7 +118,11 @@ mod stub {
 }
 
 #[cfg(feature = "fdb")]
-pub use real::Fdb;
+pub use real::{Fdb, client_version};
+#[cfg(not(feature = "fdb"))]
+pub fn client_version() -> Option<String> {
+    None
+}
 #[cfg(feature = "fdb")]
 mod real {
     use super::*;
@@ -161,7 +168,28 @@ mod real {
         }};
     }
 
+    unsafe extern "C" {
+        fn fdb_get_client_version() -> *const std::ffi::c_char;
+    }
+    /// Of the library that the system has loaded.
+    pub fn client_version() -> Option<String> {
+        // Like "7.4.11,<commit>,<protocol>".
+        let v = unsafe { std::ffi::CStr::from_ptr(fdb_get_client_version()) };
+        Some(v.to_string_lossy().split(',').next()?.into())
+    }
+
     impl Fdb {
+        /// Of the servers; all of them if there are different ones.
+        pub async fn server_version(&self) -> Result<String> {
+            let t = self.db.create_trx()?;
+            t.set_option(O::Timeout(5_000))?;
+            let v = t.get(b"\xff\xff/status/json", true).await?.context("no status")?;
+            let v: serde_json::Value = serde_json::from_slice(&v)?;
+            let all = v["cluster"]["processes"].as_object().context("no processes")?;
+            let all: std::collections::BTreeSet<_> = all.values().filter_map(|p| p["version"].as_str()).collect();
+            anyhow::ensure!(!all.is_empty(), "no version");
+            Ok(all.into_iter().collect::<Vec<_>>().join(", "))
+        }
         pub fn open(cluster_file: &str, prefix: &str, node: u64, timeout_ms: u64) -> Result<Self> {
             NETWORK.get_or_init(|| {
                 // Called once per process. The network thread runs until the process exits, so the

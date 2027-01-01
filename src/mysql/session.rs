@@ -231,7 +231,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
         }
     };
     let offered = effective(cap::OFFERED, info.caps)
-        | if common.tls.is_some() { cap::SSL } else { 0 }
+        | if common.tls.load().is_some() { cap::SSL } else { 0 }
         | common.cfg.compression.iter().fold(0, |c, m| c | m.cap());
     let mut salt = [0u8; 20];
     aws_lc_rs::rand::fill(&mut salt).ok().context("random numbers")?;
@@ -269,7 +269,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
     let mut seq = head[3];
     let mut p = Bytes::from(p);
     if p.len() == 32 && p[1] & (cap::SSL >> 8) as u8 != 0 {
-        let acc = common.tls.as_ref().context("client asked for TLS, which is off")?;
+        let acc = common.tls.load_full().context("client asked for TLS, which is off")?;
         let Io::Plain(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
         client.io = Io::Server(Box::new(acc.tls.accept(s).await.context("TLS with the client")?));
         (seq, p) = client.packet().await?;
@@ -871,7 +871,7 @@ impl Session {
         let tables = fx.iter().flat_map(|e| self.tables_of(e)).collect();
         let done = self.q.writes(tables, plain);
         let finished = done.as_ref().map(|f| f as &(dyn Fn() + Send + Sync));
-        let bound = d.as_ref().filter(|_| self.q.app.mirror.is_some()).and_then(|d| sql::boundary(&d.text));
+        let bound = d.as_ref().filter(|_| self.q.app.mirror.load().is_some()).and_then(|d| sql::boundary(&d.text));
         if let (Some(t), Some(d)) = (&mut self.q.mirrored, &d) {
             t.end = match bound {
                 Some(Boundary::Commit) => Some((d.clone(), false)),

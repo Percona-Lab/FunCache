@@ -9,7 +9,7 @@
 Every execution on the server is visible to the tests: they read views that contain UUID(), so two answers
 with the same id came from one execution.
 """
-import base64, concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
+import base64, concurrent.futures as cf, hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
 import faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
 from ports import free_port
@@ -3368,6 +3368,135 @@ def secrets_in_files():
     again(); until(lambda: "the previous one does" in open(P.log).read(), "the previous account goes on", 10)
     q(r, "drop user filemon@'%'"); put(3, user="filemon2", pw="second", token="t2"); again(); eq(http(P, "GET", "/v1/status", token="t1")[0], 401)
     log = open(P.log).read(); assert not [x for x in ("first", "second", "wrong yet") if re.search(rf"\b{x}\b", log)], "a password in the log"
+
+
+# ---------------------------------------------------------------- other settings without a restart
+
+def ends(c):
+    """The proxy has closed it, maybe with a last word."""
+    c._sock.settimeout(0.01)
+    try: return c._sock.recv(200, socket.MSG_PEEK) is not None
+    except TimeoutError: return False
+
+
+def certificate(name, ca=None, days=90):
+    """A key and a certificate for 127.0.0.1, signed by itself or by another one."""
+    f = f"{TMP}/{name}"; run = lambda *a: subprocess.run(["openssl", *a], check=True, capture_output=True)
+    open(f + ".ext", "w").write("subjectAltName=IP:127.0.0.1\n" if ca else "basicConstraints=critical,CA:true\n")
+    run("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", f + ".key", "-out", f + ".csr", "-subj", f"/CN={name}")
+    run("x509", "-req", "-in", f + ".csr", "-days", str(days), "-extfile", f + ".ext", "-out", f + ".crt", *(["-CA", ca + ".crt", "-CAkey", ca + ".key", "-CAcreateserial"] if ca else ["-signkey", f + ".key"]))
+    return f
+
+
+@test()
+def certificates_change_by_themselves():
+    ca1, ca2 = certificate("ca1"), certificate("ca2"); one_, two = certificate("cert-one", ca1), certificate("cert-two", ca2); d = f"{TMP}/certs"; os.mkdir(d)
+    def put(f, name):
+        for x in (".crt", ".key") if name == "tls" else (".crt",): shutil.copy(f + x, d + "/new"); os.replace(d + "/new", f"{d}/{name}{x}")
+    put(one_, "tls"); put(ca1, "ca")
+    A = Proxy("cert-a", f'[tls]\ncert = "{d}/tls.crt"\nkey = "{d}/tls.key"\n'); B = Proxy("cert-b", f'[backend]\ntls = "verify"\nca = "{d}/ca.crt"\n', server=f"127.0.0.1:{A.port}")
+    def sees():
+        c = A.connect(ssl_disabled=False, ssl_verify_cert=False); x = c._sock.getpeercert(True); c.close(); return b"cert-one" in x, b"cert-two" in x
+    old = B.connect(); eq(one(old, "select 1"), 1); eq(sees(), (True, False)); open(d + "/tls.key", "w").write("nonsense"); time.sleep(2.5); eq(sees(), (True, False), "the old one goes on")
+    until(lambda: "changed certificate is not used" in open(A.log).read(), "says so", 3)
+    put(two, "tls"); until(lambda: sees() == (False, True), "the new one is used", 6); eq(one(old, "select 2"), 2); e = raises_any(B.connect); assert e, "B does not trust it yet"
+    put(ca2, "ca"); until(lambda: not raises_any(B.connect), "B trusts the new one", 6); eq(one(old, "select 3"), 3); eq(json.loads(A.ctl("status"))["config"]["error"], None)
+
+
+def reloaded(P, text, ok=True):
+    open(P.conf, "w").write(text); r = P.ctl("reload", ok=ok); return json.loads(r) if ok else r
+
+
+@test()
+def server_groups_come_and_go():
+    R = Relay(); P = Proxy("groups-reload", '[shutdown]\ndrain = "6s"\n'); pa, pb, pc = P.port, free_port(), free_port()
+    def conf(*groups, more=""):
+        g = lambda n, port, x="": f'[[group]]\nname = "{n}"\nlisten = "127.0.0.1:{port}"\n[group.backend]\naddress = "{HOST}:{PORT}"\n{x}'
+        return f'threads = 2\n{more}[admin]\nlisten = "127.0.0.1:{P.admin}"\n[shutdown]\ndrain = "6s"\n' + "".join(g(*x) for x in groups)
+    at = lambda port: lambda: pymysql.connect(host="127.0.0.1", port=port, user="app", password="app-pw", database=DB, autocommit=True, ssl_disabled=True, read_timeout=15)
+    status = lambda: json.loads(P.ctl("status")); names = lambda: [g["server_group"] for g in status().get("server_groups", [status()])]
+    first = P.connect(); q(first, "begin"); eq(one(first, "select 1"), 1); idle = P.connect(); q(idle, "select 1")
+    # Another name: the group is another one, on the same port.
+    r = reloaded(P, conf(("a", pa), ("b", pb))); eq((r["restart_needed"], r["error"]), ([], None)); eq(r["applied"], hashlib.sha256(open(P.conf, "rb").read()).hexdigest()); eq(names(), ["a", "b"])
+    a, b = at(pa)(), at(pb)(); [q(c, "begin") for c in (a, b)]; [eq(one(c, "select 1"), 1) for c in (a, b)]; eq(one(first, "select 2"), 2); until(lambda: ends(idle), "the idle one ends", 4); q(first, "commit"); until(lambda: ends(first), "ends after its transaction", 2)
+    # One goes, one comes, the third notices nothing.
+    reloaded(P, conf(("a", pa), ("c", pc))); eq(names(), ["a", "c"]); c = at(pc)(); eq(one(c, "select 3"), 3); eq(raises_any(at(pb)).args[0], 2003); eq(one(b, "select 4"), 4); eq(one(a, "select 5"), 5)
+    time.sleep(0.5); assert not ends(b) and not ends(a); q(b, "commit"); until(lambda: ends(b), "b is done", 2); until(lambda: "server group b has ended" in open(P.log).read(), "b is gone", 4); eq(one(a, "select 6"), 6)
+    page = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read(); assert b'db_cluster="c"' in page and b'db_cluster="b"' not in page
+    # Limits, and settings for which it has to start again.
+    r = reloaded(P, conf(("a", pa, "[group.quota]\nmax_connections = 1\n"), ("c", pc), more='max_connections = 50\n').replace("threads = 2", "threads = 3")); eq(r["restart_needed"], ["threads"])
+    until(lambda: raises_any(at(pa)).args[0] in (1040, 1226, 1203), "one connection is there", 5); eq(one(a, "select 7"), 7)
+    used = status()["server_groups"][0]["config"]["applied"]
+    # Nothing of a wrong file is used.
+    for bad, says in ((conf(("a", pa), ("d", free_port(), 'surprise = 1\n')), "surprise"), (conf(("a", pa), ("d", PORT if HOST == "127.0.0.1" else P.admin)), "listening on"), (conf(("a", pa), ("d", free_port(), 'tls = "verify"\nca = "/nowhere"\n')), "/nowhere"), ("x", "expected")):
+        code, err = reloaded(P, bad, ok=False); assert code and says in err, err; eq(names(), ["a", "c"]); s = status()["server_groups"][0]["config"]; eq(s["applied"], used); eq(s["seen"], hashlib.sha256(bad.encode()).hexdigest()); assert says in s["error"], s
+    eq(one(a, "select 8"), 8); eq(one(c, "select 9"), 9); assert raises_any(at(pa)), "the limit is still there"
+    r = reloaded(P, conf(("a", pa), ("c", pc))); eq((r["restart_needed"], r["error"]), ([], None)); until(lambda: not raises_any(at(pa)), "no limit any more", 3)
+
+
+@test()
+def other_server_without_a_restart():
+    R1, R2 = Relay(), Relay(); table("moved"); P = Proxy("moved", 'reload_interval = "100ms"\n[backend]\ntls = "disabled"\n', server=f"127.0.0.1:{R1.port}"); old = open(P.conf).read(); conf = old.replace(str(R1.port), str(R2.port))
+    a, b = P.connect(), P.connect(); q(a, "begin"); sql = "/* sqlcache: ttl=60s */ select a from moved where id = 1"; r = direct(db=DB); past = lambda v: q(r, f"update moved set a = '{v}' where id = 1"); x = one(b, sql); past("d1"); eq(one(b, sql), x, "cached"); eq(one(a, "select 'through-1'"), "through-1"); assert R1.count("through-1") and not R2.count("through-1")
+    def use(t):  # Found without being asked.
+        open(P.conf + ".new", "w").write(t); os.replace(P.conf + ".new", P.conf); h = hashlib.sha256(t.encode()).hexdigest(); until(lambda: json.loads(P.ctl("status"))["config"]["applied"] == h, "applied", 5)
+    use(conf); until(lambda: ends(b), "goes to the other server", 4); c = P.connect(); eq(one(c, "select 'through-2'"), "through-2"); assert R2.count("through-2") and not R1.count("through-2")
+    eq(one(c, sql), x, "results stay"); eq(one(a, "select 1"), 1, "its transaction goes on"); q(a, "commit"); until(lambda: ends(a), "then it goes, too", 3)
+    # From now on writes end results, and none from before is used.
+    use(conf + "[invalidation]\nwrites = true\n"); eq(one(c, sql), "d1"); past("d2"); eq(one(c, sql), "d1"); w = P.connect(); q(w, "update moved set a = 'n' where id = 1"); eq(one(c, sql), "n"); time.sleep(0.05); eq(one(c, sql), "n"); past("d3"); eq(one(c, sql), "n")
+    use(conf); eq(one(c, sql), "d3"); q(w, "update moved set a = 'm' where id = 1"); eq(one(c, sql), "d3", "writes do not count any more")
+    # With a monitor, and by a signal.
+    q(r, "create user reloadmon@'%' identified by 'x1'"); q(r, f"grant {'binlog monitor, slave monitor' if MARIADB else 'replication client'} on *.* to reloadmon@'%'"); direct("reloadmon", "x1").close()
+    t = conf.replace('reload_interval = "100ms"', "") + '[monitor]\nuser = "reloadmon"\npassword = "x1"\ndiscover = false\n'; use(t); until(lambda: json.loads(P.ctl("status"))["servers"][0]["monitored"], "monitored", 5); eq(one(c, "select 1"), 1)
+    open(P.conf, "w").write(conf + "[cache]\nwith_warnings = false\n"); P.p.send_signal(signal.SIGHUP); until(lambda: json.loads(P.ctl("status"))["servers"][0]["monitored"] is False, "not monitored", 5); eq(one(c, "select 1"), 1); eq(one(P.connect(), "select 1"), 1)
+
+
+@test()
+def check_a_configuration():
+    f = f"{TMP}/check.toml"; run = lambda t: (open(f, "w").write(t), subprocess.run([BIN, "check", "-c", f], capture_output=True, text=True))[1]
+    r = run(f'listen = "{HOST}:{PORT}"\n'); eq((r.returncode, r.stdout), (0, f"{f} is valid\n"), r.stderr)
+    for t, says in (("x = 1", "unknown field"), ('[tls]\ncert = "/nowhere/c"\nkey = "/nowhere/k"', "/nowhere/c"), ('[backend]\ntls = "verify"', "backend.ca"), ('[monitor]\nuser = "x"\npassword_file = "/nowhere/p"', "/nowhere/p")):
+        r = run(t); assert r.returncode == 1 and says in r.stderr, r
+
+
+@test()
+def state_for_programs():
+    """A healthy proxy has no problems; a sick one names each with its code, at once."""
+    r = direct(); q(r, "create user statemon@'%' identified by 'right'"); q(r, f"grant {'binlog monitor, slave monitor, replication slave' if MARIADB else 'replication client, replication slave'} on *.* to statemon@'%'"); q(r, "grant select, show view on *.* to statemon@'%'"); direct("statemon", "right").close()
+    d = f"{TMP}/state"; os.mkdir(d); ca = certificate("state-ca"); soon = certificate("state-over", ca, days=0); put = lambda n, x: open(f"{d}/{n}", "w").write(x); put("pw", "right"); put("read", "looks")
+    R = Relay(); mon = f'[monitor]\nuser = "statemon"\npassword_file = "{d}/pw"\ninterval = "200ms"\n[admin]\ntoken = "changes"\nread_token_file = "{d}/read"\n[tls]\ncert = "{ca}.crt"\nkey = "{ca}.key"\n[health]\nlisten = "127.0.0.1:{free_port()}"\n'
+    fdb = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "state-{RUN}"\n' if FDB else ""
+    if FDB: n = Node("state", "state-node")
+    P = Proxy("state", 'name = "shop-0"\nmax_connections = 77\n' + mon + fdb + "[invalidation]\nenabled = true\n", server=f"127.0.0.1:{R.port}")
+    def state(P=P, token="looks"): t = time.time(); code, v = http(P, "GET", "/v1/state", token=token); assert code == 200 and time.time() - t < 0.5, (code, v); return v
+    def until_(f, what, limit=15):
+        try: until(f, what, limit)
+        except AssertionError: raise AssertionError(f"{what}: {json.dumps(state()["problems"])}")
+    codes = lambda P=P: {(p["code"], p["severity"]) for p in state(P)["problems"]}
+    c = P.connect(); q(c, "begin"); q(c, "select 1"); until_(lambda: not codes() and state()["server_groups"][0]["changes"]["followed"], "nothing is wrong", 15); s = state()
+    eq((s["format"], s["name"], s["role"], s["version"], s["draining"], s["connections"]), (1, "shop-0", "proxy", json.loads(P.ctl("--token", "looks", "status"))["version"], False, {"open": 1, "active": 0, "in_transaction": 1, "max": 77}))
+    g, = s["server_groups"]; eq((g["protocol"], g["suspended"], g["primary"], g["changes"]), ("mysql", False, f"127.0.0.1:{R.port}", {"enabled": True, "followed": True})); eq([(x["address"], x["up"], x["role"]) for x in g["servers"]], [(f"127.0.0.1:{R.port}", True, "primary")])
+    eq(s["config"]["applied"], "sha256:" + hashlib.sha256(open(P.conf, "rb").read()).hexdigest()); assert abs(time.time() - __import__("calendar").timegm(time.strptime(s["started"], "%Y-%m-%dT%H:%M:%SZ"))) < 60, s["started"]
+    if FDB:
+        eq((s["foundationdb"]["configured"], s["foundationdb"]["available"]), (True, True)); assert s["foundationdb"]["client"][:2] in ("7.", "8."), s; until_(lambda: (state()["foundationdb"]["server"] or "")[:2] in ("7.", "8."), "version of the servers", 8)
+        x, = s["cache_nodes"]; eq((x["available"], x["leaving"], x["max_bytes"]), (True, False, 64 << 20)); until_(lambda: state()["cache_nodes"][0]["settled"], "settled", 10)
+        v = g["rules"]["version"]; eq(http(P, "PUT", "/v1/rules/users/someone", {"ttl": "5s"}, token="changes")[0], 200); assert state()["server_groups"][0]["rules"]["version"] > v
+        own_ = lambda: json.load(urllib.request.urlopen(f"http://127.0.0.1:{n.health}/v1/state")); until_(lambda: not own_()["problems"], "the node has joined", 5); own = own_(); eq((own["role"], own["problems"], len(own["cache_nodes"]), own["server_groups"]), ("node", [], 1, [])); assert own["config"]["applied"].startswith("sha256:")
+        n.p.terminate(); n.p.wait(); until_(lambda: codes() & {("CacheNodeUnavailable", "warning"), ("NoCacheNodes", "warning")}, "no node", 15)
+    # Everything goes wrong.
+    R.away(); until_(lambda: {("NoPrimary", "error"), ("ServerUnreachable", "error")} <= codes() and "ChangesNotFollowed" in str(codes()), "the server is away", 15); since = {p["code"]: p["since"] for p in state()["problems"]}
+    os.remove(d + "/pw"); conf = open(P.conf).read(); open(P.conf, "w").write("nonsense"); P.ctl("--token", "changes", "reload", ok=False); until_(lambda: {("ConfigInvalid", "warning"), ("SecretUnreadable", "warning")} <= codes(), "files", 15)
+    eq([p["since"] for p in state()["problems"] if p["code"] == "NoPrimary"], [since["NoPrimary"]], "since stays")
+    put("pw", "wrong"); open(P.conf, "w").write(conf.replace("connections = 77", "connections = 78").replace("shop-0", "shop-1")); P.ctl("--token", "changes", "reload"); R.listen()
+    q(r, "alter user statemon@'%' identified by 'new'"); q(r, "flush privileges")
+    for (i,) in q(r, "select id from information_schema.processlist where user='statemon'"): raises_any(lambda: q(r, f"kill {i}"))
+    until_(lambda: {("RestartNeeded", "warning"), ("MonitorLoginFailed", "warning"), ("ChangesLoginFailed", "warning")} <= codes(), "logins fail", 20); assert "ConfigInvalid" not in str(codes()); eq(state()["connections"]["max"], 78)
+    page = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{P.admin}/metrics", headers={"Authorization": "Bearer looks"})).read().decode(); name = state()["server_groups"][0]["name"]
+    for line in (f'funcache_problems{{code="MonitorLoginFailed",db_cluster="{name}"}} 1', 'funcache_problems{code="RestartNeeded"} 1', 'funcache_problems{code="ConfigInvalid"} 0', f'funcache_certificate_expires_seconds{{file="{ca}.crt"}} 7'): assert line in page, line
+    put("pw", "new"); open(P.conf, "w").write(conf.replace(ca, soon)); P.ctl("--token", "changes", "reload"); until_(lambda: {x for x in codes() if x[0] not in ("NoCacheNodes", "CacheNodeUnavailable")} == {("CertificateExpiring", "error")}, "all but the certificate", 30)
+    # Without a monitor, and with FoundationDB away: the answer comes as fast.
+    Q = Proxy("state-plain", ('[fdb]\ncluster_file = "%s"\ntimeout = "500ms"\n' % (d + "/fdb") if FDB and put("fdb", "a:b@127.0.0.1:1") else ""), server="127.0.0.1:1")
+    state_ = lambda: http(Q, "GET", "/v1/state")[1]; raises_any(Q.connect); until_(lambda: "ServerUnreachable" in str(state_()["problems"]) and (not FDB or "FoundationDBUnavailable" in str(state_()["problems"])), "both are away", 15); t = time.time(); s = state_(); assert time.time() - t < 0.5; eq(s["server_groups"][0]["servers"][0]["up"], False); eq(s["name"], socket.gethostname())
 
 
 def main():

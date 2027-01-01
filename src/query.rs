@@ -432,7 +432,7 @@ impl Core {
     /// when the server has finished: the results of others end before the client knows of its success, so that
     /// whatever it does next sees the new data, on any connection. `plain`: does not end a transaction.
     pub fn writes(&mut self, tables: Vec<Option<String>>, plain: bool) -> Option<impl Fn() + Send + Sync + use<>> {
-        if !self.app.changes.writes {
+        if !self.app.changes.writes() {
             return None;
         }
         self.writing = tables;
@@ -477,9 +477,9 @@ impl Core {
             None => Reads::new(d, &self.db),
         };
         let hints = Hints { comment: dir, session: self.hint };
-        let mut mins = self.policy.mins(user, d, &reads, hints, self.app.changes.min_ttl);
+        let mut mins = self.policy.mins(user, d, &reads, hints, self.app.changes.min_ttl());
         // Who writes to what is behind a view does not name the view.
-        mins.unknown |= self.app.changes.writes && reads.derived;
+        mins.unknown |= self.app.changes.writes() && reads.derived;
         let p = Plan { grant: self.policy.decide(user, &reads, d, hints), mins, reads };
         if self.plans.len() > 1000 {
             self.plans.clear();
@@ -499,7 +499,7 @@ impl Core {
         }
     }
     fn give(&mut self, o: Offer) {
-        let Some(m) = self.app.mirror.clone() else { return };
+        let Some(m) = self.app.mirror.load_full() else { return };
         // With autocommit = 0, or if mirroring was switched on in the middle of it.
         if self.mirrored.is_none() && m.transactions() && (self.open || !self.autocommit) {
             self.mirrored = self.start_there(o.ctx.clone(), None, false);
@@ -512,7 +512,7 @@ impl Core {
         let m = self
             .app
             .mirror
-            .as_ref()
+            .load_full()
             .filter(|m| m.on() && m.transactions() && ctx.replayable && (!self.opaque || self.names.is_some()))?;
         Some(m.begin(Begin { ctx, digest, snapshot, level }))
     }
@@ -701,7 +701,7 @@ pub async fn select<P: Protocol>(
     let run = q.app.reg.stripes.trace.follows(key);
     q.note = run.is_some().then(|| Note { since: Instant::now(), why: "", us: 0, db_us: 0, bytes: 0 });
     q.wait_for_units(d).await;
-    if q.app.mirror.as_ref().is_some_and(|m| m.on()) {
+    if q.app.mirror.load().as_ref().is_some_and(|m| m.on()) {
         mirror(s, P::whole(f), d, &cmd, false);
     }
     let since = Instant::now();
@@ -735,7 +735,7 @@ pub fn mirror<P: Protocol>(s: &mut P, whole: bool, d: &Arc<Digest>, cmd: &Cmd, r
     let failed = q.names.is_some() && q.locked;
     // There, whoever calls a function in PL/pgSQL once would be left out from then on. The results do not matter here.
     let opaque = q.names.is_none() && q.opaque;
-    let Some(m) = q.app.mirror.clone() else { return };
+    let Some(m) = q.app.mirror.load_full() else { return };
     let skip = match d.shape.block.and_then(Skip::of) {
         Some(why) => Some(why),
         None if !whole => Some(Skip::TooLong),

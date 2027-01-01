@@ -118,6 +118,8 @@ All of it in `docs/running.md` (`funcache://docs/running`). Off by default.
 - **Kubernetes, load balancers, supervisors:** `[health] listen`, then `/livez` and `/readyz`, without a token. A proxy stays ready while its database is away: that is on purpose. Do not check the SQL port.
 - **Replace a proxy without failed transactions:** `[shutdown] delay` (longer than the load balancer needs to notice) and `drain` (longer than the longest transaction), then SIGTERM. Whoever kills the process afterwards must wait `delay` + the longer of `drain` and `node.leave_time` + 5 s.
 - **Passwords from files:** `password_file`, `user_file`, `token_file`, `read_token_file`. New content counts from the next login on.
+- **Change the configuration without a restart:** `funcache check -c FILE`, then `funcache reload` (or SIGHUP). A wrong file changes nothing. `restart_needed` in the answer lists settings that only count at the start. Changed certificates need nothing.
+- **What is wrong?** `funcache state`: `problems` with codes, severity and since when; the codes are explained in `docs/running.md`. `funcache_problems` in `/metrics` for alerts.
 - **Read-only cluster file of FoundationDB:** `fdb.state_dir`, a writable directory for each process.
 
 ## Test another server with the real load

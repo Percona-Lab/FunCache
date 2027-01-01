@@ -35,7 +35,7 @@ pub async fn first(port: &Port, client: &mut Conn, peer: &mut Peer) -> Result<bo
         match s.peek().await? {
             None => Ok(None), // a port check
             Some(0x16) => {
-                let acc = common.tls.as_ref().context("client starts TLS, which is off")?;
+                let acc = common.tls.load_full().context("client starts TLS, which is off")?;
                 let Io::Plain(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
                 client.io = Io::Server(Box::new(acc.tls.accept(s).await.context("TLS with the client")?));
                 Ok(Some(true))
@@ -85,7 +85,8 @@ pub async fn connect(b: &Backend, s: &Arc<Server>) -> Result<Conn> {
         anyhow::Ok(c)
     };
     let r = tokio::time::timeout(b.cfg.connect_timeout.get(), go).await;
-    let c = r.unwrap_or_else(|_| bail!("timeout")).with_context(|| format!("connecting to {}", s.address))?;
+    let c = r.unwrap_or_else(|_| bail!("timeout")).with_context(|| format!("connecting to {}", s.address));
+    let c = s.tried(c)?;
     inc(&b.connects);
     inc(&s.connects);
     Ok(c)

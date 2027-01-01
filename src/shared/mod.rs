@@ -42,6 +42,16 @@ pub struct Record {
     pub leaving: bool,
     /// Made at the start. Proxies accept no other.
     pub cert: Vec<u8>,
+    /// Version of the protocol.
+    #[serde(default = "first", skip_serializing_if = "is_first")]
+    pub wire: u16,
+}
+/// Versions before 27.1.2 do not say it.
+fn first() -> u16 {
+    1
+}
+fn is_first(v: &u16) -> bool {
+    *v == first()
 }
 
 impl Record {
@@ -93,7 +103,7 @@ struct Candidate {
 }
 
 /// Proxies and nodes learn of a change at different moments.
-const LAG_MS: u64 = 2_000;
+pub const LAG_MS: u64 = 2_000;
 
 /// Which of these nodes has the key now, and which one may have had it when a result that is still valid was stored?
 fn choose(all: &[Candidate], now: u64, ttl_ms: u64) -> Option<(usize, Option<usize>)> {
@@ -116,7 +126,7 @@ fn choose(all: &[Candidate], now: u64, ttl_ms: u64) -> Option<(usize, Option<usi
 
 pub struct Cluster {
     state: Arc<Fdb>,
-    timeout: Duration,
+    pub timeout: client::Patience,
     peers: ArcSwap<Vec<Arc<Peer>>>,
     /// How long a lookup takes, in microseconds.
     pub look: Avg,
@@ -128,7 +138,7 @@ impl Cluster {
     pub fn new(state: Arc<Fdb>, timeout: Duration) -> Arc<Self> {
         Arc::new(Cluster {
             state,
-            timeout,
+            timeout: client::Patience::new(timeout),
             peers: Default::default(),
             look: Default::default(),
             moved_results: AtomicU64::new(0),
@@ -191,7 +201,7 @@ impl Cluster {
                 None => {
                     // One with the same name is the same after a restart, so its connections are of no use any more.
                     tracing::info!("cache node {}: {} MB", r.label(), r.size >> 20);
-                    Peer::connect(r, secret, self.timeout)
+                    Peer::connect(r, secret, self.timeout.clone())
                 }
             });
         }

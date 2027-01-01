@@ -14,6 +14,7 @@ mod health;
 mod invalidate;
 mod keys;
 mod limiter;
+mod live;
 mod mcp;
 mod memory;
 mod mirror;
@@ -25,12 +26,14 @@ mod pgsql;
 mod policy;
 mod prefetch;
 mod query;
+mod reload;
 mod report;
 mod rows;
 mod secrets;
 mod shared;
 mod sharing;
 mod sql;
+mod state;
 mod stats;
 mod tenants;
 mod topology;
@@ -39,16 +42,11 @@ mod usage;
 mod version;
 
 use anyhow::{Context, Result, bail};
-use app::App;
 use clap::{Args, Parser, Subcommand};
 use futures_util::future::OptionFuture;
-use mysql::session::Port;
-use net::Listener;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
@@ -72,6 +70,9 @@ enum Cmd {
     Serve {
         #[arg(short, long)]
         config: Option<String>,
+        /// Instead of name in the configuration, which several proxies can share then
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Run only a cache node: keep results in memory for the proxies ([node] and [fdb] in the configuration)
     Node {
@@ -84,8 +85,17 @@ enum Cmd {
         #[arg(long)]
         node_address: Option<String>,
     },
+    /// Say whether a configuration file is valid, without opening ports or connecting to anything
+    Check {
+        #[arg(short, long)]
+        config: String,
+    },
+    /// Read the configuration file again and apply what has changed, without ending connections
+    Reload,
     /// Show the state of a proxy
     Status,
+    /// The same for programs: a form that stays, and problems with codes
+    State,
     /// Compare the server groups: load, savings and what they use of memory, storage and connections
     Groups {
         #[arg(long)]
@@ -383,21 +393,25 @@ struct Flush {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let run = match &cli.cmd {
-        Cmd::Serve { config } => Some((config.as_ref(), false)),
+        Cmd::Serve { config, .. } => Some((config.as_ref(), false)),
         Cmd::Node { config, .. } => Some((Some(config), true)),
         _ => None,
     };
     if let Some((config, only_node)) = run {
         let filter = tracing_subscriber::EnvFilter::try_from_env("FUNCACHE_LOG").unwrap_or_else(|_| "info".into());
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
-        let cfg = match config {
-            Some(p) => config::Config::load(p, |c| {
-                if let Cmd::Node { node_name, node_address, .. } = &cli.cmd {
-                    c.node.name = node_name.clone().or(c.node.name.take());
-                    c.node.address = node_address.clone().or(c.node.address.take());
-                }
-            })?,
-            None => Default::default(),
+        let given = match &cli.cmd {
+            Cmd::Serve { name, .. } => reload::Given { name: name.clone(), ..Default::default() },
+            Cmd::Node { node_name, node_address, .. } => {
+                let (node_name, node_address) = (node_name.clone(), node_address.clone());
+                reload::Given { name: node_name.clone(), node_name, node_address }
+            }
+            _ => Default::default(),
+        };
+        let file = config.map(|p| reload::File::read(p, &given)).transpose()?;
+        let cfg = match &file {
+            Some(f) => f.parse()?,
+            None => config::Config { name: given.name, ..Default::default() },
         };
         let files = raise_file_limit();
         // A client and its server connection.
@@ -412,7 +426,7 @@ fn main() -> Result<()> {
             b.worker_threads(cfg.threads);
         }
         let rt = b.enable_all().build()?;
-        return rt.block_on(async { if only_node { node(cfg).await } else { serve(cfg).await } });
+        return rt.block_on(async { if only_node { node(cfg, file).await } else { serve(cfg, file).await } });
     }
     ctl(&cli)
 }
@@ -445,8 +459,10 @@ impl Stop {
     }
 }
 
-async fn node(cfg: config::Config) -> Result<()> {
+async fn node(cfg: config::Config, file: Option<reload::File>) -> Result<()> {
     let mut stop = Stop::new()?;
+    let mut asked = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let reload = reload::Reloader::new(&cfg, file, true);
     let health = health::Health::start(&cfg)?;
     let begin = async {
         let common = app::Common::new(prepared(cfg).await?)?;
@@ -460,9 +476,20 @@ async fn node(cfg: config::Config) -> Result<()> {
         _ = stop.wait() => return Ok(()),
     };
     health.done("starting");
-    let store = n.store.clone();
-    let _ = health.metrics.set(Box::new(move || admin::node_metrics(&store)));
-    memory::watch(&common, vec![], Some(n.store.clone()));
+    let _ = common.reload.set(reload.clone());
+    reload.start_node(&common);
+    let (c, me) = (common.clone(), n.me.clone());
+    state::watch(&common, Some(me.clone()));
+    let _ = health.metrics.set(Box::new(move || admin::node_metrics(&c, &me.store)));
+    let (c, me) = (common.clone(), n.me.clone());
+    let _ = health.state.set(Box::new(move || state::show(&c, Some(&me))));
+    let c = common.clone();
+    tokio::spawn(async move {
+        while asked.recv().await.is_some() {
+            let _ = reload.reload(&c).await;
+        }
+    });
+    memory::watch(&common, Some(n.me.store.clone()));
     stop.wait().await;
     health.wait_for("stopping");
     // A second signal ends it at once.
@@ -490,22 +517,34 @@ async fn prepared(mut cfg: config::Config) -> Result<config::Config> {
     Ok(cfg)
 }
 
-async fn serve(cfg: config::Config) -> Result<()> {
+async fn serve(cfg: config::Config, file: Option<reload::File>) -> Result<()> {
     let mut stop = Stop::new()?;
+    // From now on it does not end the process.
+    let mut asked = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let health = health::Health::start(&cfg)?;
     let proxy = tokio::select! {
-        r = start(cfg, &health) => r?,
+        r = start(cfg, file, &health) => r?,
         _ = stop.wait() => return Ok(()),
     };
-    let Proxy { common, groups, accepting, node } = proxy;
+    let common = proxy.common.clone();
+    tokio::spawn(async move {
+        while asked.recv().await.is_some() {
+            // It says in the log what comes of it.
+            let _ = common.reload.get().unwrap().reload(&common).await;
+        }
+    });
+    let Proxy { common, node } = proxy;
     stop.wait().await;
     tracing::info!("stopping");
     health.wait_for("draining");
     common.ending.stopping.send_replace(true);
+    let reload = common.reload.get().unwrap();
+    let accepting = reload.ports().await;
+    let groups = common.groups.load_full();
     let end = async {
         let leave = OptionFuture::from(node.map(|n| n.leave()));
         tokio::join!(leave, drain::drain(&common, &groups, accepting));
-        for app in &groups {
+        for app in groups.iter() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), app.account()).await;
             if let Some(s) = &app.state {
                 let _ = s.forget_node(&app.node).await;
@@ -521,12 +560,11 @@ async fn serve(cfg: config::Config) -> Result<()> {
 
 struct Proxy {
     common: Arc<app::Common>,
-    groups: Vec<Arc<App>>,
-    accepting: Vec<tokio::task::JoinHandle<()>>,
     node: Option<shared::server::Node>,
 }
 
-async fn start(cfg: config::Config, health: &Arc<health::Health>) -> Result<Proxy> {
+async fn start(cfg: config::Config, file: Option<reload::File>, health: &Arc<health::Health>) -> Result<Proxy> {
+    let reload = reload::Reloader::new(&cfg, file, false);
     let common = Arc::new(app::Common::new(prepared(cfg).await?)?);
     if let Some(c) = &common.cluster {
         c.start().await;
@@ -536,97 +574,24 @@ async fn start(cfg: config::Config, health: &Arc<health::Health>) -> Result<Prox
             );
         }
     }
-    let mut groups = vec![];
-    let mut ports = vec![];
-    for g in common.cfg.groups() {
-        let name = g.cluster.clone();
-        let app = Arc::new(App::new(&common, g).with_context(|| format!("server group {name}"))?);
-        app.load_rules().await?;
-        groups.push(app);
-    }
-    let mut on: BTreeMap<String, Port> = Default::default();
-    for app in &groups {
-        for (addr, reads) in app.cfg.ports() {
-            on.entry(addr.into()).or_insert(Port { groups: vec![], reads }).groups.push(app.clone());
-        }
-    }
-    for (addr, port) in on {
-        let l =
-            Listener::bind(&addr, common.cfg.socket_mode()?).await.with_context(|| format!("listening on {addr}"))?;
-        ports.push((l, Arc::new(port)));
-    }
     let admin = &common.cfg.admin.listen;
     let adm = TcpListener::bind(admin).await.with_context(|| format!("listening on {admin}"))?;
-    for app in &groups {
-        app::start_tasks(app);
-        // With monitoring, that finds out more.
-        let mysql = app.cfg.protocol == config::Protocol::Mysql;
-        if mysql && !app.backend.servers.monitored() {
-            let app = app.clone();
-            tokio::spawn(async move {
-                let r = match app.backend.servers.primary(Default::default()).await {
-                    Ok(s) => app.backend.info(&s).await.map(drop),
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = r {
-                    tracing::warn!("{e:#}; will keep trying");
-                }
-            });
-        }
-        let reads = app.cfg.reads.listen.0.iter().map(|l| format!(", reads on {l}")).collect::<String>();
-        let what = match app.cfg.protocol {
-            config::Protocol::Mysql => "MySQL",
-            config::Protocol::Postgresql => "PostgreSQL (experimental)",
-            config::Protocol::Mongodb => "MongoDB (experimental)",
-        };
-        tracing::info!("server group {}: {what} on {}{reads}", app.cfg.cluster, app.cfg.listen);
-    }
-    tracing::info!("FunCache {}, node {}, admin on {admin}", version::FULL, common.node);
-    let accepting = ports.into_iter().map(|(l, port)| tokio::spawn(accept(l, port))).collect();
-    let r = admin::router(groups.clone());
+    reload.start(&common).await?;
+    tracing::info!("FunCache {}, {} (node {}), admin on {admin}", version::FULL, common.name, common.node);
+    let _ = common.reload.set(reload);
+    let r = admin::router(&common);
     tokio::spawn(async move { axum::serve(adm, r).await });
     let node = match &common.state {
         Some(s) => shared::server::start(&common.cfg, s, health).await?,
         None => None,
     };
     memory::collect_at_most(common.cfg.cache.local_size.0);
-    memory::watch(&common, groups.clone(), node.as_ref().map(|n| n.store.clone()));
-    let all = groups.clone();
-    let _ = health.metrics.set(Box::new(move || admin::metrics_text(&all)));
+    memory::watch(&common, node.as_ref().map(|n| n.me.store.clone()));
+    state::watch(&common, None);
+    let all = common.clone();
+    let _ = health.metrics.set(Box::new(move || admin::metrics_text(&all.groups.load())));
     health.done("starting");
-    Ok(Proxy { common, groups, accepting, node })
-}
-
-async fn accept(l: Listener, port: Arc<Port>) {
-    loop {
-        match l.accept().await {
-            Ok((s, peer)) => {
-                let port = port.clone();
-                let common = port.groups[0].common.clone();
-                stats::inc(&common.open);
-                tokio::spawn(async move {
-                    // Counts down even if the session panics.
-                    struct Open(Arc<app::Common>);
-                    impl Drop for Open {
-                        fn drop(&mut self) {
-                            self.0.open.fetch_sub(1, Relaxed);
-                        }
-                    }
-                    let _open = Open(common);
-                    match port.groups[0].cfg.protocol {
-                        config::Protocol::Mysql => mysql::session::serve(port, s, peer).await,
-                        config::Protocol::Postgresql => pgsql::session::serve(port, s, peer).await,
-                        config::Protocol::Mongodb => mongo::session::serve(port, s, peer).await,
-                    }
-                });
-            }
-            Err(e) => {
-                // Typically out of file descriptors.
-                tracing::warn!("accept: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-    }
+    Ok(Proxy { common, node })
 }
 
 fn ctl(cli: &Cli) -> Result<()> {
@@ -649,6 +614,13 @@ fn ctl(cli: &Cli) -> Result<()> {
     let done = |v: Result<Value>| v.map(|_| println!("ok"));
     match &cli.cmd {
         Cmd::Serve { .. } | Cmd::Node { .. } => unreachable!(),
+        Cmd::Reload => show(call("POST", "/v1/reload", None)?),
+        Cmd::Check { config } => {
+            reload::check(config)?;
+            println!("{config} is valid");
+            Ok(())
+        }
+        Cmd::State => show(call("GET", "/v1/state", None)?),
         Cmd::Status => show(call("GET", "/v1/status", None)?),
         Cmd::Groups { json } | Cmd::Users { json } | Cmd::Servers { json } | Cmd::Changes { json } => {
             let (path, users) = match cli.cmd {

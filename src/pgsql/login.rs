@@ -60,7 +60,7 @@ pub async fn first(port: &Port, client: &mut Conn, peer: &mut Peer) -> Result<Wi
         raw[..4].copy_from_slice(&head);
         client.io.read_exact(&mut raw[4..]).await?;
         match u32::from_be_bytes(raw[4..8].try_into()?) {
-            wire::SSL if common.pg_tls.is_some() && !client.is_secure() => {
+            wire::SSL if common.pg_tls.load().is_some() && !client.is_secure() => {
                 client.send(b"S").await?;
                 encrypt(port, client).await?;
             }
@@ -85,7 +85,7 @@ pub async fn first(port: &Port, client: &mut Conn, peer: &mut Peer) -> Result<Wi
 }
 
 async fn encrypt(port: &Port, client: &mut Conn) -> Result<()> {
-    let acc = port.groups[0].common.pg_tls.as_ref().context("client asked for TLS, which is off")?;
+    let acc = port.groups[0].common.pg_tls.load_full().context("client asked for TLS, which is off")?;
     let Io::Plain(s) = std::mem::replace(&mut client.io, Io::Gone) else { bail!("already encrypted") };
     client.io = Io::Server(Box::new(acc.tls.accept(s).await.context("TLS with the client")?));
     Ok(())
@@ -121,7 +121,8 @@ pub async fn connect(b: &Backend, s: &Arc<Server>) -> Result<Conn> {
         Ok(c)
     };
     let r = tokio::time::timeout(b.cfg.connect_timeout.get(), go).await;
-    let c = r.unwrap_or_else(|_| bail!("timeout")).with_context(|| format!("connecting to {}", s.address))?;
+    let c = r.unwrap_or_else(|_| bail!("timeout")).with_context(|| format!("connecting to {}", s.address));
+    let c = s.tried(c)?;
     inc(&b.connects);
     inc(&s.connects);
     Ok(c)
@@ -135,7 +136,7 @@ const TOKENS: [&[u8]; 1] = [b"OAUTHBEARER"];
 fn same_certificate(app: &App, back: &Conn) -> bool {
     let Io::Client(s) = &back.io else { return false };
     let theirs = s.get_ref().1.peer_certificates().and_then(|c| c.first());
-    app.common.pg_tls.as_ref().is_some_and(|a| theirs == Some(&a.cert))
+    app.common.pg_tls.load().as_ref().is_some_and(|a| theirs == Some(&a.cert))
 }
 
 /// Pass the login on until the server has accepted it, which the client does not know yet: the message is returned.

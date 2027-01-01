@@ -633,7 +633,7 @@ impl Session {
         let ruled = directive.or(self.q.hint()).is_some()
             || !(r.users.is_empty() && r.tables.is_empty() && r.queries.is_empty());
         // Results end when their tables are written to, so these have to be known, whatever the rules say.
-        let known = self.q.app.changes.writes;
+        let known = self.q.app.changes.writes();
         let reads = ruled && d.shape.block.is_none() && self.may_cache();
         let writes = known && d.shape.kind != Kind::Select && self.state != b'E';
         // The same tables have to be found there.
@@ -1033,7 +1033,7 @@ impl Session {
     }
 
     fn mirrors(&self) -> bool {
-        self.q.app.mirror.as_ref().is_some_and(|m| m.on())
+        self.q.app.mirror.load().as_ref().is_some_and(|m| m.on())
     }
     /// What the mirror needs to run this, if it is a query.
     fn copy(&self, d: &Digest, cmd: impl FnOnce() -> (Cmd, bool)) -> Option<(Cmd, bool)> {
@@ -1100,7 +1100,7 @@ impl Session {
         let before = self.state;
         let mut p = Pump::new(&mut self.client, &mut self.back, self.state, waiting);
         let (mut counted, mut looked, mut written) = (0, 0, self.q.unfinished());
-        if self.q.app.changes.writes && !self.replication {
+        if self.q.app.changes.writes() && !self.replication {
             p.hold();
         }
         loop {
@@ -1185,7 +1185,7 @@ impl Session {
     }
 
     fn passed(&self, d: &Digest) {
-        if let Some(m) = self.q.app.mirror.as_ref().filter(|m| m.on() && d.shape.kind == Kind::Select) {
+        if let Some(m) = self.q.app.mirror.load().as_ref().filter(|m| m.on() && d.shape.kind == Kind::Select) {
             m.skip(Skip::Pipeline);
         }
     }

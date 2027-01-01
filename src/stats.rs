@@ -576,7 +576,7 @@ pub struct Registry {
     pub peak: crate::usage::Peak,
     tries: Cache<u128, Tries>,
     /// Follow one statement in this many; 0 = none.
-    sample: u64,
+    sample: AtomicU64,
 }
 
 const MAX_DIGESTS: usize = 20_000;
@@ -598,7 +598,7 @@ impl Registry {
             open: AtomicU64::new(0),
             peak: Default::default(),
             tries: Cache::new(if sample == 0 { 1 } else { 50_000 }),
-            sample,
+            sample: AtomicU64::new(sample),
         }
     }
 
@@ -654,8 +654,13 @@ impl Registry {
         self.digests.entry(id).or_insert_with(new).clone()
     }
 
+    pub fn set_sample(&self, n: u64) {
+        self.sample.store(n, Relaxed);
+        self.tries.set_capacity(if n == 0 { 1 } else { 50_000 });
+    }
     pub fn sampled(&self, d: &Digest, key: u128) -> bool {
-        self.sample > 0 && (key.is_multiple_of(self.sample as u128) || d.c.sampled.load(Relaxed) < SAMPLE_ALL)
+        let n = self.sample.load(Relaxed) as u128;
+        n > 0 && (key.is_multiple_of(n) || d.c.sampled.load(Relaxed) < SAMPLE_ALL)
     }
 
     /// Play a cache with each of the TTLs, to see how many calls it would answer and how many of these answers

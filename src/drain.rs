@@ -57,9 +57,36 @@ pub async fn drain(common: &Arc<Common>, groups: &[Arc<App>], accepting: Vec<Joi
     // The ports close here.
     accepting.iter().for_each(|a| a.abort());
     let n = common.open.load(Relaxed);
+    let open = || common.open.load(Relaxed) > 0;
     tracing::info!("no new connections any more; {n} may finish what they do, for at most {drain:?}");
+    ask(groups, drain, open).await;
+    common.ending.cut.fetch_add(cut(groups), Relaxed);
+    // So that they can say goodbye.
+    let end = Instant::now() + Duration::from_secs(1);
+    while open() && groups.iter().any(|g| !g.conn_ids.is_empty()) && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let n = |x: &AtomicU64| x.load(Relaxed);
+    let e = &common.ending;
+    tracing::info!("connections ended: {} idle, {} after finishing, {} cut", n(&e.idle), n(&e.finished), n(&e.cut));
+}
+
+/// The sessions of a group that was removed from the configuration, within `shutdown.drain`.
+pub async fn group(g: &Arc<App>) {
+    let (all, time) = (std::slice::from_ref(g), g.common.cfg.shutdown.drain.get());
+    let open = || !g.conn_ids.is_empty();
+    ask(all, time, open).await;
+    cut(all);
+    let end = Instant::now() + Duration::from_secs(1);
+    while open() && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Ask all sessions to end when they are idle, one after another.
+async fn ask(groups: &[Arc<App>], drain: Duration, open: impl Fn() -> bool) {
     let start = Instant::now();
-    while start.elapsed() < drain && common.open.load(Relaxed) > 0 {
+    while start.elapsed() < drain && open() {
         let part = start.elapsed().as_secs_f64() / drain.as_secs_f64();
         for c in groups.iter().flat_map(|g| &g.conn_ids) {
             if !c.told.load(Relaxed) && turn(*c.key(), c.handle.keeps.load(Relaxed)) <= part {
@@ -69,26 +96,22 @@ pub async fn drain(common: &Arc<Common>, groups: &[Arc<App>], accepting: Vec<Joi
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// End those that are left. Returns how many.
+fn cut(groups: &[Arc<App>]) -> u64 {
     let mut whose: BTreeMap<String, u64> = Default::default();
     for g in groups {
         for c in &g.conn_ids {
             *whose.entry(format!("{} in {}", c.user.lock(), g.cfg.cluster)).or_default() += 1;
-            common.ending.cut.fetch_add(1, Relaxed);
             c.cut.notify_one();
         }
     }
     if !whose.is_empty() {
         let text: Vec<_> = whose.iter().map(|(u, n)| format!("{n} of {u}")).collect();
         tracing::warn!("connections that did not finish in time are cut: {}", text.join(", "));
-        // So that they can say goodbye.
-        let end = Instant::now() + Duration::from_secs(1);
-        while common.open.load(Relaxed) > 0 && Instant::now() < end {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
     }
-    let n = |x: &AtomicU64| x.load(Relaxed);
-    let e = &common.ending;
-    tracing::info!("connections ended: {} idle, {} after finishing, {} cut", n(&e.idle), n(&e.finished), n(&e.cut));
+    whose.values().sum()
 }
 
 #[cfg(test)]

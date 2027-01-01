@@ -61,7 +61,24 @@ pub fn hour(ms: u64) -> u32 {
 }
 /// "2026-12-30 10:00", in UTC.
 pub fn hour_text(h: u32) -> String {
-    let (days, h) = ((h / 24) as i64, h % 24);
+    let (y, m, d) = date((h / 24) as i64);
+    format!("{y:04}-{m:02}-{d:02} {:02}:00", h % 24)
+}
+/// "2026-12-30T10:00:00Z"
+pub fn rfc3339(ms: u64) -> String {
+    let s = ms / 1000;
+    let (y, m, d) = date((s / 86_400) as i64);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60)
+}
+/// Days since 1970 of a date: the opposite of `date`.
+pub fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+/// Year, month and day.
+fn date(days: i64) -> (i64, i64, i64) {
     // Howard Hinnant's civil_from_days, for days after 1970.
     let z = days + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
@@ -69,7 +86,7 @@ pub fn hour_text(h: u32) -> String {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    format!("{:04}-{m:02}-{d:02} {h:02}:00", yoe + era * 400 + (m <= 2) as i64)
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
 }
 
 #[derive(Default)]

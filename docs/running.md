@@ -7,6 +7,8 @@ How to run FunCache where something else starts and stops it: Kubernetes, Docker
 | to know whether a process works, and whether clients should come to it | [`[health]`](#health-checks) |
 | to replace a proxy without failed transactions | [`[shutdown]`](#stopping-without-failed-transactions) |
 | passwords that are not in the configuration, and can change | [`..._file`](#passwords-and-tokens-from-files) |
+| other settings without a restart | [`funcache reload`](#changing-the-configuration) |
+| a program that asks how FunCache is | [`GET /v1/state`](#state-for-programs) |
 | a cluster file of FoundationDB that cannot be written to | [`fdb.state_dir`](#the-cluster-file-of-foundationdb) |
 | a container | [the image](#the-container-image) |
 
@@ -90,6 +92,90 @@ token_file = "/run/secrets/funcache/token"
 - **A changed file counts from the next login on**, without a restart. Connections that are open stay.
 - **The order does not matter** when you change a password in a file and in the database: while the new one does not work, FunCache goes on with the one that worked before, and says so in the log. It knows that one only until it is restarted.
 - **A file for tokens can have several**, one in each line, and all are valid. So add the new one, change the clients, and remove the old one.
+
+## Changing the configuration
+
+Change the file, then tell the proxy:
+
+```sh
+funcache check -c /etc/funcache.toml   # valid? opens no port, connects to nothing
+funcache reload                        # or: kill -HUP, or POST /v1/reload
+```
+
+Where nobody can do that, `reload_interval = "5s"` lets FunCache look by itself.
+
+**All or nothing:** the whole file is checked first, certificates are read, and new ports opened. If anything is wrong, the proxy goes on with what it has and says why: in the answer, in the log, and as `error` in `funcache status`.
+
+**Connections stay.** What becomes of them:
+
+| Changed | Connections that are open |
+|---|---|
+| a new server group | – |
+| a group that is gone, or has another name | end when they are idle and not in a transaction, as when a proxy [stops](#stopping-without-failed-transactions), within `drain` |
+| `backend.address` | end in the same way if their server is not in the list any more |
+| limits in `[quota]` | stay, also if there are more than allowed now |
+| everything else | stay, and use the new settings from the next query on |
+
+Results in the cache stay, except when `[invalidation]` changes in what it follows: what was stored before is not used any more.
+
+**These need a restart.** They keep their old value, everything else in the file is used, and `restart_needed` has their names:
+
+`name`, `threads`, `socket_mode`, `cache.max_result`, `policy.file`, `protocol`, `admin.listen`; in `[fdb]` `cluster_file`, `state_dir`, `prefix` and `timeout`; and all of `[health]` and `[node]`. So nothing of a process that is only a cache node changes while it runs: it only says what would.
+
+**Certificates need no signal:** `tls.cert`, `tls.key`, `backend.ca` and `mirror.ca` are read again within about 2 seconds after they have changed, and count for new connections. If a new one cannot be used, such as a certificate without its key yet, the old one stays in use. [Passwords and tokens](#passwords-and-tokens-from-files) need none either.
+
+`config` in `funcache status` and in `GET /v1/state` has the SHA-256 of the file in use (`applied`) and of the last one that was read (`seen`). Compare them with `sha256sum` of yours.
+
+## State for programs
+
+`GET /v1/state`, or `funcache state`, has the state of a proxy in a form that stays: with the same `format`, fields are added, but none goes or changes its meaning. `read_token` is enough. It answers at once, also while databases or FoundationDB are away, because it is put together once per second beforehand.
+
+A process that is only a cache node has it on the port of `[health]`, if `metrics = true`.
+
+```json
+{
+  "format": 1, "name": "shop-0", "node": "a7d2…", "role": "proxy",
+  "version": "27.1.2", "tree": "…", "wire": 1, "started": "2027-01-02T10:00:00Z",
+  "config": { "applied": "sha256:…", "seen": "sha256:…", "error": null, "restart_needed": [] },
+  "draining": false,
+  "connections": { "open": 120, "active": 4, "in_transaction": 2, "max": 10000 },
+  "foundationdb": { "configured": true, "available": true, "client": "8.0.1", "server": "8.0.1" },
+  "cache_nodes": [{ "name": "node-0", "address": "10.0.0.5:3390", "available": true, "leaving": false,
+                    "settled": true, "bytes": 1048576, "max_bytes": 1073741824 }],
+  "server_groups": [{
+    "name": "shop", "protocol": "mysql", "suspended": false, "primary": "10.0.0.1:3306",
+    "servers": [{ "address": "10.0.0.1:3306", "up": true, "role": "primary", "lag_ms": 0 }],
+    "changes": { "enabled": true, "followed": true }, "rules": { "version": 17 }
+  }],
+  "problems": [{ "code": "ServerUnreachable", "severity": "warning", "server_group": "shop",
+                 "since": "2027-01-02T10:04:00Z", "message": "10.0.0.2:3306: connection refused" }]
+}
+```
+
+- `name` is the setting `name`, or `--name`; by default that of the host. `node` is different after each start.
+- `settled` of a cache node: it has handed over everything that belongs to others since the last one came. Then another can be stopped without losing results.
+- `role` of a server: `primary`, `replica` (gets reads), or `not used`.
+- `connections.active` runs a query now.
+
+**Problems** are `error` if clients get errors because of them, otherwise `warning`. Their codes keep their meaning:
+
+| Code | |
+|---|---|
+| `NoPrimary` | no server of the group can take writes, or several say they can |
+| `ServerUnreachable` | a server does not answer. Without a monitor, it is known only after somebody has tried to connect |
+| `MonitorLoginFailed` | the server answers, but the account of `[monitor]` cannot log in or may not ask |
+| `ChangesNotFollowed` | changes in the database are not known: results end after `fallback_ttl` |
+| `ChangesLoginFailed` | the same, because the account of `[invalidation]` cannot log in |
+| `FoundationDBUnavailable` | rules, limits and the list of cache nodes stay as they are |
+| `CacheNodeUnavailable` | a cache node does not answer. It is forgotten after a minute |
+| `NoCacheNodes` | FoundationDB is configured, but there is no cache node, so results are not shared |
+| `ConfigInvalid` | the changed configuration is not used |
+| `RestartNeeded` | settings have changed that only count at the start |
+| `SecretUnreadable` | a file with a password or token cannot be read; its last content is in use |
+| `CertificateExpiring` | less than 14 days, or a sixth of its time, whichever is shorter. `error` when it is over |
+| `OtherWireVersion` | a cache node has another version of the protocol, and this proxy does not use it |
+
+`/metrics` has `funcache_problems` with a line for each code, also at 0, and `funcache_certificate_expires_seconds` for each file.
 
 ## The cluster file of FoundationDB
 

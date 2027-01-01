@@ -5,7 +5,7 @@
 //! per second the process is measured. What it uses beyond the results, and has used for some time, is taken from the
 //! space for results. So fragmentation costs room in the cache, and not memory of the machine.
 
-use crate::app::{App, Common};
+use crate::app::Common;
 use crate::cache::Local;
 use crate::shared::store::Store;
 use std::collections::VecDeque;
@@ -211,7 +211,7 @@ pub fn overhead() -> u64 {
     OVERHEAD.load(Relaxed)
 }
 
-pub fn watch(common: &Arc<Common>, groups: Vec<Arc<App>>, store: Option<Arc<Store>>) {
+pub fn watch(common: &Arc<Common>, store: Option<Arc<Store>>) {
     let Some(base) = process() else { return };
     let common = common.clone();
     tokio::spawn(async move {
@@ -221,7 +221,7 @@ pub fn watch(common: &Arc<Common>, groups: Vec<Arc<App>>, store: Option<Arc<Stor
             tokio::time::sleep(Duration::from_secs(1)).await;
             let Some(now) = process() else { return };
             // Groups without a part of their own have the same one.
-            let mut locals: Vec<Arc<Local>> = groups.iter().map(|a| a.local()).collect();
+            let mut locals: Vec<Arc<Local>> = common.groups.load().iter().map(|a| a.local()).collect();
             locals.sort_by_key(|l| Arc::as_ptr(l) as usize);
             locals.dedup_by(|a, b| Arc::ptr_eq(a, b));
             let all: Vec<Arc<dyn Space>> =

@@ -5,7 +5,7 @@
 
 The servers can be reached from this machine only and get a random root password. They are removed at the end.
 """
-import json, os, secrets, socket, subprocess, sys, tempfile, threading, time, traceback
+import json, os, secrets, signal, socket, subprocess, sys, tempfile, threading, time, traceback
 import pymysql
 from ports import free_port
 
@@ -63,7 +63,7 @@ class Server:
 class Proxy:
     def __init__(self, name, conf):
         self.port, self.reads, self.admin = (free_port() for _ in range(3))
-        self.log = f"{TMP}/{name}.log"
+        self.log = f"{TMP}/{name}.log"; self.conf = f"{TMP}/{name}.toml"
         conf = conf.replace("READS", f'"127.0.0.1:{self.reads}"')
         with open(f"{TMP}/{name}.toml", "w") as f:
             f.write(f'listen = "127.0.0.1:{self.port}"\nthreads = 2\n{conf}\n[admin]\nlisten = "127.0.0.1:{self.admin}"\n')
@@ -240,6 +240,12 @@ def classic():
     many = [P.connect(True) for _ in range(6)]
     eq(sorted(one(x, "select @@port") - BASE for x in many), [2, 2, 2, 3, 3, 3], "sessions on replicas")
     [x.close() for x in many]
+    # Servers leave the configuration and come back, without a restart. Sessions on the others notice nothing.
+    old = open(R.conf).read(); two = old.replace(f',"{c.address}"', ""); assert two != old
+    def use(t): open(R.conf, "w").write(t); R.p.send_signal(signal.SIGHUP)
+    on = {one(x, "select @@port") - BASE: x for x in [R.connect(True) for _ in range(4)]}; w = R.connect(); cur = w.cursor(); cur.execute("begin"); cur.execute("select 1"); eq(sorted(on), [2, 3])
+    use(two); wait(lambda: R.roles() == (1, [2]), 5, "one replica less"); wait(lambda: lost(on[3]), 5, "its sessions end"); eq(one(on[2], "select @@port") - BASE, 2); eq(one(w, "select 2"), 2); eq(one(R.connect(True), "select @@port") - BASE, 2)
+    use(old); wait(lambda: R.roles() == (1, [2, 3]), 5, "it is back"); eq(one(on[2], "select 3"), 3); eq(one(w, "select 4"), 4)
     say("found all servers, sessions spread over the replicas")
     a.run(*READER)
     F = Follower(a.address)

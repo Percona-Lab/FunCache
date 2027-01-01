@@ -4,6 +4,7 @@ use crate::app::{Acquired, App, Job, Msg};
 use crate::cache::{Cmd, Entry, Join, Key, Local, Outcome, Spec, Stored, Times};
 use crate::config::Compress;
 use crate::limiter::Work;
+use crate::live::Live;
 use crate::log_in;
 use crate::mysql::backend::{BackConn, Exec, replay, rerun, reset};
 use crate::mysql::wire::status;
@@ -110,9 +111,7 @@ impl Eq for Due {}
 /// That number follows the database: it grows as long as queries take as long as usual, and shrinks when they do not.
 pub struct Queue {
     q: Mutex<Waiting>,
-    most: usize,
-    max_slowdown: f64,
-    max_saturation: f64,
+    c: Live<crate::config::Prefetch>,
     /// The time of the latest refreshes, and what they would have taken if each had been as fast as the best run of the
     /// same query lately. Their ratio shows how busy the database is.
     took: Avg,
@@ -137,24 +136,29 @@ const FEW: f64 = 4.0;
 
 impl Queue {
     pub fn new(c: &crate::config::Prefetch) -> Self {
-        let most = c.concurrency.max(1);
         let w = Waiting {
             due: Default::default(),
             keys: Default::default(),
             running: 0,
-            limit: FEW.min(most as f64),
+            limit: FEW.min(c.concurrency.max(1) as f64),
             old: 0,
         };
         Queue {
             q: Mutex::new(w),
-            most,
-            max_slowdown: c.max_slowdown.max(1.0),
-            max_saturation: c.max_saturation,
+            c: Live::new(c.clone()),
             took: Avg::default(),
             best: Avg::default(),
             more: Avg::default(),
             longer: Avg::default(),
         }
+    }
+    fn most(&self) -> usize {
+        self.c.concurrency.max(1)
+    }
+    pub fn set(&self, c: &crate::config::Prefetch) {
+        self.c.set(c.clone());
+        let mut q = self.q.lock();
+        q.limit = q.limit.min(self.most() as f64);
     }
     fn push(&self, d: Due) {
         let mut q = self.q.lock();
@@ -196,7 +200,7 @@ impl Queue {
         self.more.get().zip(self.longer.get()).map_or(0.0, |(m, l)| (l / (m + 0.02)).clamp(0.0, 1.0))
     }
     fn overloaded(&self) -> bool {
-        self.saturation() > self.max_saturation || self.slowdown() > self.max_slowdown
+        self.saturation() > self.c.max_saturation || self.slowdown() > self.c.max_slowdown.max(1.0)
     }
     /// How much longer refreshes take than they would on a quiet database.
     pub fn slowdown(&self) -> f64 {
@@ -213,14 +217,14 @@ impl Queue {
             if q.old == 0 {
                 // From what really ran: a limit out of reach would not change anything.
                 let now = q.limit.min(q.running as f64 + 1.0).max(1.0);
-                (q.old, q.limit) = (now as usize, (now * 0.7).max(FEW.min(self.most as f64)));
+                (q.old, q.limit) = (now as usize, (now * 0.7).max(FEW.min(self.most() as f64)));
             } else {
                 q.old -= 1;
             }
         } else if !q.due.is_empty() {
             q.old = q.old.saturating_sub(1);
             // Only if more are waiting: otherwise nothing is known about a higher number.
-            q.limit = (q.limit + 1.0 / q.limit).min(self.most as f64);
+            q.limit = (q.limit + 1.0 / q.limit).min(self.most() as f64);
         }
     }
     /// Now running, allowed, waiting.
@@ -257,7 +261,7 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
 /// Shortly before the end of the minimum TTL.
 fn min_end(app: &App, e: &Entry) -> Option<u64> {
     let min = e.spec.mins.least;
-    (app.changes.on && min > 0).then(|| {
+    (app.changes.on() && min > 0).then(|| {
         // Not earlier than necessary: this decides how often the query runs.
         let lead = (min / 10).max(3 * e.s.runtime_us / 2000 + 20).min(min / 2);
         e.s.created + min - lead
@@ -268,7 +272,7 @@ fn min_end(app: &App, e: &Entry) -> Option<u64> {
 /// long holds up connections.
 pub fn run(app: Arc<App>) {
     let mut tick = 0u64;
-    loop {
+    while !app.gone() {
         tick += 1;
         std::thread::sleep(Duration::from_millis(TICK_MS));
         // It asks each part of the cache.
@@ -298,7 +302,7 @@ pub fn expire(app: Arc<App>) {
     // What goes together is found faster.
     const MANY: usize = 64 * BATCH;
     let mut tick = 0u64;
-    loop {
+    while !app.gone() {
         tick += 1;
         std::thread::sleep(Duration::from_millis(TICK_MS));
         loop {

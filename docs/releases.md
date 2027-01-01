@@ -36,6 +36,11 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 - **Health checks:** `/livez` and `/readyz` on a port of their own, for proxies and cache nodes, and there also `/metrics` if you want: `[health]`. [More](running.md#health-checks).
 - **Proxies can be replaced without failed transactions:** after the signal to stop, connections end when they have finished what they do: `[shutdown]`, with `delay` and `drain`. [More](running.md#stopping-without-failed-transactions).
 - **Passwords, users and tokens from files** that can change without a restart: `password_file`, `user_file`, `token_file`, `read_token_file`. [More](running.md#passwords-and-tokens-from-files).
+- **Most settings change without a restart,** and connections stay: `funcache reload`, SIGHUP, `POST /v1/reload`, or by itself with `reload_interval`. Server groups can come and go. A wrong file changes nothing. Certificates are read again as soon as their files change. [More](running.md#changing-the-configuration).
+- **`funcache check -c FILE`** says whether a configuration is valid.
+- **`GET /v1/state`**, also `funcache state`: the state of a proxy or cache node for programs, in a form that stays, with codes for what is wrong. The metric `funcache_problems` has the same codes for alerts. [More](running.md#state-for-programs).
+- **Proxies can have a name:** `name` or `--name`, by default that of the host.
+- **`funcache status` shows the versions of FoundationDB,** of the library and of the servers.
 - **A cluster file of FoundationDB that is read-only:** FunCache uses a copy in `fdb.state_dir`. [More](running.md#the-cluster-file-of-foundationdb).
 - **FoundationDB 8.0** is supported, and recommended for new clusters. 7.4 works as before. [More](shared-cache.md#which-version-of-foundationdb).
 - **Cache nodes have a name** apart from their address, `node.name` or `--node-name`, so that a node whose address changes has the same results again. [More](shared-cache.md#settings). Without it, nothing changes. Set names only when all proxies have this version: older ones take the address for the name, so that old and new proxies look for a result at different nodes.

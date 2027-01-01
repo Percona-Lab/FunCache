@@ -171,8 +171,8 @@ impl Drop for Seat {
 #[derive(Default)]
 pub struct Tenants {
     /// For every user, and for some.
-    every: Quota,
-    some: BTreeMap<String, Quota>,
+    every: ArcSwap<Quota>,
+    some: ArcSwap<BTreeMap<String, Quota>>,
     /// Limits that were set while running.
     set: ArcSwap<BTreeMap<String, Quota>>,
     state: Option<Arc<Fdb>>,
@@ -181,18 +181,22 @@ pub struct Tenants {
 
 impl Tenants {
     pub fn new(cfg: &Config, state: Option<Arc<Fdb>>) -> Self {
-        Tenants { every: cfg.user_quota.clone(), some: cfg.user_quotas.clone(), state, ..Default::default() }
+        let t = Tenants { state, ..Default::default() };
+        t.configure(cfg);
+        t
+    }
+    /// What the configuration says. Counts from the next `apply` on.
+    pub fn configure(&self, cfg: &Config) {
+        self.every.store(Arc::new(cfg.user_quota.clone()));
+        self.some.store(Arc::new(cfg.user_quotas.clone()));
     }
     pub fn quota_of(&self, user: &str) -> Quota {
-        let set = self.set.load();
+        let (set, every, some) = (self.set.load(), self.every.load(), self.some.load());
         // What names the user counts more; of the same kind, what was set while running.
-        let all = [Some(&self.every), set.get("*"), self.some.get(user), set.get(user)];
+        let all = [Some(&**every), set.get("*"), some.get(user), set.get(user)];
         all.into_iter().flatten().fold(Quota::default(), |a, q| a.with(q)).effective()
     }
     pub fn apply(&self, set: &BTreeMap<String, Quota>, local: &Local) {
-        if **self.set.load() == *set {
-            return;
-        }
         self.set.store(Arc::new(set.clone()));
         let all: Vec<_> = self.all.iter().map(|t| t.clone()).collect();
         for t in all {

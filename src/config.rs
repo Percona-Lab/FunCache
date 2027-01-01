@@ -86,7 +86,7 @@ macro_rules! section {
 
 const LISTEN: &str = "127.0.0.1:3307";
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     /// Also MariaDB.
@@ -98,10 +98,14 @@ pub enum Protocol {
 }
 
 section!(Config {
+    /// Of this process, for people. Default: that of the host.
+    name: Option<String> = None,
     /// Name of the database behind the proxy. Proxies with the same name and prefix share cached results.
     cluster: String = "default".into(),
     protocol: Protocol = Protocol::Mysql,
     listen: Addresses = Addresses(vec![LISTEN.into()]),
+    /// Look at this file every so often, and apply what has changed. 0 = only when asked.
+    reload_interval: Ms = Ms(0),
     /// Of the Unix sockets among them.
     socket_mode: String = "0777".into(),
     /// Load balancers in front of the proxy, which may say who the client is.
@@ -660,12 +664,11 @@ impl Admin {
 
 impl Config {
     /// `change`: what the command line says instead.
-    pub fn load(path: &str, change: impl FnOnce(&mut Config)) -> Result<Self> {
-        let t = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-        let mut c: Config = match toml::from_str(&t) {
+    pub fn parse(path: &str, t: &str, change: impl FnOnce(&mut Config)) -> Result<Self> {
+        let mut c: Config = match toml::from_str(t) {
             Ok(c) => c,
             Err(e) => {
-                let mut table = toml::from_str(&t).unwrap_or_default();
+                let mut table = toml::from_str(t).unwrap_or_default();
                 // Otherwise the first error says better where it is.
                 let r = if renamed(&mut table) { Config::deserialize(table) } else { Err(e) };
                 r.map_err(|e| anyhow!("{path}: {e}"))?
@@ -675,6 +678,39 @@ impl Config {
         c.check()?;
         crate::secrets::check(&c)?;
         Ok(c)
+    }
+    /// Settings that only count at the start: take them from `now`, the configuration in use. Returns the names of those
+    /// that would be different.
+    pub fn keep(&mut self, now: &Config) -> Vec<String> {
+        let mut differ = vec![];
+        macro_rules! keep {
+            ($($($f:ident).+),* $(,)?) => {$(
+                if format!("{:?}", self.$($f).+) != format!("{:?}", now.$($f).+) {
+                    differ.push([$(stringify!($f)),+].join("."));
+                    self.$($f).+ = now.$($f).+.clone();
+                }
+            )*};
+        }
+        keep!(
+            name,
+            threads,
+            socket_mode,
+            cache.max_result,
+            fdb.cluster_file,
+            fdb.state_dir,
+            fdb.prefix,
+            fdb.timeout,
+            node.listen,
+            node.address,
+            node.name,
+            node.size,
+            node.leave_time,
+            node.ready_wait,
+            admin.listen,
+            health.listen,
+            health.metrics,
+        );
+        differ
     }
     /// For reading the log of a server.
     pub fn invalidation_account(&self, address: &str) -> Login {
@@ -715,7 +751,7 @@ impl Config {
         self.group.iter().map(one).collect()
     }
 
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         let mut names = std::collections::HashSet::new();
         let mut reserved = 0;
         let groups = self.groups();

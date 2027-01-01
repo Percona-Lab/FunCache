@@ -346,7 +346,7 @@ fn line(r: &Row) -> Line {
 fn slice(a: &App, since_ms: Option<u64>) -> Result<Slice> {
     let now = live(&a.reg);
     let to = now.to;
-    Ok(match (since_ms, &a.history) {
+    Ok(match (since_ms, &*a.history.load()) {
         // Longer ago than the start: everything.
         (Some(n), _) if to.saturating_sub(n) <= a.started => Slice { from: a.started, ..now },
         (Some(_), None) => bail!("only available with stats.history = true"),
@@ -386,7 +386,7 @@ pub fn build(a: &App, since_ms: Option<u64>) -> Result<Report> {
     if let (Some(r), Some(s)) = (&mut r.shared, &a.shared) {
         r.average_lookup_ms = s.cluster.look.get().map(|us| us / 1000.0);
     }
-    r.changes = a.changes.on.then(|| Changed {
+    r.changes = a.changes.on().then(|| Changed {
         by: a.changes.by().unwrap_or("log"),
         working: a.changes.working(),
         problem: a.changes.beat().problem,

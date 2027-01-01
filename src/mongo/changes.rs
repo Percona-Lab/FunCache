@@ -179,7 +179,9 @@ pub async fn read(me: &mut Announcer) -> Result<Infallible> {
 async fn from(me: &mut Announcer, app: &Arc<App>, server: &Arc<Server>) -> Result<Infallible> {
     let account = app.cfg.invalidation_account(&server.address);
     me.beat.server = server.address.clone();
+    me.logs_in(server);
     let mut side = log_in!(account, |u, p| login(&app.backend, server, u, p).await)?;
+    me.login = None;
     let first = side.hello.clone();
     let side = &mut side.c;
     let sharded = text(&first, "msg") == "isdbgrid";

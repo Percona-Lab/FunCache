@@ -9,6 +9,7 @@
 
 use crate::cache::{Cmd, Ctx};
 use crate::config::{self, MirrorQueries, Protocol};
+use crate::live::Live;
 use crate::log_in;
 use crate::mysql::backend::{Backend, Exec};
 use crate::sql::{Block, scan};
@@ -348,7 +349,7 @@ struct Target {
 }
 
 pub struct Mirror {
-    cfg: config::Mirror,
+    cfg: Live<config::Mirror>,
     protocol: Protocol,
     group: String,
     backend: Backend,
@@ -360,6 +361,8 @@ pub struct Mirror {
     misses: AtomicBool,
     transactions: AtomicBool,
     off: watch::Sender<()>,
+    /// Another one has taken its place, and it ends with what it has begun.
+    retired: AtomicBool,
     turn: AtomicU32,
     bytes: Arc<AtomicU64>,
     to: UnboundedSender<Job>,
@@ -406,14 +409,24 @@ pub struct Change {
 }
 
 impl Mirror {
+    fn servers(c: &config::Mirror) -> config::Backend {
+        config::Backend { address: c.address.clone(), tls: c.tls, ca: c.ca.clone(), ..Default::default() }
+    }
+    /// Can these settings be used?
+    pub fn check(c: &config::Mirror) -> Result<()> {
+        if !c.address.0.is_empty() {
+            Backend::check(&Self::servers(c)).context("mirror")?;
+        }
+        Ok(())
+    }
+
     /// None if it is not configured.
     pub fn new(all: &config::Config, real: &Arc<Backend>) -> Result<Option<Arc<Self>>> {
         let cfg = all.mirror.clone();
         if cfg.address.0.is_empty() {
             return Ok(None);
         }
-        let backend =
-            config::Backend { address: cfg.address.clone(), tls: cfg.tls, ca: cfg.ca.clone(), ..Default::default() };
+        let backend = Self::servers(&cfg);
         let own = config::Config { protocol: all.protocol, backend, mirror: Default::default(), ..Default::default() };
         let backend = Backend::new(&own).context("mirror")?;
         let servers = backend.servers.servers.load_full();
@@ -441,6 +454,7 @@ impl Mirror {
             misses: AtomicBool::new(cfg.queries == MirrorQueries::Misses),
             transactions: AtomicBool::new(cfg.transactions && all.protocol != Protocol::Mongodb),
             off: watch::Sender::new(()),
+            retired: AtomicBool::new(false),
             turn: AtomicU32::new(0),
             bytes: Default::default(),
             to,
@@ -448,11 +462,46 @@ impl Mirror {
             n: Default::default(),
             patterns: Default::default(),
             refused: Default::default(),
-            cfg,
+            cfg: Live::new(cfg),
         });
         runtime()?.spawn(dispatch(m.clone(), jobs, news));
         tracing::info!("server group {}: SELECTs are mirrored to {}", m.group, m.cfg.address);
         Ok(Some(m))
+    }
+
+    /// Are these settings so different that it takes another one?
+    pub fn replaced_by(&self, new: &config::Mirror) -> bool {
+        let rest = |c: &config::Mirror| {
+            let c = config::Mirror { percent: 0, queries: MirrorQueries::All, transactions: true, ..c.clone() };
+            format!("{c:?}")
+        };
+        rest(&self.cfg) != rest(new)
+    }
+    /// The settings that can change while it runs.
+    pub fn apply(&self, new: &config::Mirror) {
+        let now = &self.cfg;
+        // Only what is different in the file: the rest may have been changed since.
+        if now.percent != new.percent {
+            self.switch(new.percent > 0);
+            self.percent.store(new.percent, Relaxed);
+        }
+        if now.queries != new.queries {
+            self.misses.store(new.queries == MirrorQueries::Misses, Relaxed);
+        }
+        if now.transactions != new.transactions {
+            self.transactions.store(new.transactions && self.protocol != Protocol::Mongodb, Relaxed);
+        }
+        self.cfg.set(new.clone());
+    }
+    /// What waits is dropped, and it ends.
+    pub fn retire(&self) {
+        self.retired.store(true, Relaxed);
+        self.on.store(false, Relaxed);
+        let _ = self.events.send(Event::Off);
+        self.off.send_replace(());
+    }
+    pub fn read_ca(&self) -> Result<()> {
+        self.backend.read_ca()
     }
 
     pub fn on(&self) -> bool {
@@ -493,15 +542,18 @@ impl Mirror {
             if on && self.percent.load(Relaxed) == 0 {
                 self.percent.store(100, Relaxed);
             }
-            if self.on.swap(on, Relaxed) != on {
-                tracing::info!("server group {}: mirroring switched {}", self.group, if on { "on" } else { "off" });
-            }
-            if !on {
-                let _ = self.events.send(Event::Off);
-                self.off.send_replace(());
-            }
+            self.switch(on);
         }
         Ok(())
+    }
+    fn switch(&self, on: bool) {
+        if self.on.swap(on, Relaxed) != on {
+            tracing::info!("server group {}: mirroring switched {}", self.group, if on { "on" } else { "off" });
+        }
+        if !on {
+            let _ = self.events.send(Event::Off);
+            self.off.send_replace(());
+        }
     }
 
     /// How often to send the next query, for the percentage to be right in the long run.
@@ -940,6 +992,9 @@ async fn dispatch(m: Arc<Mirror>, mut jobs: UnboundedReceiver<Job>, mut events: 
         }
         d.forget_late();
         d.m.n.waiting.store(d.queue.len() as u64, Relaxed);
+        if d.m.retired.load(Relaxed) && d.m.n.running.load(Relaxed) == 0 {
+            return;
+        }
     }
 }
 

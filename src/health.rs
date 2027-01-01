@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 const STUCK: Duration = Duration::from_secs(20);
 
 pub type Metrics = Box<dyn Fn() -> String + Send + Sync>;
+pub type Show = Box<dyn Fn() -> serde_json::Value + Send + Sync>;
 
 pub struct Health {
     start: Instant,
@@ -30,6 +31,8 @@ pub struct Health {
     not_yet: Mutex<BTreeSet<&'static str>>,
     /// Set when there is something to tell.
     pub metrics: OnceLock<Metrics>,
+    /// Only of a cache node: a proxy shows it on its admin port.
+    pub state: OnceLock<Show>,
 }
 
 impl Health {
@@ -40,6 +43,7 @@ impl Health {
             beat: AtomicU64::new(0),
             not_yet: Mutex::new(["starting"].into()),
             metrics: OnceLock::new(),
+            state: OnceLock::new(),
         });
         let Some(listen) = cfg.health.listen.clone() else { return Ok(h) };
         let l = std::net::TcpListener::bind(&listen).with_context(|| format!("health.listen {listen}"))?;
@@ -53,7 +57,7 @@ impl Health {
         });
         let mut r = Router::new().route("/livez", get(livez)).route("/readyz", get(readyz));
         if cfg.health.metrics {
-            r = r.route("/metrics", get(metrics));
+            r = r.route("/metrics", get(metrics)).route("/v1/state", get(state));
         }
         let r = r.with_state(h.clone());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -100,6 +104,13 @@ async fn readyz(State(h): S) -> Response {
     let why = h.reasons();
     let code = if why.is_empty() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     (code, Json(json!({ "ready": why.is_empty(), "reasons": why }))).into_response()
+}
+
+async fn state(State(h): S) -> Response {
+    match h.state.get() {
+        Some(s) => Json(s()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn metrics(State(h): S) -> Response {

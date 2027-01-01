@@ -129,7 +129,9 @@ pub async fn read(me: &mut Announcer) -> Result<Infallible> {
     let account = app.cfg.invalidation_account(&server.address);
     me.beat.server = server.address.clone();
     let chosen = &app.cfg.invalidation.databases;
+    me.logs_in(&server);
     let mut side = log_in!(account, |u, p| login_any(&app.backend, &server, u, p, chosen).await)?;
+    me.login = None;
     let side = &mut side.c;
     let r =
         ask(side, "select pg_catalog.current_setting('wal_level') l, pg_catalog.pg_is_in_recovery()::int r").await?;
