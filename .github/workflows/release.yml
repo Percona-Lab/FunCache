@@ -9,9 +9,16 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
         variant: [plain, fdb]
+        image: ["rust:1-bullseye"]
+        exclude:
+          - {runner: ubuntu-24.04-arm, variant: fdb}
+        include:
+          # FoundationDB's own library for arm64 needs glibc 2.35.
+          - {runner: ubuntu-24.04-arm, variant: fdb, image: "rust:1-bookworm"}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -24,12 +31,17 @@ jobs:
       - name: Build
         run: |
           docker run --rm -v "$PWD":/src -v "$PWD/out":/out -w /src -e FUNCACHE_TREE=$(git rev-parse 'HEAD^{tree}') \
-            -e FUNCACHE_RELEASE=${{ github.ref_type == 'tag' && '1' || '0' }} rust:1-bullseye .github/build-release.sh ${{ matrix.variant }} /out
+            -e FUNCACHE_RELEASE=${{ github.ref_type == 'tag' && '1' || '0' }} ${{ matrix.image }} .github/build-release.sh ${{ matrix.variant }} /out
       - name: It starts on other systems
-        if: matrix.variant == 'plain'
         run: |
           mkdir try && tar -xzf out/*.tar.gz -C try --strip-components 1
-          for i in debian:11 ubuntu:22.04 almalinux:9 amazonlinux:2023; do docker run --rm -v "$PWD/try":/t:ro $i /t/funcache --version; done
+          if [ ${{ matrix.variant }} = plain ]; then
+            for i in debian:11 ubuntu:22.04 almalinux:9 amazonlinux:2023; do docker run --rm -v "$PWD/try":/t:ro $i /t/funcache --version; done
+          else
+            deb=$([ "$(uname -m)" = x86_64 ] && echo amd64 || echo aarch64)
+            curl -fsSL -o try/fdb.deb "https://github.com/apple/foundationdb/releases/download/7.4.8/foundationdb-clients_7.4.8-1_$deb.deb"
+            for i in ubuntu:22.04 debian:12; do docker run --rm -v "$PWD/try":/t:ro $i sh -c 'dpkg -i /t/fdb.deb >/dev/null && /t/funcache --version'; done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.runner }}-${{ matrix.variant }}
