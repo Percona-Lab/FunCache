@@ -38,6 +38,7 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 
 ### Fixed
 
+- **The result of another query,** if two queries only differed in a comment that separated two words, such as `SELECT a/**/b` and `SELECT ab`: they had the same key in the cache. 27.1.1 has this fault.
 - **`SHOW WARNINGS` and `@@warning_count` after a result from the cache** could give the warnings of an older statement of the same connection. This also holds for a query of a client whose idle connection was used for a refresh in between.
 - **Clients that read slowly held up others that wanted the same large result.** If a result turns out too large to be cached, the waiting clients run the query themselves, at most `max_same_query` at a time. Each now counts only until its answer begins, not until its client has read everything.
 - **With `invalidation.writes`, an outdated result after a write:** if several clients wrote to the same table within about a millisecond on a busy machine, a result from just before one of these writes could be used again, until the next write to the table or the end of its time to live. 27.1.1 has this fault. Following the log of the server (`invalidation.enabled`) is not affected.
