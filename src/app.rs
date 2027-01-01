@@ -175,6 +175,7 @@ pub struct App {
     pub dedicated: Dedicated,
     /// The same for PostgreSQL: connections of the prefetch account, and the state each was left in.
     pub pg_dedicated: Mutex<Vec<(crate::pgsql::auth::Own, u128)>>,
+    pub mongo: crate::mongo::State,
     /// What functions of PostgreSQL do.
     pub functions: Arc<crate::pgsql::names::Functions>,
     pub sched: Scheduler,
@@ -243,6 +244,7 @@ impl App {
             backend,
             dedicated: Default::default(),
             pg_dedicated: Default::default(),
+            mongo: Default::default(),
             functions: Default::default(),
             sched: Default::default(),
             refreshes: crate::prefetch::Queue::new(&cfg.prefetch),
@@ -258,6 +260,9 @@ impl App {
         Ok(app)
     }
 
+    pub fn mongodb(&self) -> bool {
+        self.cfg.protocol == crate::config::Protocol::Mongodb
+    }
     pub fn postgresql(&self) -> bool {
         self.cfg.protocol == crate::config::Protocol::Postgresql
     }

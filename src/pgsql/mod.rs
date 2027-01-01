@@ -3,7 +3,7 @@
 pub mod auth;
 pub mod changes;
 pub mod exchange;
-mod login;
+pub mod login;
 pub mod mirror;
 pub mod names;
 mod pump;

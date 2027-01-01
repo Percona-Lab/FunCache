@@ -479,6 +479,8 @@ pub struct Exec {
     pub client_lost: bool,
     /// The server says that the session has changed, but not how.
     pub unexplained: bool,
+    /// MongoDB: this is only the first part of the result.
+    pub unfinished: bool,
 }
 
 /// Send a command to the server and pass the response to the client while it arrives.
@@ -604,6 +606,7 @@ pub async fn exchange(
         behind_ms: 0,
         client_lost: lost,
         unexplained: sc.unexplained,
+        unfinished: false,
     })
 }
 

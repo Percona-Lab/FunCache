@@ -479,11 +479,13 @@ impl Digest {
         Self::with(sql, sc, sql::shape(sql, sc))
     }
     pub fn with(sql: &[u8], sc: &Scan, shape: Shape) -> Self {
-        let id = sc.digest(sql);
+        Self::made(sc.digest(sql), sc.digest_text(sql), shape)
+    }
+    fn made(id: u64, text: String, shape: Shape) -> Self {
         Digest {
             id,
             id_text: format!("{id:016x}"),
-            text: sc.digest_text(sql),
+            text,
             shape,
             c: Default::default(),
             last_no: Mutex::new(None),
@@ -624,7 +626,15 @@ impl Registry {
     }
     /// `shape`: what understands the dialect.
     pub fn digest_by(&self, sql: &[u8], sc: &Scan, shape: fn(&[u8], &Scan) -> Shape) -> Arc<Digest> {
-        let id = sc.digest(sql);
+        self.digest_or(sc.digest(sql), || Digest::with(sql, sc, shape(sql, sc)))
+    }
+    /// For those who have the text of the pattern.
+    pub fn digest_of(&self, text: &str, shape: impl FnOnce() -> Shape) -> Arc<Digest> {
+        let id = xxhash_rust::xxh3::xxh3_64(text.as_bytes());
+        let short = || text.char_indices().take_while(|c| c.0 < 4096).map(|c| c.1).collect();
+        self.digest_or(id, || Digest::made(id, short(), shape()))
+    }
+    fn digest_or(&self, id: u64, make: impl FnOnce() -> Digest) -> Arc<Digest> {
         if let Some(d) = self.digests.get(&id) {
             return d.clone();
         }
@@ -637,7 +647,7 @@ impl Registry {
             self.held.store(self.digests.iter().map(|d| d.size()).sum(), Relaxed);
         }
         let new = || {
-            let d = Digest::with(sql, sc, shape(sql, sc));
+            let d = make();
             add(&self.held, d.size());
             Arc::new(d)
         };

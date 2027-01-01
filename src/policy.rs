@@ -307,6 +307,20 @@ impl Reads {
             nondeterministic: d.shape.nondeterministic,
         }
     }
+    /// For MongoDB: names are always complete.
+    pub fn mongodb(d: &Digest) -> Self {
+        let system = |t: &String| {
+            let (db, coll) = t.split_once('.').unwrap_or((t, ""));
+            matches!(db, "admin" | "config" | "local") || coll.starts_with("system.")
+        };
+        Reads {
+            system: d.shape.tables.iter().any(system),
+            tables: d.shape.tables.clone().into(),
+            unknown: d.shape.tables_unknown,
+            nondeterministic: d.shape.nondeterministic,
+            ..Default::default()
+        }
+    }
     /// The names of each table.
     fn each(&self) -> impl Iterator<Item = &[String]> {
         let n = self.names.as_ref().map_or(self.tables.len(), |n| n.len());

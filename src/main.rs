@@ -14,6 +14,7 @@ mod limiter;
 mod mcp;
 mod memory;
 mod mirror;
+mod mongo;
 mod mysql;
 mod net;
 mod pack;
@@ -533,6 +534,7 @@ async fn accept(l: Listener, port: Arc<Port>) {
                     match port.groups[0].cfg.protocol {
                         config::Protocol::Mysql => mysql::session::serve(port, s, peer).await,
                         config::Protocol::Postgresql => pgsql::session::serve(port, s, peer).await,
+                        config::Protocol::Mongodb => mongo::session::serve(port, s, peer).await,
                     }
                 });
             }

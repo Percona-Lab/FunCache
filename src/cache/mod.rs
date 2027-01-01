@@ -366,7 +366,7 @@ impl Entry {
         4 * self.marks as usize + self.sql as usize + exec
     }
     /// The response as it is in memory, maybe compressed.
-    fn kept_wire(&self) -> &[u8] {
+    pub fn kept_wire(&self) -> &[u8] {
         &self.data[self.head()..]
     }
     /// To run it again.

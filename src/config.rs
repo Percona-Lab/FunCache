@@ -92,6 +92,8 @@ pub enum Protocol {
     Mysql,
     /// Experimental.
     Postgresql,
+    /// Experimental.
+    Mongodb,
 }
 
 section!(Config {
@@ -762,6 +764,22 @@ impl Config {
         Ok(())
     }
 
+    fn check_mongodb(&self) -> Result<()> {
+        let b = &self.backend;
+        for (set, what) in [
+            (b.proxy_protocol, "backend.proxy_protocol"),
+            (!b.compression.is_empty(), "backend.compression"),
+            (!self.users.is_empty(), "users: each server group needs its own address"),
+            (self.monitor.user.is_some(), "monitor.user"),
+            (self.invalidation.enabled, "invalidation.enabled"),
+            (!self.mirror.address.0.is_empty(), "mirror.address"),
+            (self.prefetch.user.is_some(), "prefetch.user"),
+        ] {
+            ensure!(!set, "not possible with protocol = \"mongodb\" so far: {what}");
+        }
+        Ok(())
+    }
+
     fn check_group(&self) -> Result<()> {
         [&self.quota, &self.user_quota].into_iter().chain(self.user_quotas.values()).try_for_each(Quota::check)?;
         ensure!(
@@ -770,6 +788,9 @@ impl Config {
         );
         if self.protocol == Protocol::Postgresql {
             self.check_postgresql()?;
+        }
+        if self.protocol == Protocol::Mongodb {
+            self.check_mongodb()?;
         }
         let n = self.backend.address.0.len();
         ensure!(n > 0, "backend.address: no server");

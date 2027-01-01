@@ -42,6 +42,19 @@ pub enum Refusal {
     Blocked,
 }
 
+/// What is known about a result when its first part has come. See `Exec::unfinished`.
+pub struct Later {
+    pub key: Key,
+    pub spec: Arc<Spec>,
+    pub cmd: Cmd,
+    /// When its query started, and the position in the log.
+    pub from: (u64, u64),
+    pub ttl_ms: u64,
+    pub started: u64,
+    pub load: f32,
+    pub prefetch: Option<bool>,
+}
+
 /// A session of a client, for what depends on the protocol.
 pub trait Protocol {
     fn q(&mut self) -> &mut Core;
@@ -72,6 +85,12 @@ pub trait Protocol {
     async fn run(&mut self, frame: &Bytes, want: Want<'_>) -> Result<Exec>;
     async fn send(&mut self, response: &Bytes) -> Result<()>;
     async fn send_entry(&mut self, e: &Entry) -> Result<()>;
+    /// The same for a protocol that may need the result for longer.
+    async fn send_shared(&mut self, e: &Arc<Entry>) -> Result<()> {
+        self.send_entry(e).await
+    }
+    /// The result comes in several parts, and the client has to ask for the others: how to store it then.
+    fn later(&mut self, _: Later) {}
     /// An error instead of a result.
     async fn refuse(&mut self, frame: &Bytes, no: Refusal, why: &str) -> Result<()>;
 }
@@ -118,6 +137,10 @@ pub struct Core {
     /// How PostgreSQL finds tables and functions.
     names: Option<Names>,
     plans: HashMap<u64, Plan>,
+    /// Names mean something else than in SQL.
+    pub mongodb: bool,
+    /// Results must be newer than this, for reasons that the protocol knows.
+    pub since: u64,
     /// What the session has set for all its queries. Not part of the keys: the results are the same.
     hint: Option<Directive>,
 
@@ -243,6 +266,8 @@ impl Core {
             outdated: None,
             names: None,
             plans: HashMap::new(),
+            mongodb: false,
+            since: 0,
             hint: None,
             guess: 0,
             held: vec![],
@@ -426,6 +451,7 @@ impl Core {
         let user = &self.user;
         let reads = match &self.names {
             Some(n) => n.reads(d, &self.db),
+            None if self.mongodb => Reads::mongodb(d),
             None => Reads::new(d, &self.db),
         };
         let hints = Hints { comment: dir, session: self.hint };
@@ -490,7 +516,7 @@ impl Core {
         let tables = &reads.tables;
         let mut t = self.policy.flushed_at(&d.id_text, tables);
         if self.app.cfg.cache.read_your_writes {
-            t = t.max(self.wrote_all);
+            t = t.max(self.wrote_all).max(self.since);
             if !self.wrote.is_empty() {
                 t = if reads.unknown || reads.derived {
                     t.max(self.wrote.values().copied().max().unwrap_or(0))
@@ -819,7 +845,7 @@ async fn direct<P: Protocol>(s: &mut P, f: &Bytes, key: Key, d: &Digest, since: 
     Ok(())
 }
 
-async fn reply<P: Protocol>(s: &mut P, e: &Entry, source: Source) -> Result<()> {
+async fn reply<P: Protocol>(s: &mut P, e: &Arc<Entry>, source: Source) -> Result<()> {
     e.hit();
     let d = &e.spec.digest;
     let q = s.q();
@@ -827,7 +853,7 @@ async fn reply<P: Protocol>(s: &mut P, e: &Entry, source: Source) -> Result<()> 
     if q.app.reg.sampled(d, e.key) {
         q.app.reg.sample(d, e.key, None);
     }
-    s.send_entry(e).await
+    s.send_shared(e).await
 }
 
 async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
@@ -974,7 +1000,16 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         if hash && x.error.is_none() {
             app.reg.sample(r.digest, r.key, Some(x.hash));
         }
-        if let Some((flight, lease)) = hold {
+        if x.unfinished {
+            if same_rights {
+                let (ttl_ms, prefetch) = (grant.ttl_ms, grant.prefetch);
+                let (key, cmd, load) = (r.key, r.cmd.clone(), x.load);
+                s.later(Later { key, spec, cmd, from, ttl_ms, started, load, prefetch });
+            }
+            if let Some((flight, _)) = hold {
+                flight.finish(Outcome::NotShareable);
+            }
+        } else if let Some((flight, lease)) = hold {
             match (storable(&x, from, grant.ttl_ms, started), fault, x.wire) {
                 _ if !same_rights => flight.finish(Outcome::Abandoned),
                 (Some(x), ..) => {

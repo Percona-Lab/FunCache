@@ -5,6 +5,8 @@ A caching proxy for MySQL and MariaDB, written in Rust. Applications connect to 
 Results are kept in two tiers: local memory for the most requested ones, and [cache nodes](docs/shared-cache.md) for what the
 proxies share. If a node is lost, only its part of the results is. Rules and the list of nodes are in FoundationDB. One proxy needs neither.
 
+**MongoDB** is being built: login, all commands, and caching with a TTL work in front of a single server, a replica set and a sharded cluster. Following changes, several servers and refreshes with an account of their own do not exist yet: [design and state](docs/design-mongodb.md).
+
 > **Status: early and experimental.** It was designed, written and tested with an AI assistant and has only been
 > spot-checked by a person. It may contain mistakes. Do not put it in front of a production database yet.
 > Please report what you find as an issue.
@@ -262,6 +264,7 @@ tests/integration/postgresql.py   # PostgreSQL: connections
 tests/integration/pgcache.py      # PostgreSQL: caching
 tests/integration/pgchanges.py    # PostgreSQL: following changes
 tests/integration/pgtopology.py   # PostgreSQL: three servers, failover, reading from replicas
+tests/integration/mongo.py one    # MongoDB: a single server; rs = replica set, sharded = sharded cluster
 tests/integration/logins.py mysql      # or percona, mariadb: every login method, with and without TLS on each side
 # Caching hints in frameworks, in Docker; the variables are explained in the file
 tests/frameworks/run.sh python node ruby php go java dotnet

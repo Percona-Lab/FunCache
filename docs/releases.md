@@ -44,6 +44,7 @@ Everything, as this is the first release. In short:
 * **Rules for query patterns that hurt the server,** without a change to the application: refuse them, limit how many run at once, or give them their own time limit, longer or shorter than the default:
   `funcache set query ID --blocked true`, `--database-running 2`, `--database-timeout 10m`. Nothing is limited by default: [query rules](query-rules.md).
 * **Results that end when their data changes:** `[invalidation]`, off by default: [following changes](invalidation.md).
+* **MongoDB, a first part:** `protocol = "mongodb"` caches `find`, `aggregate`, `count` and `distinct` with a TTL, by comment or rule. What is missing: [design and state](design-mongodb.md).
 * **Several servers:** failover, reading from replicas, limits for groups and users: [server groups](server-groups.md).
 * **Shared results** on [cache nodes](shared-cache.md).
 * **Copies of the real load** for another server: `[mirror]`, off by default: [mirroring](mirroring.md).

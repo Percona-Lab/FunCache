@@ -231,6 +231,7 @@ pub async fn exchange(
         behind_ms: 0,
         client_lost: lost,
         unexplained: false,
+        unfinished: false,
     };
     Ok((x, f.seen))
 }
