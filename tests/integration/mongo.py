@@ -44,7 +44,7 @@ def retry(f, seconds=60):
             time.sleep(0.2)
 
 
-def start():
+def start(KIND=KIND):
     """The servers, as `KIND` says: where to connect."""
     key = f"{TMP}/key"
     open(key, "w").write(base64.b64encode(secrets.token_bytes(48)).decode()); os.chmod(key, 0o444); os.chmod(TMP, 0o755)
@@ -367,6 +367,50 @@ def refreshed(p):
     while d()["refresh"] < 2 and time.time() < end: eq(len(f()), 300); time.sleep(0.05)
     assert d()["refresh"] >= 2, d()
     c.update_many({}, {"$set": {"t": "new"}}); time.sleep(1.3); eq({x["t"] for x in f()}, {"new"}); eq(len(f()), 300)
+
+
+@test
+def refreshed_by_an_account(_):
+    """Refreshes do not need a connection of a client, nor its account."""
+    root.admin.command("createUser", "refresher", pwd=PW, roles=["readAnyDatabase"])
+    try:
+        p = Proxy("account", f'[prefetch]\nuser = "refresher"\npassword = "{PW}"\nborrow_max = "0s"\n'); c = items(300); q = through(c, p.connect())
+        f = lambda: list(q.find({}, comment="sqlcache: ttl=1s, prefetch").sort("_id", 1)); f()
+        d = lambda: [x for x in p.patterns().values() if c.name in x["text"]][0]; end = time.time() + 6
+        while d()["refresh"] < 2 and time.time() < end: eq(len(f()), 300); time.sleep(0.05)
+        assert d()["refresh"] >= 2, d()
+        c.update_many({}, {"$set": {"t": "new"}}); time.sleep(1.3); eq({x["t"] for x in f()}, {"new"})
+    finally: root.admin.command("dropUser", "refresher")
+
+
+@test
+def mirrored(_):
+    """Another server gets copies of the queries, and nobody waits for it."""
+    m = start("one"); box = names[-1]; r = connect(m, "root", directConnection=True, username="root", password=PW); db = r[BASE]
+    r.admin.command("createUser", "mir", pwd=PW, roles=["readAnyDatabase", "clusterMonitor"]); c = items(300); db[c.name].insert_many(list(c.find({}))); db.command("profile", 2)
+    conf = lambda to, more="": f'[mirror]\naddress = "{to}"\nuser = "mir"\npassword = "{PW}"\ntls = "disabled"\n{more}'; p = Proxy("mirrors", conf(f"127.0.0.1:{m}")); cl = p.connect(); q = through(c, cl)
+    look = lambda: p.http("GET", "/v1/mirror")
+    look = (lambda g: lambda: (lambda x: x[0] if isinstance(x, list) else x)(g()))(look)
+    log = lambda **o: list(db["system.profile"].find({"ns": f"{BASE}.{c.name}", "user": "mir@admin", **{k.replace("__", "."): v for k, v in o.items()}})); asked = lambda i: log(command__filter___id=i)
+    def sent(n): wait(lambda: look()["finished"] >= n and not look()["running"], look); time.sleep(0.1); eq(look()["finished"], n, str(look()))
+    one = lambda: q.find_one({"_id": 1}, comment=T); [one() for _ in range(5)]; sent(5); eq(len(asked(1)), 5, "also those from the cache")
+    eq(len(list(q.find({}, comment="parts", batch_size=50).sort("_id", 1))), 300); sent(6); wait(lambda: len(log(op="getmore")) >= 5, lambda: log(op="getmore"))
+    q.insert_one({"_id": 1000}); q.update_one({"_id": 1}, {"$set": {"x": 1}}); list(q.aggregate([{"$match": {"_id": 1}}, {"$out": c.name + "out"}])); q.delete_one({"_id": 1000}); q.find_one_and_update({"_id": 1}, {"$set": {"x": 2}}); cl.admin.command("ping"); time.sleep(0.3)
+    eq((db[c.name].count_documents({}), db[c.name].count_documents({"x": {"$exists": True}}), c.name + "out" in db.list_collection_names()), (300, 0, False), "a write")
+    n = look()["finished"]
+    if KIND != "one":
+        with cl.start_session() as s, s.start_transaction(): q.find_one({"_id": 2}, session=s); q.insert_one({"_id": 2000}, session=s); q.find_one({"_id": 3}, session=s)
+        n += 2; sent(n); got = asked(2) + asked(3); eq(len(got), 2); assert not any("txnNumber" in x["command"] for x in got), got
+    through(c, p.connect(readPreference="secondaryPreferred")).find_one({"_id": 4}); n += 1; sent(n); eq(len(asked(4)), 1)
+    raises(lambda: q.find_one({"$bad": "why"})); n += 1; sent(n); bad = [x for x in look()["patterns"] if x["failed"]]; eq((len(bad), look()["failed"]), (1, 1)); assert "$bad" in json.dumps(bad) and "why" in json.dumps(bad), bad
+    try: p.http("PATCH", "/v1/mirror", {"transactions": True}); raise AssertionError("no error")
+    except urllib.error.HTTPError as e: assert b"MongoDB" in e.read()
+    # It goes away: clients do not notice.
+    subprocess.run(["docker", "pause", box], check=True, capture_output=True); t = time.time(); [q.find_one({"_id": i}) for i in range(100)]; assert time.time() - t < 2, time.time() - t
+    subprocess.run(["docker", "unpause", box], check=True, capture_output=True)
+    subprocess.run(["docker", "kill", box], check=True, capture_output=True); [q.find_one({"_id": i}) for i in range(100)]; assert p.p.poll() is None and "panicked" not in open(p.log).read()
+    # The database itself, by another name.
+    p2 = Proxy("itself", conf(f"localhost:{DB}").replace('"mir"', '"app"')); through(c, p2.connect()).find_one({"_id": 1}); wait(lambda: "the database itself" in json.dumps(p2.http("GET", "/v1/mirror")), lambda: p2.http("GET", "/v1/mirror"))
 
 
 @test

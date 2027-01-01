@@ -4,7 +4,7 @@
   pgchanges.py [IMAGE] [TEST...]    needs Docker, psycopg and target/debug/funcache (or FUNCACHE=...)
 
 The server listens on 127.0.0.1 only and has random passwords."""
-import atexit, json, os, re, secrets, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.request
+import atexit, json, os, re, secrets, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 import psycopg
 
@@ -136,6 +136,54 @@ def own_writes_and_delay(X):
 
 
 @quiet
+def rows_by_key(X):
+    """A change of one row ends only results about this row."""
+    with admin() as a, X.connect(prepare_threshold=None) as c, X.connect() as p:
+        kept = [0]; n = iter(range(10000)); wide = "j jsonb, d numeric(20,7), \"o]d: 'd\" text, ar int[], by bytea, ts timestamptz, b bit(5), bo bool, nu int, "
+        vals = "'{\"a\": \"x'' new-tuple: id[integer]:9\"}', -1.5, 'it''s id[integer]:9 \"x\"', '{1,2}', '\\xff', now(), b'10101', true, null, "
+        def ask(t, cond): return f"/* sqlcache: ttl=1h, prefetch=off */ select count(*), max(v), gen_random_uuid()::text from {t} where {cond}"
+        def last(s): return (c.execute(s) if isinstance(s, str) else p.execute(s[0], s[1:], prepare=True, binary=True)).fetchone()[2]
+        def go(what, change, ends, stays):
+            for s in ends + stays: wait(lambda: last(s) == last(s), 8, f"{what}: not cached: {s}")
+            old = {str(s): last(s) for s in ends + stays}
+            for q in (change if isinstance(change, list) else [change]): a.execute(q.replace("?", str(next(n))))
+            for s in ends: wait(lambda: last(s) != old[str(s)], ROWS, f"{what}: still the old result: {s}")
+            time.sleep(0.1); lost = [s for s in stays if last(s) != old[str(s)]]; assert not lost, f"{what}: ended too: {lost}"; kept[0] += len(stays)
+        u, w = "0ab11a22-0000-4000-8000-0000000000ff", "0ab11a22-0000-4000-8000-0000000000fe"; tables = []
+        for name, cols, pre, x, y, forms in (
+            ("int", "id int primary key", "", "5", "-6", ["id = '5'::int", "(id=5) and v>=0", "id = any('{5,99}')", "id in (5,99)", 'public.rk_int."id" = 5', ("id = %s", 5), ("id = any(%s)", [5, 99]), ("v >= %s and id = %s", 0, 5)]),
+            ("big", "id bigint primary key", "", "9223372036854775807", "-1", [("id = %s", 9223372036854775807)]),
+            ("text", "id text primary key", "", "'it''s'", "'other'", [("id = %s", "it's")]),
+            ("uuid", "id uuid primary key", "", f"'{u}'", f"'{w}'", [f"id = '{u.upper()}'", ("id = %s", uuid.UUID(u))]),
+            ("two", "x int, id varchar(9), primary key (id, x)", "3, ", "'a'", "'b'", ["id='a' and x=3"]),
+            ("wide", wide + "id smallint primary key", vals, "5", "-7", []),
+        ):
+            t = f"rk_{name}"; a.execute(f"create table {t} ({cols}, v int)"); a.execute(f"insert into {t} values ({pre}{x}, 0), ({pre}{y}, 0)"); tables.append((t, pre, x, y, forms))
+        a.execute("create table rk_part (id int, v int, primary key (id)) partition by range (id); create table rk_p1 partition of rk_part for values from (0) to (100); create table rk_p2 partition of rk_part for values from (100) to (200); insert into rk_part values (1, 0), (2, 0), (150, 0)")
+        a.execute("create table rk_full (id int primary key, t text, v int); alter table rk_full replica identity full; insert into rk_full values (1, 'x new-tuple: id[integer]:7', 0), (2, 'b', 0)")
+        a.execute("create table rk_none (id int primary key, v int); alter table rk_none replica identity nothing; insert into rk_none values (1, 0), (2, 0)")
+        time.sleep(1.5)
+        for t, pre, x, y, forms in tables:
+            f = [ask(t, f"id={x}")] + [ask(t, s) if isinstance(s, str) else (ask(t, s[0]), *s[1:]) for s in forms]; g, whole = ask(t, f"id={y}"), ask(t, "v>=0")
+            go(f"{t} update", f"update {t} set v=? where id={x}", f + [whole], [g]); go(f"{t} update", f"update {t} set v=? where id={y}", [g, whole], f)
+            go(f"{t} delete", f"delete from {t} where id={y}", [g], f); go(f"{t} insert", f"insert into {t} values ({pre}{y}, 0)", [g], f)
+        t = "rk_int"; f, g, h = (ask(t, f"id={i}") for i in (5, 77, -6))
+        go("another key", f"update {t} set id=77 where id=5", [f, g], [h]); go("and back", f"update {t} set id=5 where id=77", [f, g], [h])
+        go("transaction", ["begin", f"update {t} set v=? where id=5", f"insert into {t} values (1000, 1)", "savepoint x", f"update {t} set v=? where id=-6", "rollback to x", "commit"], [f], [g, h])
+        go("many", f"insert into {t} select i, 0 from generate_series(2000, 15000) i", [f, ask(t, "id=3000")], [])
+        go("truncate", f"truncate {t}", [f, h], [])
+        f, g, h = (ask("rk_part", f"id={i}") for i in (1, 2, 150)); q = ask("rk_p1", "id=1")
+        go("partition", "update rk_part set v=? where id=1", [f, q], [g, h]); go("to another partition", "update rk_part set id=151 where id=150", [h, ask("rk_part", "id=151")], [f, g, q])
+        f, g, h = (ask("rk_full", f"id={i}") for i in (1, 2, 7)); go("full", "update rk_full set v=? where id=1", [f], [g, h]); go("full, another key", "update rk_full set id=7 where id=1", [f, h], [g])
+        # The WAL does not have the old key: all may have changed.
+        f, g = (ask("rk_none", f"id={i}") for i in (1, 2)); go("nothing", "update rk_none set id=3 where id=1", [f, g], [])
+        a.execute("alter table rk_none replica identity default"); time.sleep(1.5); go("default again", "update rk_none set v=? where id=3", [ask("rk_none", "id=3")], [g])
+        # Without the primary key, too.
+        a.execute("alter table rk_none drop constraint rk_none_pkey"); time.sleep(1.5); go("no key", "update rk_none set id=4 where id=3", [ask("rk_none", "id=3"), g], [])
+        print(f"    {kept[0]} results kept")
+
+
+@quiet
 def never_older_than_the_change(X):
     """Clients read all the time while others write. What starts 500 ms after a commit must see it."""
     with admin() as a:
@@ -205,6 +253,13 @@ def reach(X):
         go("refresh materialized view mv", ("mv", "v3"), s=DDL); a.execute("insert into chi values (50, null)"); go("refresh materialized view concurrently mv", ("mv", "v3"), s=DDL)
         go("insert into pt values (2, 1)", ("pt", "pt2")); go("insert into pt1 values (1, 1)", ("pt", "pt1")); go("insert into kid values (1)", ("base", "kid"))
         go("create table pt3 partition of pt for values in (3)", ("pt",), s=DDL); go("insert into pt3 values (3, 1)", ("pt",)); go("alter table pt detach partition pt3", ("pt",), s=DDL)
+        # Parts that come and go before FunCache looks at the catalog.
+        a.execute("create table ab(a int) partition by list (a); create table ab1 partition of ab for values in (1); create view abv as select * from ab; insert into ab values (1); create table ab2 (a int); insert into ab2 values (2), (2)")
+        for i, q in enumerate(("create table ab3 partition of ab for values in (3)|insert into ab3 values (3)|alter table ab detach partition ab3", "create table ab4 partition of ab for values in (4)|insert into ab4 values (4)|drop table ab4", "alter table ab attach partition ab2 for values in (2)||alter table ab detach partition ab2")):
+            time.sleep(1.2); n = "select /* sqlcache: ttl=1h, prefetch=off */ count(*)::text from "; on = X.connect(prepare_threshold=None); steps = q.split("|")
+            wait(lambda: one(on, n + "ab") == "1", DDL, "the start"); a.execute(steps[0]); steps[1] and a.execute(steps[1])
+            seen = X.connect(); [seen.execute(f"select /* sqlcache: ttl=1h, refresh */ count(*)::text from {t}") for t in ("ab", "abv")]; a.execute(steps[2])
+            for t in ("ab", "abv"): wait(lambda: one(on, n + t) == "1", DDL, lambda: f"{t}: still has the rows of a part that is gone: {steps}")
         go("truncate par cascade; insert into par values (1); insert into chi values (1, 1)", ("chi", "v2"))
 
 
@@ -244,16 +299,17 @@ def lost_membership(X):
         a.execute(f"create table rt(a int); insert into rt values (1); revoke all on rt from public; create role grp; create role sub in role grp; grant select on rt to grp, app")
         for n, r in (("pa", "grp"), ("pb", "sub"), ("pc", "grp")): a.execute(f"create role {n} login password '{PW}' in role {r}")
         time.sleep(2.5); q = "/* sqlcache: ttl=1h, prefetch=off */ select gen_random_uuid()::text from rt"
-        C = {n: X.connect(n) for n in ("pa", "pb", "pc", "app")}
+        C = {n: X.connect(n, prepare_threshold=None) for n in ("pa", "pb", "pc", "app")}  # A prepared statement has a result of its own.
         def settled():
-            v = {n: one(c, q) for n, c in C.items()}; time.sleep(0.3); return v == {n: one(c, q) for n, c in C.items()} and v
-        old = wait(settled, 8, "not cached")
+            # Roles are the same in all databases, and each tells about them when it has looked.
+            v = {n: one(c, q) for n, c in C.items()}; time.sleep(1.5); return v == {n: one(c, q) for n, c in C.items()} and v
+        old = wait(settled, 15, "not cached")
         def lose(sql, who, on=a):
             on.execute(sql)
             def refused():
                 try: one(C[who], q)
                 except psycopg.errors.InsufficientPrivilege: return True
-            wait(refused, DDL, sql); del C[who]; eq = {n: one(c, q) for n, c in C.items()}; assert eq == {n: old[n] for n in C}, sql
+            wait(refused, DDL, sql); del C[who]; eq = {n: one(c, q) for n, c in C.items()}; assert eq == {n: old[n] for n in C}, (sql, eq, old)
         lose("revoke grp from pa", "pa"); lose("revoke grp from sub", "pb")
         for i in range(3): a.execute(f"create role tmp{i} login in role grp"); a.execute(f"drop role tmp{i}")
         time.sleep(2); assert {n: one(c, q) for n, c in C.items()} == {n: old[n] for n in C}, "roles that come and go end nothing"
@@ -348,7 +404,7 @@ def main():
         print(f"{'ok    ' if not e else 'FAILED'} {t.__name__} {time.time() - t0:.1f} s" + (f"\n{e}" if e else ""), flush=True)
         return e
     want = lambda v: [t for t in v if not args or t.__name__ in args]
-    first = {"nothing_else_ends", "own_writes_and_delay", "never_older_than_the_change"}
+    first = {"nothing_else_ends", "rows_by_key", "own_writes_and_delay", "never_older_than_the_change"}
     r = [run(t) for t in want(alone) if t.__name__ in first]
     with ThreadPoolExecutor(9) as x: r += list(x.map(run, want(tests)))
     r += [run(t) for t in want(alone) if t.__name__ not in first]

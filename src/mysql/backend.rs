@@ -462,6 +462,7 @@ pub struct Want<'a> {
     pub finished: Option<&'a (dyn Fn() + Send + Sync)>,
 }
 
+#[derive(Default)]
 pub struct Exec {
     pub status: Option<u16>,
     pub warnings: u16,

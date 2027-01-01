@@ -179,34 +179,34 @@ pub async fn ask(back: &mut Conn, body: &[u8]) -> Result<Bytes> {
     Ok(m.body)
 }
 
-/// Run a stored command again, with all parts of its result.
-pub async fn rerun(back: &mut Conn, command: &[u8], max: usize, limit_ms: u64) -> Result<Exec> {
-    let busy = back.server.clone().map(Busy::new);
+/// Run a command of ours with all parts of its result. `each` gets every answer, and says whether to go on.
+/// Returns the number of bytes, and the time.
+pub async fn parts(
+    back: &mut Conn,
+    command: &[u8],
+    limit_ms: u64,
+    mut each: impl FnMut(&[u8], &Said) -> bool,
+) -> Result<(u64, u64)> {
     let t0 = Instant::now();
     let b = elems(command).fold(Build::default(), |b, e| b.raw(e.raw));
     let b = if limit_ms > 0 { b.long("maxTimeMS", limit_ms as i64) } else { b };
     let (db, coll) = (get(command, "$db"), elems(command).next());
     let size = get(command, "batchSize").or_else(|| get(get(command, "cursor")?.doc()?, "batchSize"));
-    let (mut all, mut cmd, mut error, mut h, mut complete) = (vec![], b.end(), None, 0, true);
+    let (mut cmd, mut bytes) = (b.end(), 0);
     loop {
         back.send(&request(1, &cmd)).await.context("server connection lost")?;
         let m = message(back).await?.context("server connection lost")?;
+        bytes += m.len() as u64;
         let m = Msg::parse(m).map_err(|e| anyhow!(e))?;
         let s = said(&m.body);
-        if all.is_empty() {
-            h = hash(&m.body);
-        }
-        complete &= !s.partial;
-        all.extend(lasting(&m.body));
-        error = error.or(s.error);
-        if s.cursor == 0 || error.is_some() {
+        let more = each(&m.body, &s);
+        if s.cursor == 0 || s.error.is_some() {
             break;
         }
         let (Some(db), Some(coll)) = (db, coll.and_then(|c| c.str())) else { bail!("bad command") };
-        if all.len() > max {
+        if !more {
             let kill = Build::default().str("killCursors", coll).array("cursors", [s.cursor].into_iter());
             ask(back, &kill.raw(db.raw).end()).await?;
-            complete = false;
             break;
         }
         let next = Build::default().long("getMore", s.cursor).str("collection", coll).raw(db.raw);
@@ -217,23 +217,26 @@ pub async fn rerun(back: &mut Conn, command: &[u8], max: usize, limit_ms: u64) -
         }
         .end();
     }
-    Ok(Exec {
-        status: None,
-        warnings: 0,
-        result_sets: 1,
-        error,
-        stmt: None,
-        status_at: vec![],
-        hash: h,
-        bytes: all.len() as u64,
-        wire: (complete && all.len() <= max).then(|| all.into()),
-        us: t0.elapsed().as_micros() as u64,
-        load: busy.map_or(0.0, |b| b.all()),
-        behind_ms: 0,
-        client_lost: false,
-        unexplained: false,
-        unfinished: false,
+    Ok((bytes, t0.elapsed().as_micros() as u64))
+}
+
+/// Run a stored command again.
+pub async fn rerun(back: &mut Conn, command: &[u8], max: usize, limit_ms: u64) -> Result<Exec> {
+    let busy = back.server.clone().map(Busy::new);
+    let (mut all, mut complete, mut x) = (vec![], true, Exec { result_sets: 1, ..Default::default() });
+    let (_, us) = parts(back, command, limit_ms, |doc, s| {
+        if all.is_empty() {
+            x.hash = hash(doc);
+        }
+        all.extend(lasting(doc));
+        complete &= !s.partial && all.len() <= max;
+        x.error = x.error.or(s.error);
+        complete
     })
+    .await?;
+    (x.bytes, x.us, x.load) = (all.len() as u64, us, busy.map_or(0.0, |b| b.all()));
+    x.wire = complete.then(|| all.into());
+    Ok(x)
 }
 
 #[cfg(test)]

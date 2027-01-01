@@ -202,6 +202,8 @@ See [invalidation](invalidation.md) for what users need to know. `binlog.rs` rea
   So a result can be thrown away without need, but not be kept wrongly.
 - Results from a replica take the number that belongs to what the replica had applied, judged from its lag and the times of recent numbers.
 - Only the last number per table is kept, not every change. An unknown number, after a gap, counts as a change of everything.
+- **Rows.** For tables with a primary key, the reader also announces a hash of the key of each changed row (`table` + `\x02` + hash + the columns of the key), at most 250 in one batch; more make it the whole table. A proxy remembers the last 10,000 per table. `keys.rs` finds the values that a query asks for,
+  only when its table has changed, and compares hashes. The query side needs no catalog, because the announcement names the columns. Values that the database could compare in more than one way (collations, numbers as strings) are either made the same or not used. A row event must be used up exactly by what we know of its columns, otherwise it counts for the table.
 - Waiting for visibility exists because the servers write the log before they commit in the storage engine. We tested MariaDB's snapshot position with
   transactions, DDL, MyISAM, Aria, XA and rotation.
 - A statement in the log that is not understood, such as DDL of an unknown kind, counts as a change of everything.

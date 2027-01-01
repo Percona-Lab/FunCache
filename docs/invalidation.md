@@ -10,6 +10,7 @@ It is off by default, and is switched on per server group. This page is about My
 - [Turn it on](#turn-it-on)
 - [What to check first](#what-to-check-first), before a real project depends on it
 - [Without the log: writes through FunCache](#without-the-log-writes-through-funcache)
+- [Queries for single rows](#queries-for-single-rows)
 - [Minimum TTL](#minimum-ttl)
 - [What can still be out of date](#what-can-still-be-out-of-date)
 - [What it costs](#what-it-costs)
@@ -133,6 +134,29 @@ A result then ends when a write to one of its tables passes through FunCache, fr
 
 So choose the TTL as if there was no invalidation: as old as a result may be if a write is missed. `funcache changes` shows which tables were written to, as with the log.
 
+## Queries for single rows
+
+The result of `SELECT * FROM products WHERE id = 5` ends when row 5 changes, and stays when other rows of the table do. So a table with many writes does not empty the cache for queries by primary key.
+There is nothing to switch on: it works for MySQL, MariaDB and PostgreSQL whenever the log is followed, and for [`_id` in MongoDB](mongodb.md#following-changes). With `writes = true`, without the log, every write still counts for the whole table.
+
+**This is no exception from "what may be cached".** Such a query is cached only if a comment or a rule allows it, as any other. And a change still takes a moment to arrive: [about 10 ms](#what-can-still-be-out-of-date) in our tests, longer on a busy or distant server.
+Until then, others can get the old row. Do not cache a query if this matters, such as one that reads a balance and then decides about a payment.
+
+It works for a query that
+
+| | |
+|---|---|
+| reads one table | no join, subquery, `UNION` or `WITH`, and not a view |
+| has the key in its `WHERE` | `id = 5`, `id IN (5, 6)`, in PostgreSQL also `id = ANY (...)`. More conditions with `AND` are fine, with `OR` not. At most 1,000 keys |
+| gives the value as it is | a number, a string, or a parameter of a prepared statement. Not `id = 2 + 3` |
+| has a key of a common type | whole numbers, text, `binary` and `varbinary`, in PostgreSQL also `uuid`. Not dates, `decimal`, `enum`, or MariaDB's `uuid` |
+| calls no functions of its own | MySQL and MariaDB: a stored function could read other rows. The usual built-in ones are fine |
+
+With a key of several columns, such as `(tenant, id)`, the first column is enough: `WHERE tenant = 7` ends with changes of any row of this tenant.
+
+**For all other queries, and whenever FunCache is not sure, a change counts for the whole table**, as it did before. This includes: statements that change more than about 250 rows at once, rows deleted or changed by foreign keys in MySQL and MariaDB, text that is not plain ASCII,
+the first change of a table after FunCache has started or after a definition has changed (it then looks up the key), `binlog_row_value_options = PARTIAL_JSON`, and MariaDB's `log_bin_compress`.
+
 ## Minimum TTL
 
 A table that changes many times per second would make its results useless at once. If they need not be up to date, allow some seconds:
@@ -190,7 +214,7 @@ their next query goes to the server, which decides. Other users keep their resul
   tables in databases that the log leaves out.
 - **Tables that FunCache cannot see in the query**: those read by a stored function. If it knows that it does not know the tables of a query, or may not read the
   definition of a view, every change in the server group counts.
-- **Changes in the table count as a whole.** An update of one row ends all results of that table. This is safe, but costs hits on tables with many writes;
+- **Most changes count for the whole table.** An update of one row ends all results of that table, except for [queries for single rows](#queries-for-single-rows). This is safe, but costs hits on tables with many writes;
   a minimum TTL helps.
 - **Tables that show other tables**: `MERGE` tables (MyISAM), and tables of engines that read from elsewhere, such as `FEDERATED` and `SPIDER`. A change to the tables underneath
   is not recognized as one of them.
@@ -224,7 +248,7 @@ Answers from the cache do not get slower: 35,200 per second when following, 35,5
 One proxy of each server group reads the log. With FoundationDB, the proxies agree on one, and another takes over at the same position
 within seconds if it fails. Without FoundationDB, each proxy reads for itself.
 
-1. The reader connects to the primary as a replica does. It uses only which tables have changed, not the rows. One such connection
+1. The reader connects to the primary as a replica does. It uses which tables have changed, and the primary keys of the rows, nothing else of them. Only a hash of a key is passed on to other proxies. One such connection
    receives the whole log, so count its size as network traffic. The server does not wait for it as it would for a semi-synchronous replica.
 2. Changes appear in the log a moment before other sessions can see them. The reader waits until they are visible (`WAIT_FOR_EXECUTED_GTID_SET`
    with MySQL, `binlog_snapshot_position` with MariaDB). Otherwise, a query at that moment could store the old data as new. MySQL without GTIDs has

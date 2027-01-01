@@ -93,6 +93,7 @@ By default the busiest databases come first, and two slots and WAL senders stay 
 
 **How it works.** One proxy reads the changes with a *temporary* slot and `test_decoding`, which is part of PostgreSQL, and tells the others.
 
+- [Queries for single rows](invalidation.md#queries-for-single-rows) by primary key end only when this row changes. Tables need the usual `REPLICA IDENTITY`, `DEFAULT` or `FULL`; with others, every change counts for the whole table. Partitions are fine.
 - It creates nothing in your databases. There is no publication: one for all tables would make `UPDATE` and `DELETE` *fail* on tables without a primary key.
 - The slot ends with its connection, so a proxy that is gone does not make the server keep WAL until its disk is full. After a lost connection all results count as changed.
 - A change is announced when other sessions can see it, not when it is in the WAL.

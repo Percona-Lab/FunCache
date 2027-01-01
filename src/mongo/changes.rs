@@ -10,7 +10,8 @@ use super::exchange::ask;
 use super::shape;
 use crate::app::App;
 use crate::binlog::Changed;
-use crate::invalidate::{ALL, Abort, Announcer, Catalog, DOC, LATE, MAX_LIST, USER};
+use crate::invalidate::{ALL, Abort, Announcer, Catalog, LATE, USER};
+use crate::keys::Keys;
 use crate::mysql::wire::Conn;
 use crate::topology::Server;
 use anyhow::{Context, Result, bail, ensure};
@@ -47,8 +48,8 @@ struct State {
     /// Nothing is known about the time before.
     fresh: bool,
     why: String,
-    /// Collections, and the documents; None = all of it.
-    changed: BTreeMap<String, Option<BTreeSet<u64>>>,
+    /// Collections and documents.
+    changed: Changed,
     all: bool,
     /// Collections or views were defined anew.
     ddl: bool,
@@ -241,7 +242,7 @@ async fn from(me: &mut Announcer, app: &Arc<App>, server: &Arc<Server>) -> Resul
             }
         }
 
-        let (mut changed, mut ddl) = (BTreeMap::<String, Option<BTreeSet<u64>>>::new(), false);
+        let (mut changed, mut ddl) = (Changed::default(), false);
         for f in all.values() {
             let mut s = f.feed.state.lock();
             if std::mem::take(&mut s.fresh) {
@@ -250,9 +251,7 @@ async fn from(me: &mut Announcer, app: &Arc<App>, server: &Arc<Server>) -> Resul
             }
             everything |= std::mem::take(&mut s.all);
             ddl |= std::mem::take(&mut s.ddl);
-            for (t, docs) in std::mem::take(&mut s.changed) {
-                merge(&mut changed, t, docs);
-            }
+            changed.merge(std::mem::take(&mut s.changed));
         }
         if again.front().is_some_and(|t| *t <= last) {
             again.pop_front();
@@ -315,33 +314,11 @@ async fn from(me: &mut Announcer, app: &Arc<App>, server: &Arc<Server>) -> Resul
     }
 }
 
-fn merge(to: &mut BTreeMap<String, Option<BTreeSet<u64>>>, coll: String, docs: Option<BTreeSet<u64>>) {
-    let old = to.entry(coll).or_insert(Some(BTreeSet::new()));
-    match (old.as_mut(), docs) {
-        (Some(a), Some(b)) => a.extend(b),
-        _ => *old = None,
-    }
-}
-
 /// All names under which the changes can be seen.
-fn expand(known: &Known, changed: &BTreeMap<String, Option<BTreeSet<u64>>>) -> BTreeSet<String> {
-    // If the list gets too long, the collections with the most changes are announced as a whole.
-    let mut sizes: Vec<usize> = changed.values().flatten().map(|d| d.len()).collect();
-    sizes.sort_unstable();
-    let mut sum = 0;
-    let most = sizes.iter().take_while(|n| (sum += *n, sum <= MAX_LIST / 2).1).last().copied().unwrap_or(0);
-    let c = Changed { tables: changed.keys().map(|t| (t.clone(), false)).collect(), ..Default::default() };
-    let mut names = BTreeSet::new();
-    for n in known.catalog.expand(&c) {
-        match changed.get(&n) {
-            Some(Some(docs)) if docs.len() <= most && !known.loose.contains(&n) => {
-                names.extend(docs.iter().map(|d| format!("{n}{DOC}{d:016x}")));
-            }
-            // Or a view of something that has changed.
-            _ => drop(names.insert(n)),
-        }
-    }
-    names
+fn expand(known: &Known, changed: &Changed) -> BTreeSet<String> {
+    let mut c = changed.clone();
+    c.rows.retain(|t, _| !known.loose.contains(t));
+    known.catalog.expand(&c)
 }
 
 async fn shards(c: &mut Conn) -> Result<Vec<String>> {
@@ -504,23 +481,23 @@ impl State {
             _ if name.ends_with(".system.views") => {
                 self.ddl = true;
                 match get(e, "documentKey").and_then(|d| Some(get(d.doc()?, "_id")?.str()?.to_lowercase())) {
-                    Some(view) => merge(&mut self.changed, view, None),
+                    Some(view) => self.changed.add(&view, false, None),
                     None => self.all = true,
                 }
             }
             "insert" | "update" | "replace" | "delete" => {
                 // An `_id` that is a document or an array can't be what a query for a simple value finds. But a decimal
                 // number can.
-                let docs = if series { None } else { doc().map(|d| BTreeSet::from([d])) };
-                merge(&mut self.changed, name, docs);
+                let docs = if series { None } else { doc().map(|d| Keys { set: [d].into(), ..Default::default() }) };
+                self.changed.add(&name, false, docs);
             }
             // The data is the same.
             "createIndexes" | "dropIndexes" | "startIndexBuild" | "commitIndexBuild" | "abortIndexBuild" => {}
             _ => {
                 self.ddl = true;
-                merge(&mut self.changed, name, None);
+                self.changed.add(&name, false, None);
                 if let Some((to, ..)) = ns("to") {
-                    merge(&mut self.changed, to, None);
+                    self.changed.add(&to, false, None);
                 }
             }
         }
@@ -549,9 +526,9 @@ mod tests {
         s.event(&event("insert", "shop", "system.buckets.Temp", Some(1)));
         s.event(&event("createIndexes", "shop", "other", None));
         assert!(!s.ddl && !s.all);
-        assert_eq!(s.changed.len(), 2);
-        assert_eq!(s.changed["shop.items"].as_ref().unwrap().len(), 2);
-        assert_eq!(s.changed["shop.temp"], None);
+        assert_eq!(s.changed.tables.len(), 2);
+        assert_eq!(s.changed.rows["shop.items"].set.len(), 2);
+        assert!(!s.changed.rows.contains_key("shop.temp"));
         let mut k = Known::default();
         k.catalog.views.insert("shop.items".into(), vec!["shop.view".into()]);
         let n = expand(&k, &s.changed);
@@ -565,7 +542,7 @@ mod tests {
         let n = expand(&k, &s.changed);
         assert!(n.contains("shop.big") && !n.contains("shop.items"), "{n:?}");
         s.event(&event("drop", "shop", "items", None));
-        assert!(s.ddl && s.changed["shop.items"].is_none());
+        assert!(s.ddl && !s.changed.rows.contains_key("shop.items"));
         s.event(&event("dropDatabase", "shop", "", None));
         assert!(!s.all);
         s.event(&event("new kind", "shop", "", None));

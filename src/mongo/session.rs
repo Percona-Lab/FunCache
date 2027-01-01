@@ -399,6 +399,11 @@ impl Session {
             return self.answer(&failure(20, "IllegalOperation", why)).await;
         }
         let key = self.now.command().key.to_vec();
+        // Their transaction is not repeated there.
+        let query = inside && d.shape.kind == Kind::Select && d.shape.block.is_none();
+        if query && self.q.app.mirror.as_ref().is_some_and(|m| m.on()) {
+            query::mirror(self, true, &d, &Cmd::Query(shape::plain(&self.now).into()), true);
+        }
         self.q.count(&d, Err(d.shape.block.filter(|_| !inside).map_or(No::InTransaction, No::Block)));
         // Waits for something that may come or not, or is there to end what others wait for.
         let light = d.shape.kind == Kind::Other;

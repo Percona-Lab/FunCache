@@ -1,7 +1,7 @@
 # Testing another server with real load: mirroring
 
-FunCache can run the SELECTs of your clients on a second server as well: another version of MySQL or PostgreSQL, a new configuration, other hardware, or a compatible database
-such as [FunDB](https://github.com/Percona-Lab/FunDB). Both sides speak the same protocol, that of MySQL or that of PostgreSQL. That server gets the real queries, at the same time and on many connections, as no replay of a log
+FunCache can run the SELECTs of your clients on a second server as well: another version of MySQL, PostgreSQL or MongoDB, a new configuration, other hardware, or a compatible database
+such as [FunDB](https://github.com/Percona-Lab/FunDB). Both sides speak the same protocol, that of MySQL, PostgreSQL or MongoDB. That server gets the real queries, at the same time and on many connections, as no replay of a log
 that runs one query after the other can do it.
 
 - **It is off** unless you configure a server for it.
@@ -24,6 +24,12 @@ With PostgreSQL, whose `pg_hba.conf` must also let it in to each database that c
 ```sql
 CREATE ROLE mirror LOGIN PASSWORD '...';
 GRANT pg_read_all_data TO mirror;     -- before version 14: USAGE on the schemas and SELECT on the tables
+```
+
+For MongoDB, in its database `admin`:
+
+```js
+db.createUser({user: "mirror", pwd: "...", roles: ["readAnyDatabase"]})
 ```
 
 In the configuration of the proxy, or in `[group.mirror]` for one of several server groups:
@@ -132,6 +138,16 @@ It works the same way, with these differences:
 - A query that fails for the client is sent all the same, but not those that follow in its failed transaction.
 - With a [monitoring account](postgresql.md), FunCache refuses to mirror to the database itself also by another address.
 - Tested from PostgreSQL to PostgreSQL, 14 and 18, with the same version on both sides, and to a hot standby.
+
+## MongoDB
+
+`find`, `aggregate`, `count` and `distinct` are sent, with all parts of their results: FunCache reads them one after the other, whatever the client does. The commands, limits and reports are the same, with these differences:
+
+- **Transactions are not repeated there.** A query in a transaction is sent by itself. `transactions` has no effect, and cannot be switched on.
+- The mirrored query has the read preference of the client, or else `primaryPreferred`, so that the other server may be a secondary or a `mongos`.
+- Not sent: writes, also `$out`, `$merge` and `findAndModify`; change streams and tailable cursors; and queries that FunCache does not understand.
+- FunCache refuses to mirror to the database itself, also by another address. It does not recognize other members of the same replica set or cluster: queries there are load for your real database.
+- Tested from a single server, a replica set and a sharded cluster to a single server, all of version 8.3.
 
 ## What it costs
 

@@ -1,13 +1,16 @@
 //! Reading the binary log: which tables did each transaction change?
 //!
-//! Row contents are skipped. Only the first bytes of each event matter.
+//! Of the rows, only the primary key is read, see `crate::rows`.
 
+use crate::keys::{self, Keys, Rows};
+use crate::rows::{Layout, Primary};
 use crate::sql::{self, Access};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::Read;
+use std::sync::Arc;
 
 /// MySQL's GTIDs: for each source, ranges of numbers [from, to).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -166,6 +169,8 @@ pub struct Changed {
     /// `db.table` in lower case. True if rows were updated or deleted, which can reach other tables through
     /// foreign keys.
     pub tables: BTreeMap<String, bool>,
+    /// Tables of which only these rows have changed.
+    pub rows: Rows,
     /// Could be anything.
     pub all: bool,
     /// Tables or views were defined anew.
@@ -179,8 +184,26 @@ impl Changed {
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty() && !self.all && !self.ddl && !self.access
     }
-    pub fn merge(&mut self, o: Changed) {
-        o.tables.into_iter().for_each(|(t, x)| *self.tables.entry(t).or_default() |= x);
+    /// `more`: see `tables`. `rows`: the rows that changed, None = could be any.
+    pub fn add(&mut self, table: &str, more: bool, rows: Option<Keys>) {
+        let first = match self.tables.get_mut(table) {
+            Some(x) => {
+                *x |= more;
+                false
+            }
+            None => self.tables.insert(table.into(), more).is_none(),
+        };
+        keys::merge(&mut self.rows, table, first, rows);
+    }
+    /// Is it known that any row of this table may have changed?
+    fn whole(&self, table: &str) -> bool {
+        self.tables.contains_key(table) && !self.rows.contains_key(table)
+    }
+    pub fn merge(&mut self, mut o: Changed) {
+        for (t, x) in o.tables {
+            let rows = o.rows.remove(&t);
+            self.add(&t, x, rows);
+        }
         self.all |= o.all;
         self.ddl |= o.ddl;
         self.users.extend(o.users);
@@ -214,7 +237,13 @@ pub struct Reader {
     /// Events end with a checksum.
     checksums: bool,
     /// Table numbers in row events.
-    names: HashMap<u64, String>,
+    names: HashMap<u64, Arc<Table>>,
+    /// The primary keys of tables, by database and name. None = not known or not supported.
+    pub keys: HashMap<(String, String), Option<Arc<Primary>>>,
+    /// Tables whose keys are wanted.
+    pub wanted: BTreeSet<(String, String)>,
+    /// How often definitions have changed. `keys` are forgotten then.
+    pub definitions: u64,
     trx: Changed,
     gtid: Gtid,
     in_trx: bool,
@@ -223,6 +252,19 @@ pub struct Reader {
     /// The privilege tables were changed directly.
     privileges: bool,
 }
+
+/// A table as the log announces it before its rows.
+struct Table {
+    /// In lower case.
+    name: String,
+    full: (String, String),
+    layout: Option<Layout>,
+}
+
+/// Row events in compressed transactions that are longer are not taken apart.
+const LONG: u64 = 1 << 20;
+/// So many tables may wait for somebody to look at their keys.
+const WANTED: usize = 1_000;
 
 /// Only for the few events that need it.
 fn crc32(b: &[u8]) -> u32 {
@@ -259,6 +301,9 @@ impl Reader {
             at,
             checksums: false,
             names: HashMap::new(),
+            keys: HashMap::new(),
+            wanted: BTreeSet::new(),
+            definitions: 0,
             trx: Changed::default(),
             gtid: Gtid::None,
             in_trx: false,
@@ -314,22 +359,26 @@ impl Reader {
                 let db = b.get(9..9 + n).context("short event")?;
                 let m = le(b, 10 + n, 1)? as usize;
                 let t = b.get(11 + n..11 + n + m).context("short event")?;
-                let name = format!("{}.{}", String::from_utf8_lossy(db), String::from_utf8_lossy(t)).to_lowercase();
-                self.names.insert(id, name);
+                let full = (String::from_utf8_lossy(db).into_owned(), String::from_utf8_lossy(t).into_owned());
+                let name = format!("{}.{}", full.0, full.1).to_lowercase();
+                let layout = b.get(12 + n + m..).and_then(Layout::read);
+                self.names.insert(id, Arc::new(Table { name, full, layout }));
             }
             // Rows, also in MariaDB's compressed form: the number of the table is not compressed.
             23..=25 | 30..=32 | 39 | 166..=171 => {
                 let id = le(b, 0, 6)?;
                 let insert = matches!(kind, 23 | 30 | 166 | 169);
-                match self.names.get(&id) {
+                match self.names.get(&id).cloned() {
                     // System tables also change through GRANT and the like.
-                    Some(n) if SYSTEM.iter().any(|s| n.starts_with(s)) => {
-                        self.privileges |= PRIVILEGES.contains(&n.trim_start_matches("mysql."));
+                    Some(t) if SYSTEM.iter().any(|s| t.name.starts_with(s)) => {
+                        self.privileges |= PRIVILEGES.contains(&t.name.trim_start_matches("mysql."));
                     }
-                    Some(n) => match self.trx.tables.get_mut(n) {
-                        Some(x) => *x |= !insert,
-                        None => drop(self.trx.tables.insert(n.clone(), !insert)),
-                    },
+                    Some(t) => {
+                        // After many changes, or if any row may have changed already, the rows do not matter.
+                        let known = self.trx.whole(&t.name) || out.changed.whole(&t.name);
+                        let rows = if known { None } else { self.rows(kind, b, &t) };
+                        self.trx.add(&t.name, !insert, rows);
+                    }
                     None => self.trx.all = true,
                 }
             }
@@ -398,7 +447,8 @@ impl Reader {
             }
             // MariaDB: a compressed statement.
             165 => {
-                (self.trx.all, self.trx.ddl) = (true, true);
+                self.trx.all = true;
+                self.defined();
                 if !self.in_trx {
                     self.end(at, out);
                 }
@@ -406,6 +456,27 @@ impl Reader {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Which rows an event has changed. None = could be any of the table.
+    fn rows(&mut self, kind: u8, b: &[u8], t: &Table) -> Option<Keys> {
+        let layout = t.layout.as_ref()?;
+        let Some(key) = self.keys.get(&t.full) else {
+            if self.wanted.len() < WANTED {
+                self.wanted.insert(t.full.clone());
+            }
+            return None;
+        };
+        let key = key.as_ref()?;
+        let mut k = Keys { desc: key.desc.clone(), ..Default::default() };
+        crate::rows::changed(kind, b, layout, key, &mut k.set)?;
+        Some(k)
+    }
+    /// Tables may look different from now on.
+    fn defined(&mut self) {
+        self.trx.ddl = true;
+        self.definitions += 1;
+        self.keys.clear();
     }
 
     /// The events of a compressed transaction. Together they can be much larger than memory.
@@ -417,9 +488,9 @@ impl Reader {
             }
             let n = le(&one, 9, 4)?;
             ensure!(n >= 19 && one[4] != 40, "bad event");
-            // Of rows, the beginning is enough.
+            // Of many rows, the beginning is enough.
             let rows = matches!(one[4], 23..=25 | 30..=32 | 39);
-            let keep = if rows { n.min(64) } else { n } - 19;
+            let keep = if rows && n > LONG { 64 } else { n } - 19;
             let got = r.by_ref().take(keep).read_to_end(&mut one)? as u64;
             let rest = n - 19 - keep;
             ensure!(
@@ -460,10 +531,15 @@ impl Reader {
             }
             match sql::changed_tables(q, db) {
                 Some(v) => {
-                    self.trx.ddl |= !v.is_empty();
-                    self.trx.tables.extend(v.into_iter().map(|t| (t, true)));
+                    if !v.is_empty() {
+                        self.defined();
+                    }
+                    v.iter().for_each(|t| self.trx.add(t, true, None));
                 }
-                None => (self.trx.all, self.trx.ddl) = (true, true),
+                None => {
+                    self.trx.all = true;
+                    self.defined();
+                }
             }
             if !self.in_trx {
                 self.end(at, out);
@@ -596,6 +672,29 @@ mod tests {
         assert!(b.changed.all);
         assert!(r.event(&ev(42, 0, &[]), &mut Batch::default()).is_err());
         assert!(r.event(&ev(33, 0, &[1]), &mut Batch::default()).is_err());
+    }
+
+    #[test]
+    fn rows_by_key() {
+        // (int, int), with the key in the first column.
+        let map = |id: u8| [&map(id, "D", "T")[..], &[2, 3, 3, 0, 0]].concat();
+        let rows = |kind, id: u8, v: u8| ev(kind, 0, &[id, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 3, 0, v, 0, 0, 0, 9, 0, 0, 0]);
+        let trx = |n, v| [gtid(n), ev(2, 0, &query("BEGIN")), ev(19, 0, &map(5)), rows(30, 5, v), ev(16, 0, &[0; 8])];
+        let full = ("D".to_string(), "T".to_string());
+        let mut r = Reader::new(Position::Gtids(Default::default()));
+        let b = run(&mut r, &trx(1, 1));
+        assert!(b.changed.rows.is_empty() && r.wanted.contains(&full));
+        let key = Primary { width: 2, parts: vec![(0, keys::Class::Int, false)], desc: "m;i.id".into() };
+        r.keys.insert(full, Some(Arc::new(key)));
+        let mut b = run(&mut r, &[trx(2, 1), trx(3, 2), trx(4, 2)].concat());
+        assert_eq!((list(&b).as_str(), b.changed.rows["d.t"].set.len()), ("d.t", 2));
+        // Once any row may have changed, it stays so.
+        b.changed.merge(Changed { tables: [("d.t".to_string(), true)].into(), ..Default::default() });
+        b.changed.merge(run(&mut r, &trx(5, 1)).changed);
+        assert_eq!((list(&b).as_str(), b.changed.rows.len()), ("d.t!", 0));
+        // After a change of definitions, the key may be another one.
+        let b = run(&mut r, &[&[gtid(6), ev(2, 0, &query("create table x (a int)"))][..], &trx(7, 1)].concat());
+        assert!(b.changed.rows.is_empty() && r.definitions == 1);
     }
 
     #[test]

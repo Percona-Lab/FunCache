@@ -492,7 +492,7 @@ pub struct Shape {
     pub functions: Vec<String>,
     /// Uses NOW(), RAND() and the like: only cached when asked for explicitly.
     pub nondeterministic: bool,
-    /// MongoDB: reads only documents whose `_id` it names.
+    /// Reads only rows or documents whose key it names, as far as the text tells: see `crate::keys`.
     pub pinned: bool,
 }
 
@@ -646,7 +646,7 @@ pub fn shape(sql: &[u8], sc: &Scan) -> Shape {
         block,
         functions: vec![],
         nondeterministic,
-        pinned: false,
+        pinned: kind == Kind::Select && crate::keys::pinned(sql, sc, true),
     }
 }
 

@@ -8,9 +8,11 @@ use crate::app::App;
 use crate::binlog::{Batch, Changed, GtidSet, Position, Reader};
 use crate::cache::{Entry, Times};
 use crate::config::Config;
+use crate::keys::{self, MAX_KEYS, Pin};
 use crate::mysql::backend::{BackConn, rows};
 use crate::mysql::wire::{frame, parse_error};
 use crate::policy::Mins;
+use crate::rows::{Primary, class_of};
 use crate::sql;
 use crate::stats::{Stripes, now_ms};
 use crate::topology::Server;
@@ -33,13 +35,14 @@ pub const ALL: &str = "*";
 pub const LATE: Duration = Duration::from_secs(5);
 /// So long can a change be in the log before others see it. Then look at everything again.
 pub const VISIBLE: Duration = Duration::from_secs(30);
-/// Between the name of a collection of MongoDB and the number of a document in it: only this one has changed.
+/// Between the name of a table or collection and a hash of the key of a row or document in it: only this one has changed.
+/// The key of a table is described after the hash. See `crate::keys`.
 pub const DOC: char = '\u{2}';
-/// So many changed documents are remembered for a collection. What is older counts as changed.
-const MAX_DOCS: usize = 10_000;
 /// More tables than this are not listed one by one.
 pub const MAX_LIST: usize = 500;
 const MAX_TABLES: usize = 100_000;
+/// Look for the primary keys of so many tables at once.
+const LOOK: usize = 20;
 
 /// The reader tells this about once per second, and also what is wrong.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -81,22 +84,24 @@ struct Mark {
     spoiled: u64,
     /// When a client of this proxy last wrote to it. Only with `invalidation.writes`.
     written: u64,
-    /// Number of the last change that is not about single documents.
+    /// Number of the last change that is not about single rows or documents.
     whole: u64,
     docs: Option<Box<Docs>>,
 }
 
-/// Changed documents, by a hash of their `_id`, and the number of the last change.
+/// Changed rows or documents, by a hash of their key, and the number of the last change.
 #[derive(Default)]
 struct Docs {
+    /// What the key looks like. Empty for the `_id` of MongoDB.
+    desc: Box<str>,
     seqs: HashMap<u64, u64>,
-    /// Of changes up to this number, the documents are not known any more.
+    /// Of changes up to this number, the rows are not known any more.
     since: u64,
 }
 
 impl Mark {
-    /// Has anything changed after `pos` that this query reads? `pin`: the query, if it is about single documents.
-    fn concerns(&self, pos: u64, pin: Option<&[u8]>) -> bool {
+    /// Has anything changed after `pos` that this query reads? `pin`: the query, if it is about single rows.
+    fn concerns(&self, pos: u64, pin: Option<Pin>) -> bool {
         if self.seq <= pos {
             return false;
         }
@@ -104,17 +109,21 @@ impl Mark {
         if self.whole > pos || d.since > pos {
             return true;
         }
-        let ids = crate::mongo::shape::documents(q);
-        ids.is_empty() || ids.iter().any(|i| d.seqs.get(i).is_some_and(|s| *s > pos))
+        let ids = match &*d.desc {
+            "" => Some(crate::mongo::shape::documents(q.sql)).filter(|i| !i.is_empty()),
+            desc => keys::asked(&q, desc),
+        };
+        ids.is_none_or(|ids| ids.iter().any(|i| d.seqs.get(i).is_some_and(|s| *s > pos)))
     }
-    fn mark(&mut self, seq: u64, doc: Option<u64>) {
+    fn mark(&mut self, seq: u64, doc: Option<(u64, &str)>) {
         match doc {
             None => self.whole = self.whole.max(seq),
-            Some(i) => {
+            Some((i, desc)) => {
                 let d = self.docs.get_or_insert_default();
-                if d.seqs.len() >= MAX_DOCS && !d.seqs.contains_key(&i) {
+                let full = d.seqs.len() >= MAX_KEYS && !d.seqs.contains_key(&i);
+                if full || *d.desc != *desc {
                     // Those of the same batch as the last change may still come.
-                    (d.since, d.seqs) = (self.seq, HashMap::new());
+                    **d = Docs { desc: desc.into(), since: self.seq, seqs: HashMap::new() };
                 }
                 let s = d.seqs.entry(i).or_default();
                 *s = seq.max(*s);
@@ -238,7 +247,7 @@ impl Changes {
 
     /// Does a result still show the data as it is, or as old as is accepted?
     /// `pin`: see `Mark::concerns`.
-    pub fn check(&self, s: &Times, user: &str, tables: &[String], mins: &Mins, pin: Option<&[u8]>) -> Result<(), Old> {
+    pub fn check(&self, s: &Times, user: &str, tables: &[String], mins: &Mins, pin: Option<Pin>) -> Result<(), Old> {
         if !self.on {
             return Ok(());
         }
@@ -312,7 +321,7 @@ impl Changes {
     fn written_since(&self, s: &Times) -> bool {
         self.writes && self.written.load(Acquire) >= s.created
     }
-    fn changed(&self, s: &Times, age: u64, tables: &[String], mins: &Mins, pin: Option<&[u8]>) -> Result<(), Old> {
+    fn changed(&self, s: &Times, age: u64, tables: &[String], mins: &Mins, pin: Option<Pin>) -> Result<(), Old> {
         let (pos, created) = (s.pos, s.created);
         if pos >= self.seq.load(Acquire) && !self.written_since(s) {
             return Ok(());
@@ -390,7 +399,10 @@ impl Changes {
                     continue;
                 }
                 let (t, doc) = match t.split_once(DOC) {
-                    Some((t, i)) => (t, u64::from_str_radix(i, 16).ok()),
+                    Some((t, i)) => {
+                        let (hash, desc) = i.split_at_checked(16).unwrap_or((i, ""));
+                        (t, u64::from_str_radix(hash, 16).ok().map(|h| (h, desc)))
+                    }
                     None => (t.as_str(), None),
                 };
                 self.stats.trace.changed(t, false);
@@ -504,6 +516,9 @@ fn learn(app: &App, news: News) {
                 app.cfg.cluster
             );
         }
+    }
+    if news.marks.iter().any(|m| m.1.iter().any(|t| t == ALL)) {
+        tracing::debug!("{}: anything may have changed: all cached results end", app.cfg.cluster);
     }
     app.changes.apply(news);
 }
@@ -751,9 +766,11 @@ impl Announcer {
             if target.is_none() && ask <= last {
                 target = Some(kind.position(&mut side).await?.0);
             }
-            let (batch, pos) = {
+            let (batch, pos, wanted, definitions) = {
                 let mut s = shared.0.lock();
-                (std::mem::take(&mut s.1), s.0.pos.clone())
+                let wanted: Vec<_> = s.0.wanted.iter().take(LOOK).cloned().collect();
+                s.0.wanted.retain(|t| !wanted.contains(t));
+                (std::mem::take(&mut s.1), s.0.pos.clone(), wanted, s.0.definitions)
             };
             self.beat.transactions += batch.transactions;
             self.beat.bytes += batch.bytes;
@@ -781,6 +798,14 @@ impl Announcer {
                 again.extend(kind.margins.iter().map(|m| (last + *m, names.clone(), pos.clone())));
                 // With several margins.
                 again.make_contiguous().sort_by_key(|a| a.0);
+            }
+            if !wanted.is_empty() {
+                let found = primaries(&mut side, wanted).await;
+                let mut s = shared.0.lock();
+                // What was found may be older than a change of definitions that has been read.
+                if s.0.definitions == definitions {
+                    s.0.keys.extend(found);
+                }
             }
             while again.front().is_some_and(|a| a.0 <= last) {
                 let Some(a) = again.pop_front() else { break };
@@ -1085,6 +1110,9 @@ pub struct Catalog {
     pub views: HashMap<String, Vec<String>>,
     /// Views of unknown content.
     pub blind: Vec<String>,
+    /// Table -> tables that it is a part of, with the same primary key: a change of a row is one of the same row there.
+    /// They are in `views` as well.
+    pub wholes: HashMap<String, Vec<String>>,
     /// Table -> tables whose rows change with its rows through foreign keys. The log does not show them.
     children: HashMap<String, Vec<String>>,
 }
@@ -1117,28 +1145,99 @@ impl Catalog {
             _ => self.blind.push(me),
         }
     }
-    /// All names under which the changes can be seen.
+    /// All names under which the changes can be seen: tables, and rows of tables.
     pub fn expand(&self, c: &Changed) -> BTreeSet<String> {
         if c.all {
             return [ALL.to_string()].into();
         }
-        let mut todo: Vec<(&str, bool)> = c.tables.iter().map(|(t, x)| (t.as_str(), *x)).collect();
+        #[derive(Default)]
+        struct Seen<'a> {
+            cascade: bool,
+            whole: bool,
+            rows: Vec<&'a keys::Keys>,
+        }
+        // (Name, cascade, rows; None = any)
+        let mut todo: Vec<(&str, bool, Option<&keys::Keys>)> =
+            c.tables.iter().map(|(t, x)| (t.as_str(), *x, c.rows.get(t))).collect();
         if !todo.is_empty() {
-            todo.extend(self.blind.iter().map(|v| (v.as_str(), false)));
+            todo.extend(self.blind.iter().map(|v| (v.as_str(), false, None)));
         }
-        let mut seen: HashMap<&str, bool> = HashMap::new();
-        while let Some((t, cascade)) = todo.pop() {
-            match seen.get(t) {
-                Some(done) if *done || !cascade => continue,
-                _ => drop(seen.insert(t, cascade)),
+        let mut seen: HashMap<&str, Seen> = HashMap::new();
+        while let Some((t, cascade, rows)) = todo.pop() {
+            let s = seen.entry(t).or_default();
+            if s.whole && (s.cascade || !cascade) {
+                continue;
             }
-            todo.extend(self.views.get(t).into_iter().flatten().map(|v| (v.as_str(), false)));
+            s.cascade |= cascade;
+            match rows {
+                Some(r) => s.rows.push(r),
+                None => s.whole = true,
+            }
+            let wholes = self.wholes.get(t);
+            let same = |v: &String| wholes.is_some_and(|w| w.contains(v));
+            let views = self.views.get(t).into_iter().flatten();
+            todo.extend(views.map(|v| (v.as_str(), false, rows.filter(|_| same(v)))));
             if cascade {
-                todo.extend(self.children.get(t).into_iter().flatten().map(|v| (v.as_str(), true)));
+                todo.extend(self.children.get(t).into_iter().flatten().map(|v| (v.as_str(), true, None)));
             }
         }
-        seen.into_keys().map(String::from).collect()
+        // If the list gets too long, the tables with the most changes are announced as a whole.
+        let sum = |s: &Seen| s.rows.iter().map(|r| r.set.len()).sum::<usize>();
+        let mut sizes: Vec<usize> = seen.values().filter(|s| !s.whole).map(sum).collect();
+        sizes.sort_unstable();
+        let mut all = 0;
+        let most = sizes.iter().take_while(|n| (all += *n, all <= MAX_LIST / 2).1).last().copied().unwrap_or(0);
+        let mut out = BTreeSet::new();
+        for (t, s) in seen {
+            if s.whole || sum(&s) > most {
+                out.insert(t.to_string());
+                continue;
+            }
+            for r in s.rows {
+                out.extend(r.set.iter().map(|h| format!("{t}{DOC}{h:016x}{}", r.desc)));
+            }
+        }
+        out
     }
+}
+
+/// Ask for the primary keys of some tables. None = without one that we can use.
+async fn primaries(c: &mut BackConn, tables: Vec<(String, String)>) -> Vec<((String, String), Option<Arc<Primary>>)> {
+    let mut out = vec![];
+    for t in tables {
+        let k = primary(c, &t.0, &t.1).await.unwrap_or_else(|e| {
+            tracing::debug!("primary key of {}.{}: {e:#}", t.0, t.1);
+            None
+        });
+        out.push((t, k.map(Arc::new)));
+    }
+    out
+}
+async fn primary(c: &mut BackConn, db: &str, table: &str) -> Result<Option<Primary>> {
+    let text = |s: &str| s.replace('\\', "\\\\").replace('\'', "''");
+    let this = format!("table_schema = '{}' and table_name = '{}'", text(db), text(table));
+    let q = format!(
+        "select column_name as name, data_type as kind, column_type as full, character_set_name as charset \
+         from information_schema.columns where {this} order by ordinal_position"
+    );
+    let columns = ask(c, &q).await?;
+    let q = format!(
+        "select column_name as name from information_schema.key_column_usage \
+         where {this} and constraint_name = 'PRIMARY' order by ordinal_position"
+    );
+    let (mut parts, mut names) = (vec![], vec![]);
+    for k in ask(c, &q).await? {
+        let name = get(&k, "name");
+        let Some(at) = columns.iter().position(|c| get(c, "name") == name) else { break };
+        let Some(class) = class_of(&get(&columns[at], "kind"), &get(&columns[at], "charset")) else { break };
+        parts.push((at, class, get(&columns[at], "full").to_lowercase().contains("unsigned")));
+        names.push((class, name));
+    }
+    let names: Vec<_> = names.iter().map(|(c, n)| (*c, n.as_str())).collect();
+    Ok(keys::describe(true, &names).map(|desc| {
+        parts.truncate(desc.matches(';').count());
+        Primary { width: columns.len(), parts, desc: desc.into() }
+    }))
 }
 
 #[cfg(test)]
@@ -1248,6 +1347,7 @@ mod tests {
         let (q5, q6) = (q(5), q(6));
         let doc = |i: i32| format!("d.a{DOC}{:016x}", documents(&q(i))[0]);
         let changed = |pos, q: Option<&[u8]>| {
+            let q = q.map(|sql| Pin { sql, exec: None, set: &[] });
             c.changed(&stored(now_ms(), pos), 0, &["d.a".into()], &mins(&[0], false), q).is_err()
         };
         c.apply(news(1, &[&doc(5)]));
@@ -1256,7 +1356,7 @@ mod tests {
         c.apply(news(2, &["d.a"]));
         assert_eq!([changed(1, Some(&q6)), changed(2, Some(&q6))], [true, false]);
         // Too many to remember each.
-        (0..=MAX_DOCS as i32).for_each(|i| c.apply(news(3, &[&doc(100 + i)])));
+        (0..=MAX_KEYS as i32).for_each(|i| c.apply(news(3, &[&doc(100 + i)])));
         assert_eq!([changed(2, Some(&q6)), changed(3, Some(&q6))], [true, false]);
         c.apply(news(4, &[&doc(6)]));
         assert_eq!([changed(3, Some(&q5)), changed(3, Some(&q6))], [false, true]);
@@ -1320,6 +1420,27 @@ mod tests {
         assert_eq!(go(&[("a.child", true)]), "a.child a.secret a.t a.v a.w");
         assert_eq!(go(&[("b.x", true)]), "a.secret b.x");
         assert_eq!(go(&[]), "");
+        // Rows of a table, of the table that it is a part of, and of no view.
+        k.views.entry("b.x".into()).or_default().extend(["b.all".into(), "b.v".into()]);
+        k.wholes.insert("b.x".into(), vec!["b.all".into()]);
+        k.blind.clear();
+        let go = |t: &[(&str, bool, &[u64])]| {
+            let mut c = Changed::default();
+            for (t, more, rows) in t {
+                let set = rows.iter().copied().collect();
+                c.add(t, *more, (!rows.is_empty()).then(|| keys::Keys { desc: "m;i.id".into(), set }));
+            }
+            k.expand(&c).into_iter().collect::<Vec<_>>().join(" ").replace(DOC, "#").replace("000000000000000", "")
+        };
+        assert_eq!(go(&[("b.x", true, &[1, 2])]), "b.all#1m;i.id b.all#2m;i.id b.v b.x#1m;i.id b.x#2m;i.id");
+        assert_eq!(go(&[("b.x", true, &[1]), ("b.x", true, &[])]), "b.all b.v b.x");
+        assert_eq!(go(&[("b.x", true, &[1]), ("b.all", true, &[])]), "b.all b.v b.x#1m;i.id");
+        // Foreign keys: any row may have changed.
+        assert_eq!(go(&[("a.t", true, &[1])]), "a.child a.t a.v a.w");
+        assert_eq!(go(&[("a.t", false, &[1])]), "a.t#1m;i.id a.v a.w");
+        // Many: the others stay what they are.
+        let many: Vec<u64> = (1..1000).collect();
+        assert_eq!(go(&[("b.u", false, &[1]), ("b.y", false, &many)]), "a.v a.w b.u#1m;i.id b.y");
         let all = Changed { all: true, ..Default::default() };
         assert_eq!(k.expand(&all).into_iter().collect::<Vec<_>>(), [ALL]);
     }

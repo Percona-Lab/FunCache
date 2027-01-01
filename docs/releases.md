@@ -44,10 +44,11 @@ Everything, as this is the first release. In short:
 * **Rules for query patterns that hurt the server,** without a change to the application: refuse them, limit how many run at once, or give them their own time limit, longer or shorter than the default:
   `funcache set query ID --blocked true`, `--database-running 2`, `--database-timeout 10m`. Nothing is limited by default: [query rules](query-rules.md).
 * **Results that end when their data changes:** `[invalidation]`, off by default: [following changes](invalidation.md).
+* **Queries by primary key stay when other rows change:** with `[invalidation]` and the log, `WHERE id = 5` ends only with row 5, in MySQL, MariaDB and PostgreSQL. Nothing to switch on; what is cached stays your choice, and a change still takes a moment to arrive: [queries for single rows](invalidation.md#queries-for-single-rows).
 * **MongoDB, a first part:** `protocol = "mongodb"` caches `find`, `aggregate`, `count` and `distinct`, by comment or rule. With `[invalidation]`, results end when their data changes, also in sharded clusters, and those for one `_id` only when that document does. Failover and a port for reading from secondaries need no account. [How to, and what is missing](mongodb.md).
 * **Several servers:** failover, reading from replicas, limits for groups and users: [server groups](server-groups.md).
 * **Shared results** on [cache nodes](shared-cache.md).
-* **Copies of the real load** for another server: `[mirror]`, off by default: [mirroring](mirroring.md).
+* **Copies of the real load** for another server, of MySQL, MariaDB, PostgreSQL or MongoDB: `[mirror]`, off by default: [mirroring](mirroring.md).
 * **PostgreSQL**, experimental: `protocol = "postgresql"`: [what works](postgresql.md).
 * **To see whether it helps:** `funcache report`, [metrics and a dashboard](monitoring.md), an [MCP server and skills](mcp.md).
 
@@ -58,6 +59,7 @@ Everything, as this is the first release. In short:
 ### Fixed
 
 * **Large caches:** while a cache of many GB filled up, or millions of results expired at once, single queries could wait up to 0.3 s. Expired results are now removed by a thread of their own, in small steps.
+* **PostgreSQL:** if a partition was attached or created and then detached or dropped within about a second, results of the partitioned table could keep its rows until they expired.
 
 ### Known problems
 

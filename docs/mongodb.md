@@ -70,6 +70,8 @@ password = "..."
 
 It must be a user of the database `admin` with a password (SCRAM-SHA-256).
 
+**What may be cached is your decision.** All of this is about queries that a comment or a rule allows to be cached, also those for one `_id`. A change takes a moment to arrive, and until then others can get the old document. Do not allow it for queries where this matters. Queries with `readConcern: "linearizable"`, and those in transactions, always go to the server.
+
 **Queries for one document stay when others change.** If a filter has `_id: value` or `_id: {$in: [up to 100 values]}`, its result ends only with these documents. All others end with any change in their collections. This is not done for collections with a collation and for capped ones.
 
 **How fast:** from the answer to the write until the old result was gone, in our test with both on one machine: median 13 to 23 ms, and up to 0.2 s, for 26 kinds of changes. While four clients wrote as fast as they could, no result was more than 0.1 s behind.
@@ -115,13 +117,26 @@ There, FunCache asks the secondary with the fewest connections, and results stil
 **Several `mongos`:** put all of them into `backend.address`. FunCache uses one, and the next one when it does not answer: after 0.4 s in our test. With the port for reads, or a read preference of the client, `mongos` reads from secondaries. It does not say how far these are behind. So while FunCache follows
 changes, it does not keep such results.
 
+## Refreshes and mirroring
+
+**[Refreshes](../README.md)** ahead of expiry run in connections of the same user that are idle. With an account for them, they no longer need one:
+
+```toml
+[prefetch]
+user = "refresh"              # a user of the database admin, with a password
+password = "..."
+```
+
+It reads from the primary, and needs the right to read what is refreshed (`readAnyDatabase`, for example). Do not set it if views show users different documents (`$$USER_ROLES`).
+
+**[Mirroring](mirroring.md#mongodb)** sends copies of the queries to another server, to test a new version with your real load. Off by default.
+
 ## What a client sees of its own writes
 
 Always all of them, whatever the TTL. A driver may send the next command over another connection, so FunCache takes the number of the session and, in addition, the user together with the address of the client.
 
 ## What is missing
 
-- Refreshes with an account of its own (`prefetch.user`). They run in connections of clients that are idle.
 - Results that `mongos` has read from secondaries, while changes are followed.
-- Mirroring, limits per user from `users` in the configuration, X.509 certificates of clients, and compression between client and proxy.
+- Limits per user from `users` in the configuration, X.509 certificates of clients, and compression between client and proxy.
 - Tests with other versions, and Percona Server for MongoDB.

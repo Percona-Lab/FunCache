@@ -6,6 +6,7 @@ pub mod changes;
 pub mod cursors;
 pub mod exchange;
 pub mod login;
+pub mod mirror;
 pub mod session;
 pub mod shape;
 pub mod topology;
@@ -13,6 +14,7 @@ pub mod wire;
 
 use crate::stats::now_ms;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What the connections of a server group have in common. Drivers take any connection of their pool for the next
@@ -21,6 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct State {
     pub cursors: cursors::Cursors,
     pub writes: Writes,
+    /// Connections of the prefetch account.
+    own: Mutex<Vec<auth::Own>>,
 }
 
 /// When clients last wrote, and what transactions have written so far.

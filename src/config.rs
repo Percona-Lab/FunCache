@@ -771,8 +771,6 @@ impl Config {
             (!b.compression.is_empty(), "backend.compression"),
             (!self.users.is_empty(), "users: each server group needs its own address"),
             (self.monitor.user.is_some(), "monitor.user, which is not needed: servers tell their role without a login"),
-            (!self.mirror.address.0.is_empty(), "mirror.address"),
-            (self.prefetch.user.is_some(), "prefetch.user"),
         ] {
             ensure!(!set, "not possible with protocol = \"mongodb\" so far: {what}");
         }

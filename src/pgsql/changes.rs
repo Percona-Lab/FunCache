@@ -10,6 +10,7 @@ use super::wire::{build, field};
 use crate::app::App;
 use crate::binlog::Changed;
 use crate::invalidate::{ALL, Abort, Announcer, Catalog, LATE, Roles, VISIBLE};
+use crate::keys::{self, Class, Keys, MAX_KEYS, Value, of_row};
 use crate::mysql::wire::Conn;
 use crate::topology::Server;
 use anyhow::{Context, Result, bail, ensure};
@@ -39,8 +40,8 @@ struct Feed {
     ask: Notify,
     /// A transaction without rows: it probably changed a definition.
     hint: Notify,
-    /// Transactions since the catalog was looked at.
-    unseen: Mutex<Vec<u32>>,
+    /// Transactions since the catalog was looked at, with the tables that were not in it.
+    unseen: Mutex<Vec<(u32, Unknown)>>,
 }
 
 #[derive(Default)]
@@ -49,8 +50,8 @@ struct State {
     /// Nothing is known about the time before.
     fresh: bool,
     why: String,
-    /// Tables as named in the stream.
-    tables: BTreeSet<String>,
+    /// Tables as named in the stream, and their rows.
+    changed: Changed,
     /// The same after looking at the catalog, for definitions that changed.
     names: BTreeSet<String>,
     all: bool,
@@ -85,12 +86,21 @@ struct Known {
     catalog: Catalog,
     /// What tables look like, as a number.
     looks: HashMap<String, String>,
+    /// Tables that have parts, or had some.
+    parents: Vec<String>,
     others: String,
     /// (Role, member) and a number for the kind of membership. Without a role: special powers.
     members: HashMap<(String, String), String>,
     roles: Roles,
     /// Changes of these are not in the WAL.
     untracked: BTreeSet<String>,
+    /// Primary keys: the names of the columns, how to compare them, and the description for `crate::keys`.
+    keys: HashMap<Table, Arc<Primary>>,
+}
+
+struct Primary {
+    columns: Vec<(String, Class)>,
+    desc: Arc<str>,
 }
 
 pub fn lsn(s: &str) -> Option<u64> {
@@ -189,9 +199,8 @@ pub async fn read(me: &mut Announcer) -> Result<Infallible> {
             me.beat.definitions += std::mem::take(&mut s.ddl);
             names.append(&mut s.names);
             xids.append(&mut s.xids);
-            let c = Changed { tables: s.tables.iter().map(|t| (t.clone(), false)).collect(), ..Default::default() };
-            if !s.tables.is_empty() {
-                s.tables.clear();
+            let c = std::mem::take(&mut s.changed);
+            if !c.is_empty() {
                 names.extend(s.catalog.catalog.expand(&c));
             }
             (f.transactions, f.bytes, f.pos, f.up) = (s.transactions, s.bytes, s.pos, s.up);
@@ -448,23 +457,31 @@ async fn stream_of(s: &mut Stream, db: &str, feed: &Feed, wake: &Notify) -> Resu
             }
             (b'd', Some(b'w')) if m.len() >= 25 => {
                 tx.bytes += (m.len() + s.skip) as u64;
+                if m[25..].starts_with(b"BEGIN") {
+                    tx.catalog = feed.state.lock().catalog.clone();
+                }
                 if let Some(xid) = tx.read(&m[25..], s.skip > 0) {
+                    let empty = tx.tables.is_empty();
+                    let mut unknown = vec![];
                     let mut st = feed.state.lock();
                     st.transactions += 1;
                     st.bytes += std::mem::take(&mut tx.bytes);
                     st.xids.push(xid);
                     st.all |= std::mem::take(&mut tx.all);
-                    for t in &tx.tables {
-                        names(db, t, &mut st.tables);
+                    for (t, mut rows) in std::mem::take(&mut tx.tables) {
+                        let mut all = BTreeSet::new();
+                        names(db, &t, &mut all);
+                        rows = rows.filter(|_| all.len() == 1);
+                        unknown.extend(Some(full(db, &t.0, &t.1)).filter(|t| !st.catalog.looks.contains_key(t)));
+                        all.iter().for_each(|n| st.changed.add(n, false, rows.clone()));
                     }
                     drop(st);
-                    feed.unseen.lock().push(xid);
-                    if tx.tables.is_empty() {
+                    feed.unseen.lock().push((xid, (!empty).then_some(unknown)));
+                    if empty {
                         feed.hint.notify_one();
                     } else {
                         wake.notify_one();
                     }
-                    tx.tables.clear();
                     tx.last.clear();
                 }
             }
@@ -476,33 +493,62 @@ async fn stream_of(s: &mut Stream, db: &str, feed: &Feed, wake: &Notify) -> Resu
 }
 
 type Table = (String, String);
+/// Tables that are not in the catalog. None = a transaction without rows, which probably changed a definition.
+type Unknown = Option<Vec<String>>;
 
 /// The transaction that is being read.
 #[derive(Default)]
 struct Tx {
-    tables: BTreeSet<Table>,
+    /// With their rows; None = could be any.
+    tables: BTreeMap<Table, Option<Keys>>,
     all: bool,
     bytes: u64,
     /// The name of the last table, as text: often the next row is of the same.
     last: Vec<u8>,
+    /// The last table, if its rows matter.
+    table: Option<(Table, Arc<Primary>)>,
+    catalog: Arc<Known>,
 }
 impl Tx {
     /// One line of test_decoding. Returns the id of a transaction that is complete.
     fn read(&mut self, b: &[u8], cut: bool) -> Option<u32> {
         if let Some(r) = b.strip_prefix(b"table ") {
-            if !self.last.is_empty() && r.starts_with(&self.last) {
-                return None;
-            }
-            match list(r) {
-                Some((v, n)) => {
-                    self.tables.extend(v);
-                    self.last = r[..n].to_vec();
-                }
-                None => {
-                    if !cut {
-                        tracing::warn!("not understood: {:.200}", String::from_utf8_lossy(b));
+            if self.last.is_empty() || !r.starts_with(&self.last) {
+                match list(r) {
+                    Some((v, n)) => {
+                        self.last = r[..n].to_vec();
+                        self.table = None;
+                        // TRUNCATE can have several.
+                        let several = v.len() > 1;
+                        for t in v {
+                            match self.catalog.keys.get(&t).filter(|_| !several) {
+                                Some(k) => {
+                                    let none = || Some(Keys { desc: k.desc.clone(), ..Default::default() });
+                                    self.tables.entry(t.clone()).or_insert_with(none);
+                                    self.table = Some((t, k.clone()));
+                                }
+                                None => drop(self.tables.insert(t, None)),
+                            }
+                        }
                     }
-                    self.all = true;
+                    None => {
+                        if !cut {
+                            tracing::warn!("not understood: {:.200}", String::from_utf8_lossy(b));
+                        }
+                        self.all = true;
+                        return None;
+                    }
+                }
+            }
+            if let Some((t, k)) = &self.table {
+                let rows = self.tables.get_mut(t)?;
+                let good = rows.as_mut().and_then(|rows| {
+                    row(&r[self.last.len()..], cut, k, rows)?;
+                    (rows.set.len() <= MAX_KEYS).then_some(())
+                });
+                if good.is_none() {
+                    *rows = None;
+                    self.table = None;
                 }
             }
         } else if b.starts_with(b"BEGIN") {
@@ -514,6 +560,89 @@ impl Tx {
         }
         None
     }
+}
+
+/// Add the keys of a changed row, before and after the change. `b`: what follows the name of the table.
+/// None = not clear: any row may have changed.
+fn row(b: &[u8], cut: bool, k: &Primary, out: &mut Keys) -> Option<()> {
+    let mut hashes = vec![];
+    let mut add = |v: Vec<Option<Value>>| {
+        let v: Option<Vec<_>> = k.columns.iter().zip(v).map(|(c, v)| Some((c.1, v?))).collect();
+        of_row(&v?, &mut hashes)
+    };
+    if let Some(b) = b.strip_prefix(b" INSERT:").or_else(|| b.strip_prefix(b" DELETE:")) {
+        add(tuple(b, cut, k, false)?.0)?;
+    } else {
+        let b = b.strip_prefix(b" UPDATE:")?;
+        // Is there if the key has changed, or always with REPLICA IDENTITY FULL.
+        let new = match b.strip_prefix(b" old-key:") {
+            Some(b) => {
+                let (old, rest) = tuple(b, cut, k, true)?;
+                add(old)?;
+                rest.strip_prefix(b" new-tuple:")?
+            }
+            None => b,
+        };
+        add(tuple(new, cut, k, false)?.0)?;
+    }
+    out.set.extend(hashes);
+    Some(())
+}
+
+/// ` id[integer]:5 "the name"[character varying]:'it''s' other[text]:null` The values of the key, and the rest.
+/// `all`: go on to the end.
+fn tuple<'a>(mut b: &'a [u8], cut: bool, k: &Primary, all: bool) -> Option<(Vec<Option<Value>>, &'a [u8])> {
+    /// Where quotes end that start at the beginning.
+    fn quoted(b: &[u8], q: u8) -> Option<usize> {
+        let mut i = 1;
+        loop {
+            match (*b.get(i)? == q, b.get(i + 1) == Some(&q)) {
+                (true, true) => i += 2,
+                (true, false) => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+    }
+    let plain = |b: &[u8], q: &str| Some(std::str::from_utf8(b).ok()?.replace(&q.repeat(2), q));
+    let mut out = vec![None; k.columns.len()];
+    while b.first() == Some(&b' ') && !b.starts_with(b" new-tuple:") {
+        b = &b[1..];
+        let name;
+        if b.first() == Some(&b'"') {
+            let n = quoted(b, b'"')?;
+            (name, b) = (plain(&b[1..n - 1], "\"")?, &b[n..]);
+        } else {
+            let n = b.iter().position(|c| *c == b'[')?;
+            (name, b) = (plain(&b[..n], "\"")?, &b[n..]);
+        }
+        // The type, which can have quotes and brackets in it.
+        let mut i = 0;
+        while !b.get(i..)?.starts_with(b"]:") {
+            i += if *b.get(i)? == b'"' { quoted(&b[i..], b'"')? } else { 1 };
+        }
+        b = &b[i + 2..];
+        let n = match b.first() {
+            Some(b'\'') => quoted(b, b'\'')?,
+            Some(b'B') if b.get(1) == Some(&b'\'') => 1 + quoted(&b[1..], b'\'')?,
+            _ => b.iter().position(|c| *c == b' ').unwrap_or(b.len()),
+        };
+        if cut && n >= b.len() {
+            return None;
+        }
+        let v = &b[..n];
+        b = &b[n..];
+        if let Some(i) = k.columns.iter().position(|c| c.0 == name) {
+            out[i] = Some(match (k.columns[i].1, v.first()?) {
+                (Class::Int, _) => Value::Int(std::str::from_utf8(v).ok()?.parse().ok()?),
+                (_, b'\'') => Value::Text(plain(&v[1..v.len() - 1], "'")?.into_bytes()),
+                _ => return None,
+            });
+            if !all && out.iter().all(|v| v.is_some()) {
+                break;
+            }
+        }
+    }
+    Some((out, b))
 }
 
 /// `a.b, "C"."d""e": ` Returns the tables, and the length up to and with the colon.
@@ -557,8 +686,11 @@ fn list(b: &[u8]) -> Option<(Vec<Table>, usize)> {
 }
 
 /// The names under which queries know a table. Those in quotes can have dots, which queries are not told apart by.
+fn full(db: &str, schema: &str, table: &str) -> String {
+    format!("{db}.{schema}.{table}").to_lowercase()
+}
 fn names(db: &str, (schema, table): &Table, out: &mut BTreeSet<String>) {
-    let full = format!("{db}.{schema}.{table}").to_lowercase();
+    let full = full(db, schema, table);
     if schema.contains('.') || table.contains('.') {
         out.insert(format!("{schema}.{table}").to_lowercase());
         out.insert(format!("{db}.{table}").to_lowercase());
@@ -592,13 +724,16 @@ fn sees(snapshot: &str, xids: &[u32]) -> Option<bool> {
 
 /// Tables and views, and a number for the looks of each: it changes with their definition. ANALYZE and VACUUM do not
 /// change it, but VACUUM FULL and CLUSTER do, and REFRESH MATERIALIZED VIEW.
-const LOOKS: &str = "select n.nspname s, c.relname t, c.relkind::text k, c.relpersistence::text p, x.h \
+const LOOKS: &str = "select n.nspname s, c.relname t, c.relkind::text k, c.relpersistence::text p, x.h, \
+    (c.relkind = 'p' or c.relhassubclass)::int w \
     from (select rel, sum(h) h from (\
     select oid rel, hashtextextended(concat_ws(' ', xmin, relfilenode), 1) h from pg_class where relkind in ('r', 'p', 'v', 'm', 'f') \
     union all select attrelid, hashtextextended(concat_ws(' ', attnum, xmin), 2) from pg_attribute where attnum > 0 \
     union all select ev_class, hashtextextended(concat_ws(' ', oid, xmin), 3) from pg_rewrite \
     union all select polrelid, hashtextextended(concat_ws(' ', oid, xmin), 4) from pg_policy \
-    union all select inhparent, hashtextextended(concat_ws(' ', inhrelid, xmin), 5) from pg_inherits) y group by rel) x \
+    union all select inhparent, hashtextextended(concat_ws(' ', inhrelid, xmin), 5) from pg_inherits \
+    union all select indrelid, hashtextextended(concat_ws(' ', indexrelid, xmin), 6) from pg_index where indisprimary\
+    ) y group by rel) x \
     join pg_class c on c.oid = x.rel join pg_namespace n on n.oid = c.relnamespace \
     where c.relkind in ('r', 'p', 'v', 'm', 'f') and c.relpersistence <> 't' \
     and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')";
@@ -630,6 +765,18 @@ const EDGES: &str = "with d as (\
     join pg_namespace mn on mn.oid = m.relnamespace join pg_proc p on p.oid = d.o join pg_language l on l.oid = p.prolang \
     where d.c = 'pg_proc'::regclass and m.oid >= 16384 and p.provolatile <> 'i' and l.lanname not in ('internal', 'c')";
 
+/// Primary keys. Without the right REPLICA IDENTITY, the WAL does not have the old key when it changes.
+const KEYS: &str = "select n.nspname s, c.relname t, a.attname k, a.atttypid::text y, \
+    coalesce(o.collisdeterministic, true)::int d from pg_index i join pg_class c on c.oid = i.indrelid \
+    join pg_namespace n on n.oid = c.relnamespace cross join lateral unnest(i.indkey) with ordinality x(att, pos) \
+    join pg_attribute a on a.attrelid = c.oid and a.attnum = x.att left join pg_collation o on o.oid = a.attcollation \
+    where i.indisprimary and c.relreplident in ('d', 'f') and c.oid >= 16384 and x.pos <= i.indnkeyatts order by 1, 2, x.pos";
+/// Which tables are parts of others.
+const PARTS: &str = "select n.nspname s, c.relname t, pn.nspname ps, p.relname pt from pg_inherits i \
+    join pg_class c on c.oid = i.inhrelid join pg_namespace n on n.oid = c.relnamespace \
+    join pg_class p on p.oid = i.inhparent join pg_namespace pn on pn.oid = p.relnamespace \
+    where c.relkind in ('r', 'p') and p.relkind in ('r', 'p')";
+
 async fn load(c: &mut Conn, db: &str) -> Result<Known> {
     // First the numbers: what changes in between is seen the next time.
     let others = ask(c, OTHERS).await.context("reading the catalog")?;
@@ -642,7 +789,7 @@ async fn load(c: &mut Conn, db: &str) -> Result<Known> {
         }
         *k.members.entry((role, member)).or_default() += &format!("{} ", get(&r, "h"));
     }
-    let name = |s: &str, t: &str| format!("{db}.{s}.{t}").to_lowercase();
+    let name = |s: &str, t: &str| full(db, s, t);
     let mut hidden = Changed::default();
     for r in ask(c, LOOKS).await.context("reading the catalog")? {
         let me = (get(&r, "s").to_string(), get(&r, "t").to_string());
@@ -650,6 +797,9 @@ async fn load(c: &mut Conn, db: &str) -> Result<Known> {
             let mut all = BTreeSet::new();
             names(db, &me, &mut all);
             hidden.tables.extend(all.into_iter().map(|n| (n, false)));
+        }
+        if get(&r, "w") == "1" {
+            k.parents.push(name(&me.0, &me.1));
         }
         // Two names can be the same in lower case.
         *k.looks.entry(name(&me.0, &me.1)).or_default() += get(&r, "h");
@@ -659,6 +809,32 @@ async fn load(c: &mut Conn, db: &str) -> Result<Known> {
         match get(&r, "bt") {
             "" => k.catalog.blind.push(me),
             t => k.catalog.views.entry(name(get(&r, "bs"), t)).or_default().push(me),
+        }
+    }
+    let mut columns: BTreeMap<Table, Vec<(String, Option<Class>)>> = BTreeMap::new();
+    for r in ask(c, KEYS).await.context("reading the catalog")? {
+        let class = match get(&r, "y") {
+            "20" | "21" | "23" => Some(Class::Int),
+            "25" | "1043" if get(&r, "d") == "1" => Some(Class::Text),
+            "2950" => Some(Class::Uuid),
+            _ => None,
+        };
+        let me = (get(&r, "s").to_string(), get(&r, "t").to_string());
+        columns.entry(me).or_default().push((get(&r, "k").to_string(), class));
+    }
+    for (t, v) in columns {
+        let mut columns: Vec<_> = v.into_iter().map_while(|(n, c)| Some((n, c?))).collect();
+        let desc = keys::describe(false, &columns.iter().map(|(n, c)| (*c, n.as_str())).collect::<Vec<_>>());
+        if let Some(desc) = desc {
+            columns.truncate(desc.matches(';').count());
+            k.keys.insert(t, Arc::new(Primary { columns, desc: desc.into() }));
+        }
+    }
+    for r in ask(c, PARTS).await.context("reading the catalog")? {
+        let (me, whole) = ((get(&r, "s"), get(&r, "t")), (get(&r, "ps"), get(&r, "pt")));
+        let desc = |t: (&str, &str)| k.keys.get(&(t.0.to_string(), t.1.to_string())).map(|k| &k.desc);
+        if desc(me).is_some() && desc(me) == desc(whole) {
+            k.catalog.wholes.entry(name(me.0, me.1)).or_default().push(name(whole.0, whole.1));
         }
     }
     if !hidden.tables.is_empty() {
@@ -677,6 +853,8 @@ async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify, idle: D
     let sum = format!("select concat_ws(' ', count(*), sum(h), ({OTHERS}), ({members})) h from ({LOOKS}) z");
     let mut looked = Instant::now();
     let mut before = String::new();
+    // Tables looked different the last time. Transactions that come now may have been seen then.
+    let mut moved = false;
     let mut pause = Duration::ZERO;
     loop {
         // A transaction can change rows and definitions: then there is no hint.
@@ -685,7 +863,8 @@ async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify, idle: D
             _ = feed.hint.notified() => {}
             _ = tokio::time::sleep(regular) => {}
         }
-        let xids = std::mem::take(&mut *feed.unseen.lock());
+        let (xids, news): (Vec<_>, Vec<_>) = std::mem::take(&mut *feed.unseen.lock()).into_iter().unzip();
+        moved &= !xids.is_empty();
         // Roles are common to all databases, and what is done to them in another one does not show here.
         if xids.is_empty() && !before.is_empty() && looked.elapsed() < idle.max(pause) {
             continue;
@@ -703,6 +882,16 @@ async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify, idle: D
             tables.extend(old.looks.iter().filter_map(|x| differ(x, &new)));
             // Names with dots have more forms than the catalog tells here.
             let odd = tables.iter().any(|t| t.matches('.').count() != 2 + db.matches('.').count());
+            // One after the other, they may have made a table a part of another one, and taken it out again. Nothing in
+            // the catalog tells which one that was.
+            let unknown = |u: &Unknown| u.as_ref().is_none_or(|t| t.iter().any(|t| !old.looks.contains_key(t)));
+            if !before.is_empty()
+                && !tables.is_empty()
+                && news.iter().filter(|u| unknown(u)).count() + moved as usize > 1
+            {
+                tables.extend(new.parents.iter().cloned());
+            }
+            moved = !tables.is_empty();
             let changed = Changed { tables: tables.into_iter().map(|t| (t, false)).collect(), ..Default::default() };
             let differ =
                 |(k, h): (&(String, String), &String), o: &Known| (o.members.get(k) != Some(h)).then(|| k.1.clone());
@@ -726,6 +915,17 @@ async fn definitions(c: &mut Conn, db: &str, feed: &Feed, wake: &Notify, idle: D
                 wake.notify_one();
             }
             before = now;
+        } else {
+            let mut s = feed.state.lock();
+            // Or a table came and went.
+            let gone = news.iter().flatten().flatten().any(|t| !s.catalog.looks.contains_key(t));
+            if gone || moved && news.iter().any(|u| u.is_none()) {
+                let tables = s.catalog.parents.iter().map(|t| (t.clone(), false)).collect();
+                let mut names = s.catalog.catalog.expand(&Changed { tables, ..Default::default() });
+                s.names.append(&mut names);
+                drop(s);
+                wake.notify_one();
+            }
         }
         let took = start.elapsed();
         pause = took * SHARE;
@@ -746,11 +946,11 @@ mod tests {
         t.read(b"table public.a: DELETE: (no-tuple-data)", false);
         t.read(b"table \"S.1\".\"x\"\"y: z\": UPDATE: old-key: id[integer]:1", false);
         t.read(b"table b.c, \"D\".e, f.\"G\": TRUNCATE: (no-flags)", false);
-        let all: Vec<_> = t.tables.iter().map(|(a, b)| format!("{a}|{b}")).collect();
+        let all: Vec<_> = t.tables.keys().map(|(a, b)| format!("{a}|{b}")).collect();
         assert_eq!(all, ["D|e", "S.1|x\"y: z", "b|c", "f|G", "public|a"]);
         assert_eq!(t.read(b"COMMIT 7", false), Some(7));
         assert_eq!(t.read(b"COMMIT 8 (at 2026-01-01)", false), Some(8));
-        assert!(!t.all);
+        assert!(!t.all && t.tables.values().all(|r| r.is_none()));
         t.read(b"table a.b, c.d", true);
         assert!(t.all);
         let mut n = BTreeSet::new();
@@ -771,5 +971,43 @@ mod tests {
         assert_eq!(sees("4294967290:4294967300:", &[4]), Some(false));
         assert_eq!(sees("x", &[4]), None);
         assert_eq!(lsn("16/B374D848").map(lsn_text).as_deref(), Some("16/B374D848"));
+    }
+
+    #[test]
+    fn rows_by_key() {
+        let columns = vec![("id".to_string(), Class::Int), ("My \"key".to_string(), Class::Text)];
+        let k = Arc::new(Primary { columns, desc: "p;i.id;s.x".into() });
+        let known = Known { keys: [(("public".into(), "a".into()), k)].into(), ..Default::default() };
+        let known = Arc::new(known);
+        let go = |lines: &[&str], cut| {
+            let mut t = Tx { catalog: known.clone(), ..Default::default() };
+            lines.iter().for_each(|l| assert_eq!(t.read(format!("table public.a: {l}").as_bytes(), cut), None));
+            t.tables.into_values().next().unwrap().map(|k| k.set)
+        };
+        let hashes = |v: &[(i128, &str)]| {
+            let mut out = vec![];
+            for (i, s) in v {
+                of_row(&[(Class::Int, Value::Int(*i)), (Class::Text, Value::Text(s.as_bytes().into()))], &mut out)
+                    .unwrap();
+            }
+            Some(out.into_iter().collect::<std::collections::HashSet<_>>())
+        };
+        let one = "UPDATE: a[integer[]]:'{1,2}' b[\"odd]: type\"]:'x[''] y' id[integer]:-5 \"My \"\"key\"[text]:'it''s' z[text]:null";
+        assert_eq!(
+            go(&["INSERT: id[bigint]:1 \"My \"\"key\"[text]:'b' t[text]:'c'", one], false),
+            hashes(&[(1, "b"), (-5, "it's")])
+        );
+        let old = "UPDATE: old-key: id[integer]:1 \"My \"\"key\"[text]:' new-tuple: ' new-tuple: id[integer]:2 \"My \"\"key\"[text]:'b'";
+        assert_eq!(go(&[old], false), hashes(&[(1, " new-tuple:"), (2, "b")]));
+        let first = "INSERT: id[bigint]:1 \"My \"\"key\"[text]:'b'";
+        for bad in [
+            "DELETE: (no-tuple-data)",
+            "TRUNCATE: (no-flags)",
+            "INSERT: id[integer]:1",
+            "INSERT: id[integer]:1 \"My \"\"key\"[text]:unchanged-toast-datum",
+        ] {
+            assert_eq!(go(&[first, bad, first], false), None, "{bad}");
+        }
+        assert_eq!(go(&["INSERT: id[bigint]:1 \"My \"\"key\"[text]:'bcd"], true), None);
     }
 }

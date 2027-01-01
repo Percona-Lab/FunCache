@@ -4,6 +4,7 @@ use crate::app::{Acquired, App, Handle};
 use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, Times, wait};
 use crate::dbload::{Held, Late, Slot, Waited};
 use crate::invalidate::Old;
+use crate::keys::Pin;
 use crate::limiter::Work;
 use crate::mirror::{Begin, Offer, Skip, Trx};
 use crate::mysql::backend::{Exec, Want};
@@ -877,10 +878,6 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
     // Found, but the data has changed since.
     let (changes, tables, mins) = (&app.changes, &r.plan.reads.tables, &r.plan.mins);
     let me = s.q().user.clone();
-    let pin = match &r.cmd {
-        Cmd::Query(q) if r.digest.shape.pinned => Some(&q[..]),
-        _ => None,
-    };
     let old = Mutex::new(None);
     let current = |x: Result<(), Old>| match x {
         Ok(()) => true,
@@ -959,6 +956,12 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         if early {
             s.q().remark("evicted");
         }
+        let (sql, exec) = match &r.cmd {
+            Cmd::Query(sql) => (sql, None),
+            Cmd::Stmt { sql, exec } => (sql, Some(&exec[..])),
+        };
+        let about = spec.ctx.clone();
+        let pin = r.digest.shape.pinned.then_some(Pin { sql, exec, set: &about.set_log });
         let good = |x: &Stored| young(x) && current(changes.check(x, &me, tables, mins, pin));
         let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
             Acquired::Hit(x) => {

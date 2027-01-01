@@ -515,7 +515,11 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, cmd: &Cmd, last_us: u64) -> R
         if let Some(x) = crate::pgsql::auth::refresh(app, spec, cmd, max, limit).await? {
             return Ok(Some(x));
         }
-    } else if spec.ctx.replayable && !app.mongodb() {
+    } else if let (true, Cmd::Query(c)) = (app.mongodb(), cmd) {
+        if let Some(x) = crate::mongo::auth::refresh(app, c, max, limit).await? {
+            return Ok(Some(x));
+        }
+    } else if spec.ctx.replayable {
         if let (Some(u), Some(p)) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password) {
             let Some(server) = app.backend.servers.now().primary.clone() else { return Ok(None) };
             let (mut b, state) = match app.dedicated.take(&server, spec.ctx.caps, spec.ctx.id) {

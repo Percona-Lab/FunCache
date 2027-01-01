@@ -3,6 +3,7 @@
 pub mod fdb;
 pub mod room;
 
+use crate::keys::Pin;
 use crate::policy::{Mins, Policy, Reads};
 use crate::sql::Hints;
 use crate::stats::{Digest, Stripes, add, inc, now_ms};
@@ -369,12 +370,13 @@ impl Entry {
     pub fn kept_wire(&self) -> &[u8] {
         &self.data[self.head()..]
     }
-    /// To run it again.
-    /// The query, if it is about single documents of MongoDB.
-    pub fn pin(&self) -> Option<&[u8]> {
-        let all = &self.data[4 * self.marks as usize..];
-        self.spec.digest.shape.pinned.then(|| &all[..self.sql as usize])
+    /// The query, if it is about single rows or documents.
+    pub fn pin(&self) -> Option<Pin<'_>> {
+        let (sql, rest) = self.data[4 * self.marks as usize..].split_at(self.sql as usize);
+        let exec = (self.exec != NO_EXEC).then(|| &rest[..self.exec as usize]);
+        self.spec.digest.shape.pinned.then_some(Pin { sql, exec, set: &self.spec.ctx.set_log })
     }
+    /// To run it again.
     pub fn cmd(&self) -> Cmd {
         let (sql, rest) = self.data[4 * self.marks as usize..].split_at(self.sql as usize);
         let sql = Bytes::copy_from_slice(sql);

@@ -13,8 +13,8 @@ use crate::mysql::backend::{Backend, Exec};
 use crate::sql::{Block, scan};
 use crate::stats::{Digest, add, inc, now_ms};
 use crate::topology::Server;
-use crate::{mysql, pgsql};
-use anyhow::{Context, Result};
+use crate::{mongo, mysql, pgsql};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -31,58 +31,79 @@ use tokio::sync::watch;
 enum Link {
     My(mysql::mirror::Link),
     Pg(pgsql::mirror::Link),
-}
-/// The same call for both.
-macro_rules! each {
-    ($l:expr, $x:ident => $e:expr) => {
-        match $l {
-            Link::My($x) => $e,
-            Link::Pg($x) => $e,
-        }
-    };
+    Mongo(mongo::mirror::Link),
 }
 impl Link {
     fn fits(&self, c: &Arc<Ctx>) -> bool {
-        each!(self, l => l.fits(c))
+        match self {
+            Link::My(l) => l.fits(c),
+            Link::Pg(l) => l.fits(c),
+            Link::Mongo(_) => true,
+        }
     }
     /// Can it be brought into this state?
     fn convertible(&self, c: &Ctx) -> bool {
-        each!(self, l => l.convertible(c))
+        match self {
+            Link::My(l) => l.convertible(c),
+            Link::Pg(l) => l.convertible(c),
+            Link::Mongo(_) => true,
+        }
     }
     /// Not closed by the server.
     fn alive(&self) -> bool {
-        each!(self, l => l.alive())
+        match self {
+            Link::My(l) => l.alive(),
+            Link::Pg(l) => l.alive(),
+            Link::Mongo(l) => l.alive(),
+        }
     }
     /// Which server this is.
     async fn id(&mut self) -> Option<String> {
-        each!(self, l => l.id().await)
+        match self {
+            Link::My(l) => l.id().await,
+            Link::Pg(l) => l.id().await,
+            Link::Mongo(l) => l.id().await,
+        }
     }
     async fn begin(&mut self, j: &Job, snapshot: bool, level: Level, limit: Duration) -> Result<(Exec, String)> {
         match self {
             Link::My(l) => l.begin(&j.ctx, snapshot, level, limit).await,
             Link::Pg(l) => l.begin(&j.ctx, level, limit).await,
+            Link::Mongo(_) => bail!(NO_TRANSACTIONS),
         }
     }
     async fn level(&mut self, level: &'static str) -> Result<()> {
         match self {
             // There it counts for the next transaction only.
-            Link::My(_) => Ok(()),
+            Link::My(_) | Link::Mongo(_) => Ok(()),
             Link::Pg(l) => l.level(level).await,
         }
     }
     async fn end(&mut self, rollback: bool) -> Result<(Exec, String)> {
-        each!(self, l => l.end(rollback).await)
+        match self {
+            Link::My(l) => l.end(rollback).await,
+            Link::Pg(l) => l.end(rollback).await,
+            Link::Mongo(_) => bail!(NO_TRANSACTIONS),
+        }
     }
     async fn run(&mut self, j: &Job, cmd: &Cmd, limit: Duration, inside: bool) -> Result<(Exec, String)> {
         match self {
             Link::My(l) => l.run(&j.ctx, cmd, limit, inside).await,
             Link::Pg(l) => l.run(&j.ctx, cmd, j.named, limit, inside).await,
+            Link::Mongo(l) => l.run(cmd, limit).await,
         }
     }
     fn refused(&mut self) -> Vec<(String, String)> {
-        each!(self, l => std::mem::take(&mut l.refused))
+        match self {
+            Link::My(l) => std::mem::take(&mut l.refused),
+            Link::Pg(l) => std::mem::take(&mut l.refused),
+            Link::Mongo(_) => vec![],
+        }
     }
 }
+/// Clients may send the commands of one over different connections, and do several at once over the same.
+const NO_TRANSACTIONS: &str = "transactions of MongoDB are not mirrored, only their queries, each by itself";
+
 /// Isolation level, if the client has chosen one.
 pub type Level = Option<&'static str>;
 
@@ -327,7 +348,7 @@ struct Target {
 
 pub struct Mirror {
     cfg: config::Mirror,
-    postgresql: bool,
+    protocol: Protocol,
     group: String,
     backend: Backend,
     targets: Vec<Target>,
@@ -409,7 +430,7 @@ impl Mirror {
         let (to, jobs) = unbounded_channel();
         let (events, news) = unbounded_channel();
         let m = Arc::new(Mirror {
-            postgresql: all.protocol == Protocol::Postgresql,
+            protocol: all.protocol,
             group: all.cluster.clone(),
             backend,
             targets,
@@ -417,7 +438,7 @@ impl Mirror {
             on: AtomicBool::new(cfg.percent > 0),
             percent: AtomicU32::new(cfg.percent),
             misses: AtomicBool::new(cfg.queries == MirrorQueries::Misses),
-            transactions: AtomicBool::new(cfg.transactions),
+            transactions: AtomicBool::new(cfg.transactions && all.protocol != Protocol::Mongodb),
             off: watch::Sender::new(()),
             turn: AtomicU32::new(0),
             bytes: Default::default(),
@@ -464,6 +485,7 @@ impl Mirror {
             self.misses.store(q == MirrorQueries::Misses, Relaxed);
         }
         if let Some(t) = c.transactions {
+            anyhow::ensure!(!t || self.protocol != Protocol::Mongodb, NO_TRANSACTIONS);
             self.transactions.store(t, Relaxed);
         }
         if let Some(on) = c.on {
@@ -581,8 +603,15 @@ impl Mirror {
         p.max_us = p.max_us.max(us);
         if let Some((code, message)) = error {
             p.failed += 1;
-            let example = String::from_utf8_lossy(&a.example[..a.example.len().min(4096)]).into_owned();
-            let code = if self.postgresql && code > 0 { json!(pgsql::exchange::code(code)) } else { json!(code) };
+            let example = match self.protocol {
+                Protocol::Mongodb => mongo::bson::show(a.example, 4096),
+                _ => String::from_utf8_lossy(&a.example[..a.example.len().min(4096)]).into_owned(),
+            };
+            let code = if self.protocol == Protocol::Postgresql && code > 0 {
+                json!(pgsql::exchange::code(code))
+            } else {
+                json!(code)
+            };
             p.last = Some(Failure { code, message, example, database: a.db.into(), at: now_ms() });
         }
     }
@@ -592,9 +621,10 @@ impl Mirror {
         let t = &self.targets[server];
         let go = async {
             let (b, user, pw) = (&self.backend, &self.cfg.user, &self.cfg.password);
-            let mut l = match self.postgresql {
-                false => Link::My(mysql::mirror::Link::open(b, &t.server, user, pw, c.caps).await?),
-                true => Link::Pg(pgsql::mirror::Link::open(b, &t.server, user, pw, &c.db).await?),
+            let mut l = match self.protocol {
+                Protocol::Mysql => Link::My(mysql::mirror::Link::open(b, &t.server, user, pw, c.caps).await?),
+                Protocol::Postgresql => Link::Pg(pgsql::mirror::Link::open(b, &t.server, user, pw, &c.db).await?),
+                Protocol::Mongodb => Link::Mongo(mongo::mirror::Link::open(b, &t.server, user, pw).await?),
             };
             let real = self.real.upgrade().and_then(|r| r.servers.now().primary.clone());
             let id = real.and_then(|p| p.seen.load().facts.as_ref().map(|f| f.id.clone())).filter(|i| !i.is_empty());
@@ -740,7 +770,14 @@ impl Mirror {
             Err(_) => (waited, Some((0, "no answer within mirror.timeout".into())), Ran::Lost),
             Ok(Err(e)) => (
                 waited,
-                Some((if self.postgresql { pgsql::exchange::number("08006") } else { 2013 }, format!("{e:#}"))),
+                Some((
+                    match self.protocol {
+                        Protocol::Mysql => 2013,
+                        Protocol::Postgresql => pgsql::exchange::number("08006"),
+                        Protocol::Mongodb => 6,
+                    },
+                    format!("{e:#}"),
+                )),
                 Ran::Lost,
             ),
             Ok(Ok((x, message))) => match x.error {

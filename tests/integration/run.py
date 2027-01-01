@@ -2143,6 +2143,79 @@ def follow_changes(P, n):
     return f"{P.totals()['changed']} results given up"
 
 
+def rows_by_key(P, prefix, all=True):
+    """A change of one row ends only results about this row, whatever the key looks like; others know nothing of it."""
+    working(P); r, c = direct(db=DB), P.connect(); n = iter(range(1000)); counts = [0, 0]
+    def ask(t, cond): return f"/* sqlcache: ttl=5m, prefetch=off */ select count(*), max(v), uuid() from {t} where {cond}"
+    def last(s, f=q): return f(c, s)[0][-1]
+    def go(t, what, change, ends, stays, f=q, again=5):
+        """Changes of definitions by others make everything end, and the keys are looked up again after that: try again."""
+        for i in range(again):
+            for s in ends + stays: until(lambda: last(s, f) == last(s, f), f"{what}: not cached: {s}", 5)
+            time.sleep(0.05); old = {s: last(s, f) for s in ends + stays}; change(next(n))
+            for s in ends: until(lambda: last(s, f) != old[s], f"{what}: still the old result: {s}", 4)
+            time.sleep(0.1); lost = [s for s in stays if last(s, f) != old[s]]; counts[0] += len(stays) - len(lost); counts[1] += 1
+            if not lost: return
+            time.sleep(0.2)
+        raise AssertionError(f"{t}, {what}: ended too: {lost}")
+    def up(t, key): return lambda i: q(r, f"update {t} set v={i} where {key}")
+    # (Name, columns and key, what is before the value in INSERT; two keys as conditions; the first one in other forms)
+    wide = ("j json, d decimal(20,7), e enum('x','y'), s set('a','b'), b bit(11), dt datetime(5), ts timestamp(3) null, ti time(1), da date, ye year, fl float, du double, tx text, bl mediumblob, "
+            "vs varchar(20), vl varchar(900), ch char(90) character set utf8mb4, bi binary(7), g geometry, nu int, ")
+    vals = ("'{\"a\": [1, 2]}', -1234567.1234567, 'y', 'a,b', b'10101010101', '2026-01-02 03:04:05.678', '2026-01-02 03:04:05.678', '-11:12:13.4', '2026-01-02', 2026, 1.5, 2.5, 'text', "
+            "repeat('b', 300), 'v', repeat('l', 400), 'char', 'bin', st_geomfromtext('point(1 2)'), null, ")
+    for name, cols, pre, a, b, forms in (
+        ("int", "id int primary key", "", "5", "-6", ["id='5'", "(id = 5) and v >= 0", "id in (5, 99)", "5=id and (v=-1 or v>=0)"]),
+        ("big", "id bigint unsigned primary key", "", "18446744073709551615", "9223372036854775808", []),
+        ("text", "id varchar(50) primary key", "", "'Abc'", "'other'", ["id='aBC'", "id='abc  '"]),
+        ("char", "id char(30) character set latin1 primary key", "", "'Abc'", "'other'", []),
+        ("bin", "id binary(16) primary key", "", "0x0A0000000000000000000000000000FF", "x'0A00000000000000000000000000FF00'", []),
+        ("two", "x int, id mediumint, primary key (id, x)", "3, ", "5", "-7", ["id=5 and x=3", "x in (3,4) and id in (5)"]),
+        ("wide", wide + "id smallint primary key", vals, "5", "-7", []),
+    )[:None if all else 1]:
+        t = f"{prefix}{name}"; q(r, f"create table {t} ({cols}, v int)"); q(r, f"insert into {t} values ({pre}{a}, 0), ({pre}{b}, 0)")
+        time.sleep(0.5); up(t, f"id={a}")(1000); time.sleep(0.5)
+        both, whole = [ask(t, x) for x in [f"id={a}"] + forms], ask(t, "v>=0")
+        go(t, "update", up(t, f"id={a}"), both + [whole], [ask(t, f"id={b}")]); go(t, "update", up(t, f"id={b}"), [ask(t, f"id={b}"), whole], both)
+        go(t, "delete", lambda i: q(r, f"delete from {t} where id={b}"), [ask(t, f"id={b}")], both, again=1)
+        go(t, "insert", lambda i: q(r, f"insert into {t} values ({pre}{b}, 0)"), [ask(t, f"id={b}")], both, again=1)
+    if not all: return f"{counts[0]} results kept in {counts[1]} changes"
+    t = prefix + "int"; f, g, h = (ask(t, f"id={i}") for i in (5, 77, -6))
+    def move(i): q(r, f"update {t} set id = {'77 where id = 5' if i % 2 == at % 2 else '5 where id = 77'}")
+    at = next(n) + 1; go(t, "another key", move, [f, g], [h]); q(r, f"update {t} set id=5 where id=77")
+    go(t, "two rows in a transaction", lambda i: (q(r, "begin"), q(r, f"update {t} set v={i} where id=5"), q(r, f"insert into {t} values ({i + 100}, 1)"), q(r, "commit")), [f], [h, g])
+    q(r, "set binlog_row_image=minimal"); go(t, "minimal", up(t, "id=5"), [f], [h]); at = next(n) + 1; go(t, "another key, minimal", move, [f, g], [h]); q(r, "set binlog_row_image=full"); q(r, f"update {t} set id=5 where id=77")
+    if not MARIADB: q(r, "set session binlog_transaction_compression=on"); go(t, "compressed", up(t, "id=5"), [f], [h]); q(r, "set session binlog_transaction_compression=off")
+    # Many rows: all may have changed.
+    q(r, f"insert into {t} select 1000 + a.x * 100 + b.x * 10 + c.x, 0 from " + ", ".join(f"(select 0 x {' '.join(f'union all select {i}' for i in range(1, 10))}) {k}" for k in "abc"))
+    go(t, "many", lambda i: q(r, f"update {t} set v={i} where id >= 1000"), [h, ask(t, "id=1500")], [])
+    # Foreign keys: the log does not have the rows of the other table.
+    ch = prefix + "child"; q(r, f"create table {ch} (id int primary key, p int, v int, foreign key (p) references {t} (id) on delete cascade)"); q(r, f"insert into {ch} values (1, 77, 0), (2, 5, 0)"  if q(r, f"select 1 from {t} where id=77") else f"insert into {ch} values (1, -6, 0), (2, 5, 0)")
+    time.sleep(0.5); up(ch, "id=2")(1); time.sleep(0.5); go(ch, "child", up(ch, "id=2"), [ask(ch, "id=2")], [ask(ch, "id=1")])
+    go(ch, "cascade", lambda i: q(r, f"delete from {t} where id in (77, -6)"), [ask(ch, "id=1")], [], again=1)
+    # Another key: what was known before does not count any more.
+    k = prefix + "other"; q(r, f"create table {k} (id int primary key, b int not null, v int)"); q(r, f"insert into {k} values (1, 11, 0), (2, 12, 0)"); time.sleep(0.5); up(k, "id=1")(1); time.sleep(0.5)
+    go(k, "before", up(k, "id=1"), [ask(k, "id=1"), ask(k, "b=11"), ask(k, "b=12")], [ask(k, "id=2")]); q(r, f"alter table {k} drop primary key, add primary key (b)")
+    up(k, "b=11")(2); time.sleep(0.5); go(k, "after", up(k, "b=11"), [ask(k, "id=1"), ask(k, "id=2"), ask(k, "b=11")], [ask(k, "b=12")])
+    # Prepared statements.
+    pc = P.connector(); p = pc.cursor(prepared=True)
+    def run(_, s): p.execute(s[0], s[1:]); return p.fetchall()
+    for t, a, b in ((prefix + "int", 5, 1500), (prefix + "text", "abc", "other"), (prefix + "bin", bytes.fromhex("0A0000000000000000000000000000FF"), bytes.fromhex("0A00000000000000000000000000FF00"))):
+        up(t, "id=" + (str(a) if isinstance(a, int) else f"'{a}'" if isinstance(a, str) else "0x" + a.hex()))(1); s = ask(t, "v >= %s and id = %s"); key = str(a) if isinstance(a, int) else f"'{a}'" if isinstance(a, str) else "0x" + a.hex()
+        time.sleep(0.3); go(t, "prepared", up(t, f"id={key}"), [(s, 0, a)], [(s, 0, b)], run)
+    return f"{counts[0]} results kept in {counts[1]} changes"
+
+
+@test("inv")
+def rows_by_key_local(P):
+    return rows_by_key(P, "kl_")
+
+
+@test("inv1", "inv2")
+def rows_by_key_shared(A, B):
+    return rows_by_key(A, "ks_", False) + "; the other: " + rows_by_key(B, "kt_", False)
+
+
 @test("inv")
 def changes_with_local_cache(P):
     return follow_changes(P, "il_")
@@ -3029,7 +3102,8 @@ def mirror_several_nodes():
         assert sum(x) > n * 0.9 and max(x) < (1.3 if n > 500 else 2) * min(x), (n, clients, trx, x)
     eq([s["connections"] for s in mirrored(P)["servers"]], [4, 4, 4])
     Rs[1].away(); load(240, 24); x = load(960, 24); out.append(x); eq(x[1], 0); assert sum(x) > 900 and max(x) < 1.3 * min(x[0], x[2]), x
-    c = [s["connections"] for s in mirrored(P)["servers"]]; assert c[1] == 0 and c[0] > 4 and c[2] > 4, c
+    def taken(): load(240, 24); c = [s["connections"] for s in mirrored(P)["servers"]]; return c[1] == 0 and c[0] > 4 and c[2] > 4
+    until(taken, "the connections of the one that is away")
     Rs[1].listen()
     def back(): load(48, 24); return [s["connections"] for s in mirrored(P)["servers"]] == [4, 4, 4]
     until(back, "its share again", 40); x = load(960, 24); out.append(x); assert max(x) < 1.3 * min(x), x
@@ -3081,8 +3155,11 @@ def main():
 
     # Tests that measure time run by themselves; the rest use separate tables and users, so they can overlap.
     timed = [t for t in todo if re.search("prefetch|coalesc|crash|stalled|not_cacheable", t[0].__name__)]
+    # These need tables whose definitions stay as they are.
+    still = [t for t in todo if "by_key" in t[0].__name__]
+    list(map(go, still))
     with cf.ThreadPoolExecutor(6) as ex:
-        list(ex.map(go, [t for t in todo if t not in timed]))
+        list(ex.map(go, [t for t in todo if t not in timed + still]))
     with cf.ThreadPoolExecutor(2) as ex:
         list(ex.map(go, timed))
     for p in procs.values():

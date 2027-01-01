@@ -123,6 +123,42 @@ impl<'a> Elem<'a> {
     }
 }
 
+/// As text, for people. Not more than about `max` characters.
+pub fn show(doc: &[u8], max: usize) -> String {
+    fn put(out: &mut String, doc: &[u8], array: bool, max: usize, depth: u8) {
+        out.push(if array { '[' } else { '{' });
+        for (i, e) in elems(doc).enumerate() {
+            if out.len() > max || depth > 50 {
+                out.push_str(" ...");
+                break;
+            }
+            out.push_str(if i > 0 { ", " } else { "" });
+            if !array {
+                out.push_str(&format!("{}: ", String::from_utf8_lossy(e.key)));
+            }
+            let hex = |b: &[u8]| b.iter().take(100).map(|b| format!("{b:02x}")).collect::<String>();
+            match e.t {
+                DOC | ARRAY => put(out, e.val, e.t == ARRAY, max, depth + 1),
+                STRING => {
+                    let s = String::from_utf8_lossy(&e.val[4..e.val.len() - 1]);
+                    out.push_str(&format!("{:?}", s.chars().take(max).collect::<String>()));
+                }
+                DOUBLE => out.push_str(&format!("{:?}", f64::from_le_bytes(e.val.try_into().unwrap()))),
+                INT32 | INT64 => out.push_str(&e.int().unwrap_or(0).to_string()),
+                BOOL => out.push_str(if e.yes() { "true" } else { "false" }),
+                10 => out.push_str("null"),
+                7 => out.push_str(&format!("ObjectId(\"{}\")", hex(e.val))),
+                9 => out.push_str(&format!("new Date({})", i64::from_le_bytes(e.val.try_into().unwrap()))),
+                t => out.push_str(&format!("<type {t}: {}>", hex(e.val))),
+            }
+        }
+        out.push(if array { ']' } else { '}' });
+    }
+    let mut out = String::new();
+    put(&mut out, doc, false, max, 0);
+    out
+}
+
 pub struct Build(Vec<u8>);
 impl Default for Build {
     fn default() -> Self {

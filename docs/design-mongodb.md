@@ -1,6 +1,6 @@
 # MongoDB: design
 
-> **January 2027, being built.** Steps 1 to 5 [below](#order-of-work) work ([how to use it](mongodb.md)) and have tests with a single server, a replica set and a sharded cluster; the others do not exist yet. What was measured is marked as such: MongoDB 8.3.18 on one machine. Written with an AI assistant; it may
+> **January 2027, being built.** Steps 1 to 6 [below](#order-of-work) work ([how to use it](mongodb.md)) and have tests with a single server, a replica set and a sharded cluster; step 7 is under way. What was measured is marked as such: MongoDB 8.3.18 on one machine. Written with an AI assistant; it may
 > contain mistakes.
 
 The aim is the same as for [MySQL](design.md) and [PostgreSQL](postgresql.md): a transparent proxy that does not change what an application sees, knows no passwords, caches only what it has been told to, and ends results when their data
@@ -16,7 +16,7 @@ From their documentation, January 2027. We have not tested any of these products
 |---|---|---|
 | MongoDB itself | "[does not cache the query results](https://www.mongodb.com/docs/manual/faq/fundamentals/)", only data blocks and query plans | |
 | [client-query-cache](https://github.com/alessio-locatelli/client-query-cache) | library for PyMongo; **ends results with change streams**, also for changes made elsewhere | Python only, in the process or shared on one machine; no TTL; no cache in sessions; a write ends all results of its collection, except for documents found by `_id` or a unique key |
-| [BSONic](https://github.com/7erry/BSONic) | the only caching proxy that we found; first release December 2026 | `find` only, until a write through the proxy; changes made elsewhere are not seen; no `aggregate` or `getMore` |
+| [BSONic](https://github.com/7erry/BSONic) | the only other caching proxy that we found, together with a server that speaks the protocol of Redis; 0.6.3, December 2026 | `find` only, without a TTL, until a write to the collection through the proxy; changes made elsewhere are not seen; one account for all clients, which is in its configuration; `aggregate` is not in the list of commands, and `getMore` is not implemented: a result comes in one piece |
 | For Mongoose: [speedgoose](https://github.com/arqo123/speedgoose), [ts-cache-mongoose](https://github.com/ilovepixelart/ts-cache-mongoose), [cachegoose](https://github.com/boblauer/cachegoose) | cache in Redis or in the process, with a TTL | one language and a change of the source |
 | [redis-oplog](https://github.com/cult-of-coders/redis-oplog) for Meteor | sends the writes of the application through Redis to those who watch a query | Meteor only; writes made elsewhere need extra code |
 
