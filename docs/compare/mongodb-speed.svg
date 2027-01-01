@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 372" width="720" height="372" role="img" aria-label="32 clients: requests per second; 32 clients: median; 32 clients: slowest 1%"><style>
+text{font:13px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.t{font-weight:600;font-size:14px;fill:#0b0b0b}.v{fill:#0b0b0b}
+.s{fill:#fcfcfb}.b{fill:#2a78d6}.a{stroke:#c3c2b7}.l{stroke:#0b0b0b;stroke-dasharray:3 3}
+@media (prefers-color-scheme:dark){text{fill:#c3c2b7}.t,.v{fill:#fff}.s{fill:#1a1a19}.b{fill:#3987e5}.a{stroke:#4a4a47}.l{stroke:#fff}}
+</style><rect class="s" width="100%" height="100%" rx="6"/><text class="t" x="16" y="30">32 clients: requests per second</text>
+<text x="92" y="58" text-anchor="end">without</text>
+<path class="b" d="M100 45h344.0q4 0 4 4v10q0 4 -4 4h-344.0z"/>
+<text class="v" x="455.0" y="58">30,900</text>
+<text x="92" y="84" text-anchor="end">FunCache</text>
+<path class="b" d="M100 71h496.0q4 0 4 4v10q0 4 -4 4h-496.0z"/>
+<text class="v" x="607.0" y="84">44,400</text>
+<text x="92" y="110" text-anchor="end">BSONic</text>
+<path class="b" d="M100 97h446.2q4 0 4 4v10q0 4 -4 4h-446.2z"/>
+<text class="v" x="557.2" y="110">39,900</text>
+<line class="a" x1="100" x2="100" y1="42" y2="120"/>
+<text class="t" x="16" y="150">32 clients: median</text>
+<text x="92" y="178" text-anchor="end">without</text>
+<path class="b" d="M100 165h496.0q4 0 4 4v10q0 4 -4 4h-496.0z"/>
+<text class="v" x="607.0" y="178">550 µs</text>
+<text x="92" y="204" text-anchor="end">FunCache</text>
+<path class="b" d="M100 191h391.5q4 0 4 4v10q0 4 -4 4h-391.5z"/>
+<text class="v" x="502.5" y="204">435 µs</text>
+<text x="92" y="230" text-anchor="end">BSONic</text>
+<path class="b" d="M100 217h314.2q4 0 4 4v10q0 4 -4 4h-314.2z"/>
+<text class="v" x="425.2" y="230">350 µs</text>
+<line class="a" x1="100" x2="100" y1="162" y2="240"/>
+<text class="t" x="16" y="270">32 clients: slowest 1%</text>
+<text x="92" y="298" text-anchor="end">without</text>
+<path class="b" d="M100 285h496.0q4 0 4 4v10q0 4 -4 4h-496.0z"/>
+<text class="v" x="607.0" y="298">7,600 µs</text>
+<text x="92" y="324" text-anchor="end">FunCache</text>
+<path class="b" d="M100 311h340.5q4 0 4 4v10q0 4 -4 4h-340.5z"/>
+<text class="v" x="451.5" y="324">5,230 µs</text>
+<text x="92" y="350" text-anchor="end">BSONic</text>
+<path class="b" d="M100 337h461.5q4 0 4 4v10q0 4 -4 4h-461.5z"/>
+<text class="v" x="572.5" y="350">7,070 µs</text>
+<line class="a" x1="100" x2="100" y1="282" y2="360"/></svg>

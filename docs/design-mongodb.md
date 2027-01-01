@@ -1,6 +1,6 @@
 # MongoDB: design
 
-> **January 2027, being built.** Steps 1 to 6 [below](#order-of-work) work ([how to use it](mongodb.md)) and have tests with a single server, a replica set and a sharded cluster; step 7 is under way. What was measured is marked as such: MongoDB 8.3.18 on one machine. Written with an AI assistant; it may
+> **January 2027.** Steps 1 to 6 [below](#order-of-work) work ([how to use it](mongodb.md)) and have tests with a single server, a replica set and a sharded cluster; step 7 is under way. The tests also run with MongoDB 7.0 and Percona Server for MongoDB 8.0. What was measured is marked as such: MongoDB 8.3.18 on one machine. Written with an AI assistant; it may
 > contain mistakes.
 
 The aim is the same as for [MySQL](design.md) and [PostgreSQL](postgresql.md): a transparent proxy that does not change what an application sees, knows no passwords, caches only what it has been told to, and ends results when their data
@@ -8,7 +8,7 @@ changes. In front of a single server, a replica set, or a sharded cluster.
 
 ## What exists
 
-From their documentation, January 2027. We have not tested any of these products.
+From their documentation, January 2027. Of these products we have tested only BSONic: [comparison](compare/mongodb.md).
 
 **Caches**
 

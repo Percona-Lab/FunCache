@@ -1,0 +1,5 @@
+.md-grid { max-width: 76rem; }
+.md-typeset table:not([class]) { font-size: .68rem; }
+.md-typeset table:not([class]) th { min-width: 4rem; }
+.md-typeset img.chart { width: 100%; max-width: 46rem; }
+.md-typeset table thead:not(:has(th:not(:empty))) { display: none; }

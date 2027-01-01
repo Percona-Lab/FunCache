@@ -20,9 +20,9 @@ An assistant that is connected to FunCache reads the notes up to the version of 
 
 A new version of FunCache ends the connections of the proxy that it replaces, and its local results are gone. So replace proxies one after another, at a time when the database can take the additional queries.
 
-## 27.1.1 (not released yet)
+## 27.1.1 (2027-01-01)
 
-The first release with a number. FunCache is experimental: do not put it in front of a production database yet.
+The first release with a number, and with programs to [download](https://github.com/Percona-Lab/FunCache/releases). FunCache is experimental: do not put it in front of a production database yet.
 
 ### Before you upgrade
 
@@ -45,12 +45,14 @@ Everything, as this is the first release. In short:
   `funcache set query ID --blocked true`, `--database-running 2`, `--database-timeout 10m`. Nothing is limited by default: [query rules](query-rules.md).
 * **Results that end when their data changes:** `[invalidation]`, off by default: [following changes](invalidation.md).
 * **Queries by primary key stay when other rows change:** with `[invalidation]` and the log, `WHERE id = 5` ends only with row 5, in MySQL, MariaDB and PostgreSQL. Nothing to switch on; what is cached stays your choice, and a change still takes a moment to arrive: [queries for single rows](invalidation.md#queries-for-single-rows).
-* **MongoDB, a first part:** `protocol = "mongodb"` caches `find`, `aggregate`, `count` and `distinct`, by comment or rule. With `[invalidation]`, results end when their data changes, also in sharded clusters, and those for one `_id` only when that document does. Failover and a port for reading from secondaries need no account. [How to, and what is missing](mongodb.md).
+* **MongoDB**, experimental, tested with MongoDB 7.0 and 8.3 and Percona Server for MongoDB 8.0: `protocol = "mongodb"` caches `find`, `aggregate`, `count` and `distinct`, by comment or rule. With `[invalidation]`, results end when their data changes, also in sharded clusters, and those for one `_id` only when that document does. Failover and a port for reading from secondaries need no account. [How to, and what is missing](mongodb.md).
 * **Several servers:** failover, reading from replicas, limits for groups and users: [server groups](server-groups.md).
 * **Shared results** on [cache nodes](shared-cache.md).
 * **Copies of the real load** for another server, of MySQL, MariaDB, PostgreSQL or MongoDB: `[mirror]`, off by default: [mirroring](mirroring.md).
 * **PostgreSQL**, experimental: `protocol = "postgresql"`: [what works](postgresql.md).
 * **To see whether it helps:** `funcache report`, [metrics and a dashboard](monitoring.md), an [MCP server and skills](mcp.md).
+* **Versions:** `funcache --version`, `funcache status` and the metrics tell the release and the hash of its source: [versions](../README.md#versions).
+* **[Comparisons](compare/index.md)** with other caching proxies for MySQL, PostgreSQL and MongoDB, and a [website](https://percona-lab.github.io/FunCache/).
 
 ### Changed
 

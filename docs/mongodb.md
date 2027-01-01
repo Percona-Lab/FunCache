@@ -1,6 +1,6 @@
 # MongoDB
 
-> **Experimental, a first part.** Tested with MongoDB 8.3.18 and the drivers for Python, Node.js, Java and Go. [What is missing](#what-is-missing). Why it is built this way: [design](design-mongodb.md). Written with an AI assistant; it may contain mistakes.
+> **Experimental.** Tested with MongoDB 7.0 and 8.3 and Percona Server for MongoDB 8.0, each as a single server, a replica set and a sharded cluster, and with the drivers for Python, Node.js, Java and Go. [What is missing](#what-is-missing). Why it is built this way: [design](design-mongodb.md). [Beside another caching proxy](compare/mongodb.md). Written with an AI assistant; it may contain mistakes.
 
 FunCache can be in front of a single server, a replica set, or a sharded cluster, and keeps results of `find`, `aggregate`, `count` and `distinct`.
 
@@ -139,4 +139,3 @@ Always all of them, whatever the TTL. A driver may send the next command over an
 
 - Results that `mongos` has read from secondaries, while changes are followed.
 - Limits per user from `users` in the configuration, X.509 certificates of clients, and compression between client and proxy.
-- Tests with other versions, and Percona Server for MongoDB.

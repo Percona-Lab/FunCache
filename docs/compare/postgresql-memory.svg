@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-label="Cache limit 64 MB, sizes change all the time: memory of the process; Cache limit 1 GB, the same"><style>
+text{font:13px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.t{font-weight:600;font-size:14px;fill:#0b0b0b}.v{fill:#0b0b0b}
+.s{fill:#fcfcfb}.b{fill:#2a78d6}.a{stroke:#c3c2b7}.l{stroke:#0b0b0b;stroke-dasharray:3 3}
+@media (prefers-color-scheme:dark){text{fill:#c3c2b7}.t,.v{fill:#fff}.s{fill:#1a1a19}.b{fill:#3987e5}.a{stroke:#4a4a47}.l{stroke:#fff}}
+</style><rect class="s" width="100%" height="100%" rx="6"/><text class="t" x="16" y="30">Cache limit 64 MB, sizes change all the time: memory of the process</text>
+<text x="92" y="58" text-anchor="end">FunCache</text>
+<path class="b" d="M100 45h94.0q4 0 4 4v10q0 4 -4 4h-94.0z"/>
+<text class="v" x="205.0" y="58">83 MB</text>
+<text x="92" y="84" text-anchor="end">ProxySQL</text>
+<path class="b" d="M100 71h496.0q4 0 4 4v10q0 4 -4 4h-496.0z"/>
+<text class="v" x="607.0" y="84">423 MB</text>
+<text x="92" y="110" text-anchor="end">Pgpool-II</text>
+<path class="b" d="M100 97h233.8q4 0 4 4v10q0 4 -4 4h-233.8z"/>
+<text class="v" x="344.8" y="110">201 MB</text>
+<text x="92" y="136" text-anchor="end">ReadySet</text>
+<path class="b" d="M100 123h169.0q4 0 4 4v10q0 4 -4 4h-169.0z"/>
+<text class="v" x="280.0" y="136">146 MB</text>
+<line class="a" x1="100" x2="100" y1="42" y2="146"/>
+<line class="l" x1="175.6" x2="175.6" y1="42" y2="146"/>
+<text x="175.6" y="160" text-anchor="middle">limit</text>
+<text class="t" x="16" y="194">Cache limit 1 GB, the same</text>
+<text x="92" y="222" text-anchor="end">FunCache</text>
+<path class="b" d="M100 209h279.4q4 0 4 4v10q0 4 -4 4h-279.4z"/>
+<text class="v" x="390.4" y="222">1,060 MB</text>
+<text x="92" y="248" text-anchor="end">ProxySQL</text>
+<path class="b" d="M100 235h164.6q4 0 4 4v10q0 4 -4 4h-164.6z"/>
+<text class="v" x="275.6" y="248">631 MB</text>
+<text x="92" y="274" text-anchor="end">Pgpool-II</text>
+<path class="b" d="M100 261h328.3q4 0 4 4v10q0 4 -4 4h-328.3z"/>
+<text class="v" x="439.3" y="274">1,240 MB</text>
+<text x="92" y="300" text-anchor="end">ReadySet</text>
+<path class="b" d="M100 287h496.0q4 0 4 4v10q0 4 -4 4h-496.0z"/>
+<text class="v" x="607.0" y="300">1,870 MB</text>
+<line class="a" x1="100" x2="100" y1="206" y2="310"/>
+<line class="l" x1="373.6" x2="373.6" y1="206" y2="310"/>
+<text x="373.6" y="324" text-anchor="middle">limit</text></svg>

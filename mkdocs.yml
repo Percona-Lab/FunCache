@@ -1,0 +1,61 @@
+# The website https://percona-lab.github.io/FunCache/, made from docs/ by .github/workflows/pages.yml.
+#   pip install -r site/requirements.txt && mkdocs serve
+site_name: FunCache
+site_description: Caching proxy for MySQL, MariaDB, PostgreSQL and MongoDB
+site_url: https://percona-lab.github.io/FunCache/
+repo_url: https://github.com/Percona-Lab/FunCache
+repo_name: Percona-Lab/FunCache
+edit_uri: edit/main/docs/
+copyright: Made with an AI assistant and checked in part by hand. It may contain mistakes; corrections are welcome as issues.
+theme:
+  name: material
+  font: false
+  icon:
+    logo: material/database-clock
+  features: [navigation.tabs, navigation.top, navigation.indexes, content.code.copy, search.highlight, toc.follow]
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      toggle: {icon: material/weather-night, name: Dark}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      toggle: {icon: material/weather-sunny, name: Light}
+extra_css: [assets/site.css]
+plugins: [search]
+hooks: [site/hooks.py]
+markdown_extensions:
+  - tables
+  - attr_list
+  - md_in_html
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc: {permalink: true}
+validation:
+  links: {anchors: warn, unrecognized_links: warn}
+nav:
+  - Home: index.md
+  - Comparison:
+      - compare/index.md
+      - MySQL and MariaDB: compare/mysql.md
+      - PostgreSQL: compare/postgresql.md
+      - MongoDB: compare/mongodb.md
+      - Time added to a query: latency.md
+  - Use it:
+      - PostgreSQL: postgresql.md
+      - MongoDB: mongodb.md
+      - Following changes: invalidation.md
+      - Rules for queries: query-rules.md
+      - Several servers, groups and limits: server-groups.md
+      - Mirroring: mirroring.md
+  - Run it:
+      - Deployment: deployment.md
+      - Shared cache: shared-cache.md
+      - Monitoring: monitoring.md
+      - MCP server and skills: mcp.md
+      - Many connections: connections.md
+  - Design:
+      - Design: design.md
+      - MongoDB: design-mongodb.md
+  - Releases: releases.md

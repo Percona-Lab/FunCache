@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-label="Cache limit 64 MB, sizes change all the time: memory of the process; Cache limit 1 GB, the same"><style>
+text{font:13px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.t{font-weight:600;font-size:14px;fill:#0b0b0b}.v{fill:#0b0b0b}
+.s{fill:#fcfcfb}.b{fill:#2a78d6}.a{stroke:#c3c2b7}.l{stroke:#0b0b0b;stroke-dasharray:3 3}
+@media (prefers-color-scheme:dark){text{fill:#c3c2b7}.t,.v{fill:#fff}.s{fill:#1a1a19}.b{fill:#3987e5}.a{stroke:#4a4a47}.l{stroke:#fff}}
+</style><rect class="s" width="100%" height="100%" rx="6"/><text class="t" x="16" y="30">Cache limit 64 MB, sizes change all the time: memory of the process</text>
+<text x="92" y="58" text-anchor="end">FunCache</text>
+<path class="b" d="M100 45h87.6q4 0 4 4v10q0 4 -4 4h-87.6z"/>
+<text class="v" x="198.6" y="58">81 MB</text>
+<text x="92" y="84" text-anchor="end">ProxySQL</text>
+<path class="b" d="M100 71h496.0q4 0 4 4v10q0 4 -4 4h-496.0z"/>
+<text class="v" x="607.0" y="84">444 MB</text>
+<text x="92" y="110" text-anchor="end">MaxScale</text>
+<path class="b" d="M100 97h104.7q4 0 4 4v10q0 4 -4 4h-104.7z"/>
+<text class="v" x="215.7" y="110">96 MB</text>
+<text x="92" y="136" text-anchor="end">ReadySet</text>
+<path class="b" d="M100 123h136.3q4 0 4 4v10q0 4 -4 4h-136.3z"/>
+<text class="v" x="247.3" y="136">125 MB</text>
+<line class="a" x1="100" x2="100" y1="42" y2="146"/>
+<line class="l" x1="172.1" x2="172.1" y1="42" y2="146"/>
+<text x="172.1" y="160" text-anchor="middle">limit</text>
+<text class="t" x="16" y="194">Cache limit 1 GB, the same</text>
+<text x="92" y="222" text-anchor="end">FunCache</text>
+<path class="b" d="M100 209h381.0q4 0 4 4v10q0 4 -4 4h-381.0z"/>
+<text class="v" x="492.0" y="222">1,060 MB</text>
+<text x="92" y="248" text-anchor="end">ProxySQL</text>
+<path class="b" d="M100 235h221.0q4 0 4 4v10q0 4 -4 4h-221.0z"/>
+<text class="v" x="332.0" y="248">619 MB</text>
+<text x="92" y="274" text-anchor="end">MaxScale</text>
+<path class="b" d="M100 261h441.9q4 0 4 4v10q0 4 -4 4h-441.9z"/>
+<text class="v" x="552.9" y="274">1,230 MB</text>
+<text x="92" y="300" text-anchor="end">ReadySet</text>
+<path class="b" d="M100 287h496.0q4 0 4 4v10q0 4 -4 4h-496.0z"/>
+<text class="v" x="607.0" y="300">1,380 MB</text>
+<line class="a" x1="100" x2="100" y1="206" y2="310"/>
+<line class="l" x1="472.2" x2="472.2" y1="206" y2="310"/>
+<text x="472.2" y="324" text-anchor="middle">limit</text></svg>

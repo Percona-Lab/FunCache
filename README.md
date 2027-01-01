@@ -1,11 +1,13 @@
 # FunCache
 
-A caching proxy for MySQL and MariaDB, written in Rust. Applications connect to it as if it were the server.
-[PostgreSQL](docs/postgresql.md) is experimental: caching, following changes, replicas and failover work, and are tested with versions 14 and 18.
+A caching proxy for MySQL, MariaDB, PostgreSQL and MongoDB, written in Rust. Applications connect to it as if it were the server.
+
+**[Website](https://percona-lab.github.io/FunCache/)** · **[Download](https://github.com/Percona-Lab/FunCache/releases)** · **Compared with other proxies:** [MySQL](docs/compare/mysql.md), [PostgreSQL](docs/compare/postgresql.md), [MongoDB](docs/compare/mongodb.md)
+
 Results are kept in two tiers: local memory for the most requested ones, and [cache nodes](docs/shared-cache.md) for what the
 proxies share. If a node is lost, only its part of the results is. Rules and the list of nodes are in FoundationDB. One proxy needs neither.
 
-**MongoDB** is being built: caching and [following changes](docs/mongodb.md#following-changes) work in front of a single server, a replica set and a sharded cluster. Failover and reading from secondaries work, too: [MongoDB](docs/mongodb.md).
+This page describes it for MySQL and MariaDB. [PostgreSQL](docs/postgresql.md) and [MongoDB](docs/mongodb.md) have pages of their own; most of this page applies to them as well.
 
 > **Status: early and experimental.** It was designed, written and tested with an AI assistant and has only been
 > spot-checked by a person. It may contain mistakes. Do not put it in front of a production database yet.
@@ -24,7 +26,7 @@ proxies share. If a node is lost, only its part of the results is. Rules and the
   work on the proxy.
 - **Shows whether it helps**: database time saved, response times, what each tier and each refresh contributed, and
   which other queries are worth caching. With Prometheus metrics and a Grafana dashboard.
-- **Follows the primary and reads from replicas** with MySQL and MariaDB replication, Group Replication, Galera and PostgreSQL streaming replication, after
+- **Follows the primary and reads from replicas** with MySQL and MariaDB replication, Group Replication, Galera, PostgreSQL streaming replication and MongoDB replica sets, after
   setting nothing but a monitoring account. The lag of a replica counts as part of a result's age.
 - **Handles bad queries without a change in the application**: block a query pattern, limit how many of it run at once, or give it more or less time than
   others. [Rules for queries](docs/query-rules.md), also for AI assistants.
@@ -42,16 +44,21 @@ proxies share. If a node is lost, only its part of the results is. Rules and the
 
 ## Quick start
 
-Building needs Rust 1.89, a C compiler, libclang, and the
-[FoundationDB client library](https://github.com/apple/foundationdb/releases) 7.4. Without FoundationDB:
-`cargo build --release --no-default-features`.
+Take the program for your system from the [releases](https://github.com/Percona-Lab/FunCache/releases). It runs on Linux for x86-64 and ARM: RHEL 9, Debian 11, Ubuntu 22.04, Amazon Linux 2023, and later.
 
 ```sh
-cargo build --release
+V=27.1.1
+curl -fL https://github.com/Percona-Lab/FunCache/releases/download/v$V/funcache-$V-linux-$(uname -m).tar.gz | tar xz
+cd funcache-$V-linux-$(uname -m)
 cp funcache.example.toml funcache.toml      # set backend.address
-target/release/funcache serve -c funcache.toml
+./funcache serve -c funcache.toml
 mysql -h 127.0.0.1 -P 3307 -u app -p
 ```
+
+The files ending in `-foundationdb` are for several proxies that share rules and results. They need Ubuntu 22.04, Debian 12 or later, and the
+[FoundationDB client library](https://github.com/apple/foundationdb/releases) 7.4.
+
+**To build it**, you need Rust 1.89 and a C compiler: `cargo build --release --no-default-features`. Without that option, also libclang and the FoundationDB client library.
 
 Nothing is cached until a rule or a comment says so.
 
@@ -281,6 +288,8 @@ tests/frameworks/run.sh python node ruby php go java dotnet
 The [test suites of MySQL and MariaDB](tests/suites/README.md) also run through FunCache, next to a plain server, and every reply is compared.
 
 The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
+
+The [website](https://percona-lab.github.io/FunCache/) is made from `docs/`: `pip install -r site/requirements.txt && mkdocs serve`. [`site/compare.py`](site/compare.py) fills in the tables and charts of the comparison pages.
 
 More: [where to run it](docs/deployment.md), [the shared cache](docs/shared-cache.md), [what it adds to a query](docs/latency.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [release notes](docs/releases.md), [all settings](funcache.example.toml).
 

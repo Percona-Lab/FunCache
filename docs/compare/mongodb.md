@@ -1,0 +1,54 @@
+# MongoDB: FunCache and BSONic
+
+[How these pages were made](index.md#how-to-read-these-pages). FunCache is ours, and experimental.
+
+MongoDB itself "[does not cache the query results](https://www.mongodb.com/docs/manual/faq/fundamentals/)". We found one other proxy that does, [BSONic](https://github.com/7erry/BSONic), also a young project. Libraries for single languages and proxies for other purposes are listed [here](../design-mongodb.md#what-exists).
+
+## Features
+
+Where it says "tested", we tried it with BSONic 0.6.3 and MongoDB 8.3.18; the rest is from its documentation.
+
+| | FunCache 27.1 | BSONic 0.6.3 |
+|---|---|---|
+| **What to cache** | comment in the query, pattern, collection, user | every `find` |
+| **Results end** | after a time, or [when data changes](../mongodb.md#following-changes), from change streams | with a write to the collection through the proxy; no time to live |
+| **Changes made elsewhere** | seen, usually within 25 ms | not seen: the old document was still there 5 s later (tested) |
+| **Queries by `_id`** | end only when their documents change | end with any write to the collection |
+| **Commands that it caches** | `find`, `aggregate`, `count`, `distinct` | `find` |
+| **Other commands** | pass through | only those that it knows. `aggregate`, `count`, `distinct`, `findAndModify`, `createIndexes` and `listCollections` were refused (tested) |
+| **Transactions, sessions** | pass through; a session sees its own writes | not supported |
+| **Large results** | in parts, as MongoDB sends them | in one piece; no `getMore` |
+| **Collation in a query** | respected | ignored: one document instead of two (tested) |
+| **Many clients miss the same result** | one query, the others wait; also across proxies | – |
+| **Refresh before a result expires** | yes, popular ones first | nothing expires |
+| **Several proxies share results** | yes, [cache nodes](../shared-cache.md) | – |
+| **Users** | each logs in to MongoDB; separate results, shared in groups that you define | all clients use the account in the configuration |
+| **Replica sets** | follows the primary; own port for reads from secondaries | – |
+| **Sharded clusters** | yes | – |
+| **Block or limit queries** | yes, [by pattern](../query-rules.md), user, group | – |
+| **Also** | [mirrors](../mirroring.md#mongodb) queries to a second server; MCP server for AI assistants; MySQL, MariaDB and PostgreSQL | a server with the protocol of Redis |
+| **Licence** | Apache 2.0 | Apache 2.0 |
+| **Maturity** | experimental | experimental |
+
+## Performance
+
+Finding one of 50,000 documents by `_id`, all of them cached. Documents of about 1 KB, of different sizes. MongoDB, each proxy, and a client in Go ran in containers on one virtual machine with 8 CPUs; each proxy had 4 of them. Medians of three runs of 5 seconds, January 1, 2027.
+
+<!-- table mongodb -->
+| | without a proxy | FunCache | BSONic |
+|---|--:|--:|--:|
+| 1 client: requests per second | 7,300 | 8,890 | 9,240 |
+| 1 client: median | 122 µs | 99 µs | 98 µs |
+| 1 client: slowest 1% | 368 µs | 339 µs | 311 µs |
+| 32 clients: requests per second | 30,900 | 44,400 | 39,900 |
+| 32 clients: median | 550 µs | 435 µs | 350 µs |
+| 32 clients: slowest 1% | 7,600 µs | 5,230 µs | 7,070 µs |
+| Memory of the proxy with all 50,000 results | | 82 MB | 108 MB |
+<!-- end -->
+
+![32 clients: requests per second, median, slowest 1%](mongodb-speed.svg)
+
+MongoDB is fast at this query when the data is in its memory, so a cache in front of it wins little time. It wins more with queries that take longer, and with a database on another machine. Here the two proxies take the same time for a single client; the rest of the way through the driver costs more
+than the cache. With 32 clients, BSONic has the better median, and FunCache the higher throughput and fewer slow answers.
+
+**Settings:** FunCache with its defaults and the comment `sqlcache: ttl=1h`. BSONic with its defaults, but without saving to disk.

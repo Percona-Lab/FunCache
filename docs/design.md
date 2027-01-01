@@ -2,7 +2,7 @@
 
 ## What we took from other proxies
 
-From their documentation, December 2026. "?" means the documentation does not say.
+From their documentation, December 2026, when we started. "?" means the documentation does not say. A newer and longer comparison, with measurements: [FunCache beside other caching proxies](compare/index.md).
 
 | | ProxySQL | MaxScale 24.02 | ReadySet (shallow) | FunCache |
 |---|---|---|---|---|
