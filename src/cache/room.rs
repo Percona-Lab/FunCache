@@ -214,6 +214,16 @@ impl<V: Keyed> Shard<V> {
     }
 }
 
+/// Into how many parts to divide the memory: a power of two. Each must have room for several of the largest results.
+///
+/// At least as many as the CPUs need to stay out of each other's way. More in a large cache: the lists of a part are
+/// copied when they grow, and whoever needs this part waits meanwhile. With 32 to 64 MB for each, that is short.
+pub fn parts(size: u64, max_result: u64, per_cpu: u64) -> u32 {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+    let most = (per_cpu * cpus).max(size >> 25).min(1 << 16);
+    1 << (size / (4 * max_result.max(1))).clamp(1, most).ilog2()
+}
+
 pub struct Room<V> {
     shards: Box<[RwLock<Shard<V>>]>,
 }
@@ -239,8 +249,11 @@ impl<V: Keyed> Room<V> {
         };
         Room { shards: (0..n).map(|_| RwLock::new(shard())).collect() }
     }
+    fn number(&self, hash: u64) -> usize {
+        (hash >> 40) as usize & (self.shards.len() - 1)
+    }
     fn shard(&self, hash: u64) -> &RwLock<Shard<V>> {
-        &self.shards[(hash >> 40) as usize & (self.shards.len() - 1)]
+        &self.shards[self.number(hash)]
     }
     pub fn parts(&self) -> u32 {
         self.shards.len() as u32
@@ -336,6 +349,22 @@ impl<V: Keyed> Room<V> {
         let mut s = self.shard(hash).write();
         let i = s.find(hash, |v| mix(v.key()) == hash && is(v))?;
         Some(s.take(i).v)
+    }
+    /// The same for many, in another order: what is in the same part of the cache goes together.
+    pub fn remove_all<T>(&self, list: &mut [(u64, T)], is: impl Fn(&V, &T) -> bool) -> Vec<Arc<V>> {
+        // Few at a time, as others wait for the lock.
+        const STEP: usize = 32;
+        list.sort_unstable_by_key(|x| self.number(x.0));
+        let mut out = Vec::with_capacity(list.len());
+        for some in list.chunk_by(|a, b| self.number(a.0) == self.number(b.0)).flat_map(|c| c.chunks(STEP)) {
+            let mut s = self.shard(some[0].0).write();
+            for (hash, x) in some {
+                if let Some(i) = s.find(*hash, |v| mix(v.key()) == *hash && is(v, x)) {
+                    out.push(s.take(i).v);
+                }
+            }
+        }
+        out
     }
     /// Move what is in pages that are partly free. `sparse` says it for each of these places.
     /// Returns how many pieces were moved.
@@ -475,6 +504,59 @@ mod tests {
                 assert!((0..m.len()).all(|i| s.slots[s.heap[i] as usize].at == i as u32));
                 assert!((1..m.len()).all(|i| s.place((i - 1) / 2) <= s.place(i)));
             }
+        }
+    }
+
+    #[test]
+    fn many_leave_together() {
+        let r = Room::<(Key, u32)>::new(1 << 30, 64);
+        (0..10_000).for_each(|k| drop(r.insert(Arc::new((k, k as u32 % 3)), 100, 1)));
+        // Every second one, but not those with another version, and some that are not there.
+        let mut list: Vec<_> = (0..11_000).step_by(2).map(|k| (mix(k), 1)).collect();
+        let out = r.remove_all(&mut list, |v, x| v.1 == *x);
+        let mut gone: Vec<_> = out.iter().map(|v| v.0).collect();
+        gone.sort();
+        assert!(gone.iter().copied().eq((0..10_000).filter(|k| k % 2 == 0 && k % 3 == 1)));
+        assert!((0..10_000).all(|k| r.peek(&k).is_some() != (k % 2 == 0 && k % 3 == 1)));
+        assert_eq!((r.len(), r.weight()), (10_000 - gone.len(), (10_000 - gone.len() as u64) * 100));
+    }
+
+    #[test]
+    fn how_many_parts() {
+        let (mb, gb) = (1 << 20, 1 << 30);
+        assert_eq!((parts(mb, 4 * mb, 4), parts(64 * mb, 4 * mb, 4)), (1, 4));
+        for size in [16, 100, 1000] {
+            let each = size * gb / parts(size * gb, 4 * mb, 4) as u64;
+            assert!((16 * mb..=64 * mb).contains(&each), "{size} GB: {each}");
+        }
+        // Large results need large parts.
+        assert!(100 * gb / parts(100 * gb, 64 * mb, 4) as u64 >= 256 * mb);
+    }
+
+    /// Prints the longest times of an insert, and the speed of removing, with few and with many parts.
+    #[test]
+    #[ignore]
+    fn with_millions() {
+        for parts in [32, 256] {
+            let (r, mut times) = (Room::<(Key, u32)>::new(1 << 40, parts), vec![]);
+            let n = 20_000_000;
+            for k in 0..n {
+                let (v, t) = (Arc::new((mix(k) as Key, 0)), std::time::Instant::now());
+                r.insert(v, 1000, 1);
+                times.push(t.elapsed().as_micros() as u32);
+            }
+            let total = times.iter().map(|t| *t as f64).sum::<f64>() / 1e6;
+            times.sort_unstable_by(|a, b| b.cmp(a));
+            println!(
+                "{parts} parts: longest {:?} us, all {total:.1} s",
+                times.iter().step_by(8).take(8).collect::<Vec<_>>()
+            );
+            let t = std::time::Instant::now();
+            (0..1_000_000).for_each(|k| _ = r.remove_hash(mix(mix(k) as Key), |_| true));
+            let (one, t) = (t.elapsed(), std::time::Instant::now());
+            let mut all: Vec<_> = (1_000_000..2_000_000).map(|k| (mix(mix(k) as Key), ())).collect();
+            let out = all.chunks_mut(1 << 14).map(|c| r.remove_all(c, |_, _| true).len()).sum::<usize>();
+            println!("  a million removed: one by one {one:?}, together {:?} ({out})", t.elapsed());
         }
     }
 

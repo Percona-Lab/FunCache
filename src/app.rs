@@ -861,6 +861,8 @@ pub fn start_tasks(app: &Arc<App>) {
         crate::prefetch::run(a)
     });
     let a = app.clone();
+    let _ = std::thread::Builder::new().name("expire".into()).spawn(move || crate::prefetch::expire(a));
+    let a = app.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;

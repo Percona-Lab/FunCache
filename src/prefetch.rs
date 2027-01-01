@@ -12,6 +12,7 @@ use crate::trace::Event;
 use anyhow::Result;
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, BinaryHeap, HashSet};
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -30,8 +31,11 @@ const CREATED: u32 = 24;
 fn item(tick: u64, e: &Entry) -> Item {
     (tick << CREATED | e.s.created & ((1 << CREATED) - 1), Local::hash(e))
 }
+fn same(e: &Entry, i: u64) -> bool {
+    (e.s.created ^ i) & ((1 << CREATED) - 1) == 0
+}
 fn find(local: &Local, i: &Item) -> Option<Arc<Entry>> {
-    local.peek_hash(i.1, |e| (e.s.created ^ i.0) & ((1 << CREATED) - 1) == 0)
+    local.peek_hash(i.1, |e| same(e, i.0))
 }
 
 const TICK_MS: u64 = 5;
@@ -39,6 +43,7 @@ const TICK_MS: u64 = 5;
 /// So many at a time: every new result needs the lock.
 const BATCH: usize = 256;
 
+/// The next ones of a list whose time has come.
 fn due(list: &Mutex<BTreeSet<Item>>, now: u64) -> Vec<Item> {
     let end = (now / TICK_MS + 1) << CREATED;
     let mut l = list.lock();
@@ -58,15 +63,16 @@ impl Scheduler {
     /// Forget results that were evicted. Without this, those with a long TTL would pile up here.
     fn clean(&self, keep: impl Fn(&Item) -> bool) {
         for list in [&self.look, &self.end] {
-            // Not under the lock. Made at once, the tree has no gaps.
-            let old = std::mem::take(&mut *list.lock());
-            let mut kept: BTreeSet<Item> = old.into_iter().filter(&keep).collect();
-            // Those that came meanwhile, first without the lock as well.
-            let new = std::mem::take(&mut *list.lock());
-            kept.extend(new);
-            let mut now = list.lock();
-            kept.extend(std::mem::take(&mut *now));
-            *now = kept;
+            // Step by step: with millions it takes long, and refreshes go on meanwhile.
+            let mut after = Bound::Unbounded;
+            loop {
+                let mut some: Vec<Item> = list.lock().range((after, Bound::Unbounded)).take(BATCH).copied().collect();
+                let Some(last) = some.last() else { break };
+                after = Bound::Excluded(*last);
+                some.retain(|i| !keep(i));
+                let mut l = list.lock();
+                some.iter().for_each(|i| _ = l.remove(i));
+            }
         }
     }
 }
@@ -241,13 +247,10 @@ pub fn insert(app: &App, e: Arc<Entry>, prefetch: Option<bool>) {
     // If the data has changed by then, the result ends at the minimum TTL: refresh it for that.
     let at = if want { min_end(app, &e).map_or(at, |m| m.min(at).max(now)) } else { at };
     e.want(want);
-    if want {
-        app.sched.look(at, &e)
-    } else {
-        app.sched.end(&e)
-    }
     crate::trace::stored(&e, e.is_refresh());
     app.local().insert(&crate::pack::for_local(app, &e), app.cost_us(&e));
+    // Only now: what is in the lists and not in the cache is taken for evicted.
+    if want { app.sched.look(at, &e) } else { app.sched.end(&e) }
 }
 
 /// Shortly before the end of the minimum TTL.
@@ -267,20 +270,17 @@ pub fn run(app: Arc<App>) {
     loop {
         tick += 1;
         std::thread::sleep(Duration::from_millis(TICK_MS));
-        if app.cfg.cache.compress == Compress::Auto {
+        // It asks each part of the cache.
+        if app.cfg.cache.compress == Compress::Auto && tick.is_multiple_of((app.local().parts() as u64 / 64).max(1)) {
             app.local().measure(app.cfg.cache.compress_when_full);
-        }
-        // The sum of what all threads counted: not at each tick.
-        if tick.is_multiple_of(20) && app.sched.len() > app.reg.stripes.totals().local_entries as usize * 5 / 4 + 1000 {
-            app.sched.clean(|i| find(&app.local(), i).is_some());
         }
         loop {
             let now = now_ms();
-            let (look, end) = (due(&app.sched.look, now), due(&app.sched.end, now));
-            if look.is_empty() && end.is_empty() {
+            let look = due(&app.sched.look, now);
+            if look.is_empty() {
                 break;
             }
-            for i in look.into_iter().chain(end) {
+            for i in look {
                 // Not found: evicted, so not popular enough. Different: already replaced by a newer result.
                 if let Some(e) = find(&app.local(), &i) {
                     due_now(&app, &e, now);
@@ -292,18 +292,53 @@ pub fn run(app: Arc<App>) {
     }
 }
 
+/// Remove what has expired. In another thread, as millions may expire at once, and refreshes must not be late for that.
+pub fn expire(app: Arc<App>) {
+    // What goes together is found faster.
+    const MANY: usize = 64 * BATCH;
+    let mut tick = 0u64;
+    loop {
+        tick += 1;
+        std::thread::sleep(Duration::from_millis(TICK_MS));
+        loop {
+            let (now, mut list) = (now_ms(), vec![]);
+            while list.len() < MANY {
+                let some = due(&app.sched.end, now);
+                if some.is_empty() {
+                    break;
+                }
+                list.extend(some.into_iter().map(|(t, hash)| (hash, t)));
+            }
+            if list.is_empty() {
+                break;
+            }
+            let gone = app.local().remove_all(&mut list, |e, t| same(e, *t) && e.s.expires <= now);
+            gone.iter().for_each(|e| expired(&app, e));
+        }
+        // The sum of what all threads counted: not at each tick.
+        if tick.is_multiple_of(20) && app.sched.len() > app.reg.stripes.totals().local_entries as usize * 5 / 4 + 1000 {
+            app.sched.clean(|i| find(&app.local(), i).is_some());
+        }
+    }
+}
+
+fn expired(app: &App, e: &Entry) {
+    let t = app.reg.t();
+    inc(&t.expired);
+    // It was popular, and the next client has to wait.
+    if e.wanted() && e.hits() >= app.cfg.prefetch.min_hits {
+        inc(&t.refresh_missed);
+        inc(&e.spec.digest.c.refresh_missed);
+        add(&t.refresh_missed_us, e.s.runtime_us);
+        add(&e.spec.digest.c.refresh_missed_us, e.s.runtime_us);
+    }
+}
+
 fn due_now(app: &App, e: &Arc<Entry>, now: u64) {
     let (key, created) = (e.key, e.s.created);
     if e.s.expires <= now {
-        app.local().remove(&key, created);
-        let t = app.reg.t();
-        inc(&t.expired);
-        // It was popular, and the next client has to wait.
-        if e.wanted() && e.hits() >= app.cfg.prefetch.min_hits {
-            inc(&t.refresh_missed);
-            inc(&e.spec.digest.c.refresh_missed);
-            add(&t.refresh_missed_us, e.s.runtime_us);
-            add(&e.spec.digest.c.refresh_missed_us, e.s.runtime_us);
+        if let Some(e) = app.local().remove(&key, created) {
+            expired(app, &e);
         }
     } else if now + TICK_MS < e.s.expires - lead(&e.s) && !app.changes.any(&e.s, e.spec.tables(), &e.spec.mins) {
         // Looked at for its minimum TTL, but nothing has changed.

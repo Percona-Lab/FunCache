@@ -506,7 +506,7 @@ impl Local {
     pub fn new(size: u64, max_result: u64) -> Self {
         let evictions = Evictions::new(size);
         Local {
-            map: ArcSwap::from_pointee(Room::new(size, Self::parts(size, max_result))),
+            map: ArcSwap::from_pointee(Room::new(size, Self::parts_for(size, max_result))),
             size: AtomicU64::new(size),
             part: AtomicU64::new(1f64.to_bits()),
             max_result,
@@ -516,15 +516,14 @@ impl Local {
             flights: Flights::default(),
         }
     }
-    /// The cache is divided into parts with their own locks. A result must fit into one part, together with others.
-    fn parts(size: u64, max_result: u64) -> u32 {
-        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
-        1 << (size / (4 * max_result.max(1))).clamp(1, 4 * cpus).ilog2()
+    /// The cache is divided into parts with their own locks.
+    fn parts_for(size: u64, max_result: u64) -> u32 {
+        room::parts(size, max_result, 4)
     }
     /// Another size, while in use.
     pub fn resize(&self, size: u64) {
         self.size.store(size, Relaxed);
-        let parts = Self::parts(size, self.max_result);
+        let parts = Self::parts_for(size, self.max_result);
         let size = (size as f64 * f64::from_bits(self.part.load(Relaxed))) as u64;
         let old = self.map.load_full();
         if old.parts() == parts {
@@ -558,6 +557,13 @@ impl Local {
     }
     pub fn retain(&self, f: impl Fn(&Entry) -> bool) {
         self.map.load().retain(f);
+    }
+    /// By hash, see `peek_hash`.
+    pub fn remove_all<T>(&self, list: &mut [(u64, T)], is: impl Fn(&Entry, &T) -> bool) -> Vec<Arc<Entry>> {
+        self.map.load().remove_all(list, is)
+    }
+    pub fn parts(&self) -> u32 {
+        self.map.load().parts()
     }
     pub fn remove(&self, key: &Key, created: u64) -> Option<Arc<Entry>> {
         self.map.load().remove_if(key, |x| x.s.created == created)

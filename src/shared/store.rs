@@ -2,7 +2,7 @@
 
 use super::wire::{Answer, NodeStats};
 use crate::cache::allocated;
-use crate::cache::room::{Keyed, Room, mix};
+use crate::cache::room::{self, Keyed, Room, mix};
 use crate::stats::now_ms;
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::sync::oneshot;
 
 type Key = u128;
+
+/// Entries in a piece of the list by expiry.
+const PIECE: usize = 1 << 12;
+type Piece = Vec<(u64, u64)>;
 
 /// A user in a server group, and the bytes of the results.
 pub struct Owner {
@@ -79,8 +83,9 @@ pub struct Store {
     /// Valid results that had to make room.
     evicted: AtomicU64,
     flights: DashMap<Key, Flight>,
-    /// What to remove, by the second in which it expires: the hash of the key, and the version.
-    due: Mutex<BTreeMap<u64, Vec<(u64, u64)>>>,
+    /// What to remove, by the second in which it expires: the hash of the key, and the version. In pieces, as a list of
+    /// millions takes long to grow, and everybody who stores a result waits.
+    due: Mutex<BTreeMap<u64, Vec<Piece>>>,
     owners: DashMap<String, HashMap<String, Arc<Owner>>>,
     version: AtomicU64,
     size: u64,
@@ -90,11 +95,8 @@ pub struct Store {
 
 impl Store {
     pub fn new(size: u64, max_result: u64) -> Self {
-        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
-        // Each part has a lock of its own, and must have room for several of the largest results.
-        let parts = (size / (4 * max_result)).clamp(1, 8 * cpus).ilog2();
         Store {
-            map: Room::new(size, 1 << parts),
+            map: Room::new(size, room::parts(size, max_result, 8)),
             evicted: AtomicU64::new(0),
             flights: DashMap::new(),
             due: Default::default(),
@@ -173,13 +175,22 @@ impl Store {
             None => {
                 let gone = self.map.insert(item.clone(), size, cost);
                 self.evicted.fetch_add(gone.evicted.iter().filter(|i| i.expires > now).count() as u64, Relaxed);
-                self.due.lock().entry(expires / 1000 + 1).or_default().push((mix(key), version));
+                self.expect(expires / 1000 + 1, (mix(key), version));
                 (Answer::Stored { size }, Some(item))
             }
         };
         // Only now: who comes in between finds the result.
         self.finish(key, None, result);
         answer
+    }
+
+    fn expect(&self, second: u64, x: (u64, u64)) {
+        let mut due = self.due.lock();
+        let pieces = due.entry(second).or_default();
+        match pieces.last_mut().filter(|p| p.len() < PIECE) {
+            Some(p) => p.push(x),
+            None => pieces.push(vec![x]),
+        }
     }
 
     /// End a flight. `by`: only if this connection has it.
@@ -229,10 +240,8 @@ impl Store {
             let first = due.first_entry().filter(|e| *e.key() <= now)?;
             Some(first.remove())
         };
-        while let Some(keys) = next() {
-            for (h, v) in keys {
-                self.map.remove_hash(h, |i| i.version == v);
-            }
+        for mut piece in std::iter::from_fn(next).flatten() {
+            self.map.remove_all(&mut piece, |i, v| i.version == *v);
         }
         // Users that have nothing any more. A result on its way holds a reference.
         self.owners.iter_mut().for_each(|mut g| g.retain(|_, o| o.bytes.load(Relaxed) > 0 || Arc::strong_count(o) > 1));
