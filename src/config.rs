@@ -1,6 +1,7 @@
 use crate::mysql::packed::Method;
 use crate::mysql::wire::cap;
 use crate::net::{Network, is_path};
+use crate::secrets::{Login, Source};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::collections::BTreeMap;
@@ -121,6 +122,8 @@ section!(Config {
     node: Node = Node::default(),
     policy: Policy = Policy::default(),
     admin: Admin = Admin::default(),
+    health: Health = Health::default(),
+    shutdown: Shutdown = Shutdown::default(),
     stats: Stats = Stats::default(),
     monitor: Monitor = Monitor::default(),
     invalidation: Invalidation = Invalidation::default(),
@@ -202,12 +205,20 @@ section!(Group {
     user_quotas: BTreeMap<String, Quota> = Default::default(),
 });
 
-section!(Account { user: String = String::new(), password: String = String::new() });
+section!(Account {
+    user: String = String::new(),
+    user_file: Option<String> = None,
+    password: String = String::new(),
+    password_file: Option<String> = None,
+});
 
 section!(Monitor {
     /// An account that may look at the replication status. Needed for more than one server.
     user: Option<String> = None,
+    /// Instead: a file with the name, read before each login.
+    user_file: Option<String> = None,
     password: String = String::new(),
+    password_file: Option<String> = None,
     interval: Ms = Ms(1_000),
     /// Find the other servers of the group.
     discover: bool = true,
@@ -222,7 +233,10 @@ section!(Invalidation {
     writes: bool = false,
     /// An account that may read the log. Without: the one of the monitor.
     user: Option<String> = None,
+    /// Instead: a file with the name, read before each login.
+    user_file: Option<String> = None,
     password: String = String::new(),
+    password_file: Option<String> = None,
     /// Results may be used until this age although the data has changed. Rules can say something else.
     min_ttl: Ms = Ms(0),
     /// Results are used up to this age while it is not known what changes.
@@ -252,7 +266,10 @@ section!(Mirror {
     /// Other servers that also get the SELECTs of clients. Empty: no mirroring.
     address: Addresses = Addresses::default(),
     user: String = String::new(),
+    /// Instead: a file with the name, read before each login.
+    user_file: Option<String> = None,
     password: String = String::new(),
+    password_file: Option<String> = None,
     tls: BackendTls = BackendTls::Preferred,
     ca: Option<String> = None,
     queries: MirrorQueries = MirrorQueries::All,
@@ -467,7 +484,10 @@ section!(Prefetch {
     borrow_max: Ms = Ms(250),
     /// Optional account used to run refreshes on dedicated connections.
     user: Option<String> = None,
+    /// Instead: a file with the name, read before each login.
+    user_file: Option<String> = None,
     password: Option<String> = None,
+    password_file: Option<String> = None,
 });
 
 section!(Pool { enabled: bool = false, max_idle: usize = 100, idle_timeout: Ms = Ms(60_000) });
@@ -483,6 +503,8 @@ pub enum Share {
 section!(Fdb {
     /// Set to enable FoundationDB for shared state (rules, flushes, statistics).
     cluster_file: Option<String> = None,
+    /// Use a copy of the cluster file in this directory, for a file that must not or cannot be written to.
+    state_dir: Option<String> = None,
     prefix: String = "funcache".into(),
     /// How often the proxies tell each other how many connections and running queries their users have.
     exchange_interval: Ms = Ms(2_500),
@@ -524,8 +546,11 @@ section!(Policy {
 section!(Admin {
     listen: String = "127.0.0.1:3380".into(),
     token: Option<String> = None,
+    /// Instead: a file with a valid token in each line, read before each use.
+    token_file: Option<String> = None,
     /// Allows looking, but no changes.
     read_token: Option<String> = None,
+    read_token_file: Option<String> = None,
     mcp: Mcp = Mcp::Full,
 });
 
@@ -537,6 +562,20 @@ pub enum Mcp {
     Read,
     Off,
 }
+
+section!(Health {
+    /// Set to answer /livez and /readyz there, for everybody.
+    listen: Option<String> = None,
+    /// Also /metrics, which has names of users and texts of queries.
+    metrics: bool = false,
+});
+
+section!(Shutdown {
+    /// After the signal to stop, go on as before for this long, while load balancers learn of it.
+    delay: Ms = Ms(0),
+    /// Then let sessions finish what they do, for at most this long. 0 = cut them.
+    drain: Ms = Ms(0),
+});
 
 section!(Stats {
     /// Measure response times.
@@ -580,6 +619,41 @@ fn renamed(t: &mut toml::Table) -> bool {
     any
 }
 
+impl Monitor {
+    pub fn on(&self) -> bool {
+        self.user.is_some() || self.user_file.is_some()
+    }
+    pub fn login(&self, address: &str) -> Login {
+        let all = || Login::of(&self.user, &self.user_file, &self.password, &self.password_file);
+        let own = |a: &Account| Login::of(&Some(a.user.clone()), &a.user_file, &a.password, &a.password_file);
+        self.servers.get(address).and_then(own).or_else(all).unwrap_or_else(|| Login::text("", ""))
+    }
+}
+impl Invalidation {
+    pub fn has_user(&self) -> bool {
+        self.user.is_some() || self.user_file.is_some()
+    }
+}
+impl Prefetch {
+    pub fn login(&self) -> Option<Login> {
+        Login::of(&self.user, &self.user_file, self.password.as_deref().unwrap_or(""), &self.password_file)
+    }
+}
+impl Mirror {
+    pub fn login(&self) -> Login {
+        let u = Some(self.user.clone());
+        Login::of(&u, &self.user_file, &self.password, &self.password_file).unwrap_or_else(|| Login::text("", ""))
+    }
+}
+impl Admin {
+    pub fn token(&self) -> Option<Source> {
+        Source::of(&self.token, &self.token_file)
+    }
+    pub fn read_token(&self) -> Option<Source> {
+        Source::of(&self.read_token, &self.read_token_file)
+    }
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self> {
         let t = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
@@ -593,18 +667,13 @@ impl Config {
             }
         };
         c.check()?;
+        crate::secrets::check(&c)?;
         Ok(c)
     }
-    /// User and password for reading the binary log of a server.
-    pub fn invalidation_account(&self, address: &str) -> (String, String) {
-        if let Some(u) = &self.invalidation.user {
-            return (u.clone(), self.invalidation.password.clone());
-        }
-        let m = &self.monitor;
-        match m.servers.get(address) {
-            Some(a) => (a.user.clone(), a.password.clone()),
-            None => (m.user.clone().unwrap_or_default(), m.password.clone()),
-        }
+    /// For reading the log of a server.
+    pub fn invalidation_account(&self, address: &str) -> Login {
+        let i = &self.invalidation;
+        Login::of(&i.user, &i.user_file, &i.password, &i.password_file).unwrap_or_else(|| self.monitor.login(address))
     }
     /// The settings of each server group.
     pub fn groups(&self) -> Vec<Config> {
@@ -701,16 +770,19 @@ impl Config {
             "node.address: under which address do the proxies reach this node?"
         );
         ensure!(n.size.0 >= 4 * self.cache.max_result.0, "node.size: at least 4 times cache.max_result");
+        let d = self.shutdown.delay.0.max(self.shutdown.drain.0);
+        ensure!(d <= 86_400_000, "shutdown.delay and shutdown.drain: at most 24h");
+        ensure!(!self.health.metrics || self.health.listen.is_some(), "health.metrics needs health.listen");
         ensure!(self.shared.timeout.0 >= 10, "shared.timeout: at least 10ms");
         let local = self.admin.listen.starts_with("127.")
             || self.admin.listen.starts_with("[::1]")
             || self.admin.listen.starts_with("localhost");
         ensure!(
-            local || self.admin.token.is_some(),
+            local || self.admin.token().is_some(),
             "admin.token is required when admin.listen is not a local address"
         );
         ensure!(
-            self.admin.read_token.is_none() || self.admin.token.is_some(),
+            self.admin.read_token().is_none() || self.admin.token().is_some(),
             "admin.read_token needs admin.token: without one, everybody may change everything"
         );
         Ok(())
@@ -772,7 +844,7 @@ impl Config {
             (b.proxy_protocol, "backend.proxy_protocol"),
             (!b.compression.is_empty(), "backend.compression"),
             (!self.users.is_empty(), "users: each server group needs its own address"),
-            (self.monitor.user.is_some(), "monitor.user, which is not needed: servers tell their role without a login"),
+            (self.monitor.on(), "monitor.user, which is not needed: servers tell their role without a login"),
         ] {
             ensure!(!set, "not possible with protocol = \"mongodb\" so far: {what}");
         }
@@ -782,7 +854,8 @@ impl Config {
     fn check_group(&self) -> Result<()> {
         [&self.quota, &self.user_quota].into_iter().chain(self.user_quotas.values()).try_for_each(Quota::check)?;
         ensure!(
-            self.prefetch.user.is_some() == self.prefetch.password.is_some(),
+            (self.prefetch.user.is_some() || self.prefetch.user_file.is_some())
+                == (self.prefetch.password.is_some() || self.prefetch.password_file.is_some()),
             "prefetch: set both user and password"
         );
         if self.protocol == Protocol::Postgresql {
@@ -799,7 +872,7 @@ impl Config {
             "backend.tls: a Unix socket in backend.address needs no TLS"
         );
         ensure!(self.monitor.interval.0 >= 100, "monitor.interval: at least 100ms");
-        let finds = self.monitor.user.is_some() || self.protocol == Protocol::Mongodb;
+        let finds = self.monitor.on() || self.protocol == Protocol::Mongodb;
         ensure!(finds || n == 1, "several servers need monitor.user, to find out which one is the primary");
         ensure!(
             finds || self.reads.listen.0.is_empty(),
@@ -811,7 +884,7 @@ impl Config {
             "invalidation: either enabled, which knows all changes, or writes, which knows those made through FunCache"
         );
         ensure!(
-            !i.enabled || i.user.is_some() || self.monitor.user.is_some(),
+            !i.enabled || i.has_user() || self.monitor.on(),
             "invalidation needs an account that may read the binary log: set invalidation.user or monitor.user"
         );
         ensure!(
@@ -820,7 +893,7 @@ impl Config {
         );
         let m = &self.mirror;
         if !m.address.0.is_empty() {
-            ensure!(!m.user.is_empty(), "mirror.user: an account that may read there");
+            ensure!(!m.user.is_empty() || m.user_file.is_some(), "mirror.user: an account that may read there");
             let twice = m.address.0.iter().find(|a| self.backend.address.0.contains(a));
             ensure!(twice.is_none(), "mirror.address: {} is the database itself", twice.unwrap());
             ensure!(m.percent <= MAX_MIRROR_PERCENT, "mirror.percent: at most {MAX_MIRROR_PERCENT}");

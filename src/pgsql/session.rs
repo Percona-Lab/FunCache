@@ -163,6 +163,7 @@ pub async fn serve(port: Arc<Port>, sock: Sock, mut peer: Peer) {
         user: s.q.user.clone().into(),
         reads: port.reads,
         to: s.q.handle.jobs.clone(),
+        handle: s.q.handle.clone(),
         wrong_since: AtomicU64::new(0),
         told: AtomicBool::new(false),
         cut: cut.clone(),
@@ -179,7 +180,7 @@ pub async fn serve(port: Arc<Port>, sock: Sock, mut peer: Peer) {
         _ = cut.notified() => {
             // Not into the middle of something else.
             if s.calm {
-                let _ = s.client.send(&fatal(GONE, "terminating connection: suspended, or the server is gone (FunCache)")).await;
+                let _ = s.client.send(&fatal(GONE, "terminating connection: suspended, or the server is gone, or FunCache is stopping (FunCache)")).await;
             }
             Ok(())
         }
@@ -279,7 +280,7 @@ async fn begin(
     let (app, reads) = (app.clone(), port.reads);
     Ok(Some(move |client: Conn| {
         let (tx, jobs) = mpsc::channel(1);
-        let handle = Handle { idle_since: AtomicU64::new(0), jobs: tx };
+        let handle = Handle { idle_since: AtomicU64::new(0), keeps: AtomicBool::new(false), jobs: tx };
         let db = start.database().to_string();
         let no = ["", "false", "off", "no", "0"];
         let mut s = Session {
@@ -407,7 +408,11 @@ impl Session {
             self.doing.now(if self.q.open { Doing::InTransaction } else { Doing::Idle });
             self.calm = true;
             if self.leaving && !self.q.open && self.client.rbuf.is_empty() {
-                self.client.send(&fatal(GONE, "terminating connection: the servers have changed (FunCache)")).await?;
+                let ending = &self.q.app.common.ending;
+                ending.left(self.q.finishing);
+                let why =
+                    if ending.stopping() { "FunCache is stopping" } else { "the servers have changed (FunCache)" };
+                self.client.send(&fatal(GONE, &format!("terminating connection: {why}"))).await?;
                 return Ok(());
             }
             let n = loop {
@@ -433,6 +438,7 @@ impl Session {
                 }
                 let idle = self.q.registered && !self.q.open && self.client.rbuf.is_empty();
                 self.q.handle.idle_since.store(if idle { now_ms() } else { 0 }, Relaxed);
+                self.q.handle.keeps.store(self.q.keeps(), Relaxed);
                 tokio::select! {
                     biased;
                     n = self.client.fill() => if n? == 0 { return Ok(()) },
@@ -444,8 +450,9 @@ impl Session {
                         self.news().await?;
                     }
                     Some(msg) = self.jobs.recv() => match msg {
-                        Msg::Leave => {
+                        Msg::Leave(at) => {
                             self.leaving = true;
+                            self.q.asked(at);
                             break 0;
                         }
                         Msg::Refresh(job) => {

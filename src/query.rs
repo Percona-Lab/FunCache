@@ -114,6 +114,10 @@ pub struct Core {
     /// The session is in a state the proxy cannot describe, so nothing is cached.
     pub opaque: bool,
     pub locked: bool,
+    /// See `Shape::keeps`.
+    keeps: bool,
+    /// It was asked to end, and had something to finish first.
+    pub finishing: bool,
     pub temp: HashSet<String>,
     /// When this session last wrote to a table.
     wrote: HashMap<String, u64>,
@@ -257,6 +261,8 @@ impl Core {
             autocommit: true,
             opaque: false,
             locked: false,
+            keeps: false,
+            finishing: false,
             temp: HashSet::new(),
             wrote: HashMap::new(),
             wrote_all: 0,
@@ -337,6 +343,7 @@ impl Core {
         self.set_hint(None);
         self.opaque = false;
         self.locked = false;
+        self.keeps = false;
         (self.mirrored, self.levels) = (None, [None; 2]);
         self.temp.clear();
         self.trx_wrote = false;
@@ -372,6 +379,15 @@ impl Core {
             self.registered = true;
             self.app.sessions.entry(self.ctx).or_default().insert(self.id as u64, self.handle.clone());
         }
+    }
+
+    /// Does the server forget something with this session?
+    pub fn keeps(&self) -> bool {
+        self.opaque || self.keeps || !self.temp.is_empty()
+    }
+    /// Asked to end, some time ago.
+    pub fn asked(&mut self, at: Instant) {
+        self.finishing = self.open || self.locked || at.elapsed() > crate::drain::BUSY;
     }
 
     pub fn unregister(&mut self) {
@@ -580,6 +596,7 @@ impl Core {
         self.source = Some(Source::Miss);
         self.why = None;
         if let Err(no) = r {
+            self.keeps |= d.shape.keeps;
             inc(&t.bypass);
             inc(&t.not_cached[no.index()]);
             self.source = Some(Source::Direct);

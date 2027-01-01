@@ -9,6 +9,8 @@ mod binlog;
 mod cache;
 mod config;
 mod dbload;
+mod drain;
+mod health;
 mod invalidate;
 mod keys;
 mod limiter;
@@ -25,6 +27,7 @@ mod prefetch;
 mod query;
 mod report;
 mod rows;
+mod secrets;
 mod shared;
 mod sharing;
 mod sql;
@@ -38,6 +41,7 @@ mod version;
 use anyhow::{Context, Result, bail};
 use app::App;
 use clap::{Args, Parser, Subcommand};
+use futures_util::future::OptionFuture;
 use mysql::session::Port;
 use net::Listener;
 use serde_json::{Value, json};
@@ -415,35 +419,104 @@ fn raise_file_limit() -> u64 {
     }
 }
 
-async fn stopped() -> Result<()> {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = term.recv() => Ok(()),
-        r = tokio::signal::ctrl_c() => Ok(r?),
+/// The signals to stop. Made before anything else: the first process of a container does not get them otherwise.
+struct Stop(tokio::signal::unix::Signal, tokio::signal::unix::Signal);
+impl Stop {
+    fn new() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Stop(signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?))
     }
-}
-
-/// Leave the list of nodes. A second signal ends it at once.
-async fn leave(n: shared::server::Node) {
-    tokio::select! {
-        _ = n.leave() => {}
-        _ = stopped() => {}
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.0.recv() => {}
+            _ = self.1.recv() => {}
+        }
     }
 }
 
 async fn node(cfg: config::Config) -> Result<()> {
-    let common = app::Common::new(cfg)?;
-    let state = common.state.as_ref().context("fdb.cluster_file is needed: the proxies find the node there")?;
-    let n = shared::server::start(&common.cfg, state).await?.context("node.listen is needed")?;
-    let common = Arc::new(common);
+    let mut stop = Stop::new()?;
+    let health = health::Health::start(&cfg)?;
+    let begin = async {
+        let common = app::Common::new(prepared(cfg).await?)?;
+        let state = common.state.as_ref().context("fdb.cluster_file is needed: the proxies find the node there")?;
+        health.wait_for("joining");
+        let n = shared::server::start(&common.cfg, state, &health).await?.context("node.listen is needed")?;
+        anyhow::Ok((Arc::new(common), n))
+    };
+    let (common, n) = tokio::select! {
+        r = begin => r?,
+        _ = stop.wait() => return Ok(()),
+    };
+    health.done("starting");
+    let store = n.store.clone();
+    let _ = health.metrics.set(Box::new(move || admin::node_metrics(&store)));
     memory::watch(&common, vec![], Some(n.store.clone()));
-    stopped().await?;
-    leave(n).await;
+    stop.wait().await;
+    health.wait_for("stopping");
+    // A second signal ends it at once.
+    tokio::select! {
+        _ = n.leave() => {}
+        _ = stop.wait() => {}
+    }
     Ok(())
 }
 
+/// The configuration with the cluster file to use, and not before there is one.
+async fn prepared(mut cfg: config::Config) -> Result<config::Config> {
+    let Some(given) = cfg.fdb.cluster_file.clone() else { return Ok(cfg) };
+    let mut p = health::Patience::default();
+    // Where health checks are asked for, somebody brings the parts in any order, and starts again what ends.
+    while cfg.health.listen.is_some() && !std::path::Path::new(&given).exists() {
+        p.wait("waiting for FoundationDB", &anyhow::anyhow!("no cluster file at {given} yet")).await;
+    }
+    if let Some(dir) = cfg.fdb.state_dir.clone() {
+        let copy = cache::cluster_file::Copy::new(&given, &dir);
+        copy.update().with_context(|| format!("copying {given} to fdb.state_dir {dir}"))?;
+        cfg.fdb.cluster_file = Some(copy.path());
+        tokio::spawn(copy.follow());
+    }
+    Ok(cfg)
+}
+
 async fn serve(cfg: config::Config) -> Result<()> {
-    let common = Arc::new(app::Common::new(cfg)?);
+    let mut stop = Stop::new()?;
+    let health = health::Health::start(&cfg)?;
+    let proxy = tokio::select! {
+        r = start(cfg, &health) => r?,
+        _ = stop.wait() => return Ok(()),
+    };
+    let Proxy { common, groups, accepting, node } = proxy;
+    stop.wait().await;
+    tracing::info!("stopping");
+    health.wait_for("draining");
+    common.ending.stopping.send_replace(true);
+    let end = async {
+        let leave = OptionFuture::from(node.map(|n| n.leave()));
+        tokio::join!(leave, drain::drain(&common, &groups, accepting));
+        for app in &groups {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), app.account()).await;
+            if let Some(s) = &app.state {
+                let _ = s.forget_node(&app.node).await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = end => {}
+        _ = stop.wait() => {}
+    }
+    Ok(())
+}
+
+struct Proxy {
+    common: Arc<app::Common>,
+    groups: Vec<Arc<App>>,
+    accepting: Vec<tokio::task::JoinHandle<()>>,
+    node: Option<shared::server::Node>,
+}
+
+async fn start(cfg: config::Config, health: &Arc<health::Health>) -> Result<Proxy> {
+    let common = Arc::new(app::Common::new(prepared(cfg).await?)?);
     if let Some(c) = &common.cluster {
         c.start().await;
         if c.all().is_empty() && common.cfg.node.listen.is_none() {
@@ -498,29 +571,19 @@ async fn serve(cfg: config::Config) -> Result<()> {
         tracing::info!("server group {}: {what} on {}{reads}", app.cfg.cluster, app.cfg.listen);
     }
     tracing::info!("FunCache {}, node {}, admin on {admin}", version::FULL, common.node);
-    for (l, port) in ports {
-        tokio::spawn(accept(l, port));
-    }
+    let accepting = ports.into_iter().map(|(l, port)| tokio::spawn(accept(l, port))).collect();
     let r = admin::router(groups.clone());
     tokio::spawn(async move { axum::serve(adm, r).await });
     let node = match &common.state {
-        Some(s) => shared::server::start(&common.cfg, s).await?,
+        Some(s) => shared::server::start(&common.cfg, s, health).await?,
         None => None,
     };
     memory::collect_at_most(common.cfg.cache.local_size.0);
     memory::watch(&common, groups.clone(), node.as_ref().map(|n| n.store.clone()));
-    stopped().await?;
-    tracing::info!("stopping");
-    if let Some(n) = node {
-        leave(n).await;
-    }
-    for app in &groups {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), app.account()).await;
-        if let Some(s) = &app.state {
-            let _ = s.forget_node(&app.node).await;
-        }
-    }
-    Ok(())
+    let all = groups.clone();
+    let _ = health.metrics.set(Box::new(move || admin::metrics_text(&all)));
+    health.done("starting");
+    Ok(Proxy { common, groups, accepting, node })
 }
 
 async fn accept(l: Listener, port: Arc<Port>) {

@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import asyncpg, psycopg
 from psycopg import sql as _
 from ports import free_port as port
+from balancer import replaced
 
 args = sys.argv[1:]
 IMAGE = args.pop(0) if args and ":" in args[0] else "postgres:18"
@@ -612,6 +613,29 @@ def rules_for_bad_queries(X):
         t = threading.Thread(target=fails, args=(o, s)); t.start(); time.sleep(0.15); eq(fails(o2, s), "53400"); eq(one(o2, "select 1"), 1); t.join(); eq(fails(o2, s), None)
 
 
+@test
+def replaced_under_load(_):
+    """Another proxy takes over, and no transaction fails in the middle. Also for a client that was idle, which hears why."""
+    admin.execute("create table repl(a int)"); table("rep"); logs = []
+    def make(i):
+        h = port(); p = Proxy(f"repl{i}", f'[health]\nlisten = "127.0.0.1:{h}"\n[shutdown]\ndelay = "1500ms"\ndrain = "6s"\n'); p.health = h; logs.append(p.log); return p
+    def session(p):
+        c = connect(p)
+        def go():
+            try: c.execute("begin")
+            except psycopg.OperationalError as e: assert "FunCache is stopping" in str(e) or "closed" in str(e), e; return "again"
+            c.execute("/* sqlcache: ttl=5s */ select t from rep where id = 1"); c.execute("insert into repl values (1)"); c.execute("commit")
+        return go
+    n = replaced(make, session); eq(one(admin, "select count(*) from repl"), n["done"]); print("    ", n)
+    # Those with something that ends with them: later. In a query: when it is done.
+    x = make(9); cs = [connect(x.port) for _ in range(3)]; cs[0].execute("listen something"); cs[1].execute("select 1"); got = []
+    t = threading.Thread(target=lambda: got.append(one(cs[2], "select 5 from pg_sleep(3.5)"))); t.start(); time.sleep(0.3); x.p.terminate()
+    def over(c):
+        try: c.execute("select 1"); return ""
+        except psycopg.Error as e: return e.sqlstate or str(e)
+    time.sleep(1.5 + 2.8); eq(over(cs[1]), "57P01"); eq(over(cs[0]), ""); t.join(); eq(got, [5]); eq(x.p.wait(15), 0); assert "0 cut" in open(x.log).read()
+
+
 def why(X, q):
     """Why the last run of this query was not answered from the cache."""
     return [(x["not_cached"], x["hit_local"], x["calls"], x["tables"]) for x in X.http("GET", "/v1/queries?limit=500") if x["text"].startswith(q)]
@@ -627,11 +651,11 @@ def main():
         print(f"{'ok    ' if not e else 'FAILED'} {t.__name__} {time.time() - t0:.1f} s" + (f"\n{e}" if e else ""), flush=True)
         return e
     # Those that measure times, or disturb others, are alone.
-    timed = {"rules_while_others_change_tables", "shared_tier", "same_query_at_the_same_time", "refreshes_by_idle_sessions", "refreshes_with_an_account", "limits", "rules_for_bad_queries"}
+    timed = {"rules_while_others_change_tables", "shared_tier", "same_query_at_the_same_time", "refreshes_by_idle_sessions", "refreshes_with_an_account", "limits", "rules_for_bad_queries", "replaced_under_load"}
     with ThreadPoolExecutor(4) as x: r = list(x.map(run, [t for t in chosen if t.__name__ not in timed]))
     r += [run(t) for t in chosen if t.__name__ in timed]
     for p in procs:
-        if p.poll() is not None: r.append("FunCache has stopped"); print(r[-1])
+        if p.poll(): r.append("FunCache has stopped"); print(r[-1])
     if any(r) and "panicked" in open(X.log).read(): os.system(f"grep -A3 panicked {X.log}")
     print(f"{IMAGE}: {len(r) - sum(map(bool, r))} of {len(r)} ok"); sys.exit(any(r))
 

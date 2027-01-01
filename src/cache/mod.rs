@@ -1,5 +1,6 @@
 //! Local cache tier and request coalescing.
 
+pub mod cluster_file;
 pub mod fdb;
 pub mod room;
 

@@ -106,16 +106,15 @@ pub fn router(all: Vec<Arc<App>>) -> Router {
 async fn auth(State(app): S, mut req: Request, next: Next) -> Response {
     let cfg = &app[0].cfg.admin;
     let mut access = Access::Full;
-    if let Some(t) = &cfg.token {
+    if let Some(t) = cfg.token() {
         let given = req
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
-        // Compare hashes, so timing says nothing about the token.
-        let is = |t: &str| given.map(|g| blake3::hash(g.as_bytes())) == Some(blake3::hash(t.as_bytes()));
+        let is = |t: crate::secrets::Source| given.is_some_and(|g| t.has_token(g));
         if !is(t) {
-            if !cfg.read_token.as_ref().is_some_and(|t| is(t)) {
+            if !cfg.read_token().is_some_and(is) {
                 return Fail(StatusCode::UNAUTHORIZED, "missing or wrong token".into()).into_response();
             }
             access = Access::Read;
@@ -179,7 +178,7 @@ async fn trace_status(One(a): One) -> Out {
             "in_transaction": format!("{:?}", c.cache.in_transaction),
             "read_your_writes": c.cache.read_your_writes,
             "prefetch": { "enabled": c.prefetch.enabled, "min_hits": c.prefetch.min_hits, "max_age_ms": c.prefetch.max_age.0,
-                "concurrency": c.prefetch.concurrency, "max_slowdown": c.prefetch.max_slowdown, "max_saturation": c.prefetch.max_saturation, "borrow_max_ms": c.prefetch.borrow_max.0, "account": c.prefetch.user.is_some() },
+                "concurrency": c.prefetch.concurrency, "max_slowdown": c.prefetch.max_slowdown, "max_saturation": c.prefetch.max_saturation, "borrow_max_ms": c.prefetch.borrow_max.0, "account": c.prefetch.login().is_some() },
             "invalidation": { "enabled": a.changes.on, "by": a.changes.by(), "min_ttl_ms": c.invalidation.min_ttl.0, "fallback_ttl_ms": c.invalidation.fallback_ttl.0 },
             "shared": a.shared.is_some().then(|| json!({ "share": format!("{:?}", c.shared.share), "min_ttl_ms": c.shared.min_ttl.0, "lookup_us": latency })),
             "pool": c.pool.enabled,
@@ -1003,7 +1002,13 @@ impl Page {
         let out = &mut self.metrics[self.cur];
         *out += "funcache_";
         *out += name;
-        for (i, (k, x)) in [("db_cluster", self.cluster.as_str())].iter().chain(labels).enumerate() {
+        let of = [("db_cluster", self.cluster.as_str())];
+        let of = if self.cluster.is_empty() { &[][..] } else { &of[..] };
+        if of.len() + labels.len() == 0 {
+            *out += &format!(" {v}\n");
+            return;
+        }
+        for (i, (k, x)) in of.iter().chain(labels).enumerate() {
             let x = x.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
             *out += &format!("{}{k}=\"{x}\"", if i == 0 { '{' } else { ',' });
         }
@@ -1038,12 +1043,49 @@ fn secs(us: u64) -> f64 {
 }
 
 async fn metrics(State(all): S) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], metrics_text(&all))
+}
+
+pub fn metrics_text(all: &[Arc<App>]) -> String {
     let mut p = Page::default();
-    for a in all.iter() {
+    for a in all {
         p.cluster = a.cfg.cluster.clone();
         metrics_of(a, &mut p);
     }
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], p.metrics.concat())
+    // Of the process, not of a server group.
+    p.cluster.clear();
+    let e = &all[0].common.ending;
+    p.one("draining", "gauge", "1 = this proxy is about to stop.", e.stopping() as u8 as f64);
+    let n = |x: &std::sync::atomic::AtomicU64| x.load(Relaxed) as f64;
+    p.split(
+        "drained_connections_total",
+        "how",
+        "Connections ended because the proxy stops: they were idle, had finished their work, or had not in time.",
+        &[("idle", n(&e.idle)), ("finished", n(&e.finished)), ("cut", n(&e.cut))],
+    );
+    p.metrics.concat()
+}
+
+/// Of a process that is only a cache node.
+pub fn node_metrics(s: &crate::shared::store::Store) -> String {
+    let mut p = Page::default();
+    p.head("info", "gauge", "The version of FunCache.");
+    p.line("info", &[("version", crate::version::VERSION), ("tree", crate::version::TREE)], 1.0);
+    let (t, m) = (s.stats(""), &s.meters);
+    let n = |x: &std::sync::atomic::AtomicU64| x.load(Relaxed) as f64;
+    for (name, kind, help, v) in [
+        ("node_bytes", "gauge", "Memory used for results.", t.bytes as f64),
+        ("node_max_bytes", "gauge", "node.size", t.max_bytes as f64),
+        ("node_entries", "gauge", "Results.", t.entries as f64),
+        ("node_evicted_total", "counter", "Valid results that made room for others.", t.evicted as f64),
+        ("node_connections", "gauge", "Connections of proxies and other cache nodes.", n(&m.connected)),
+        ("node_handed_over_total", "counter", "Results given to other cache nodes.", n(&m.handed_over)),
+        ("node_foundationdb_available", "gauge", "1 if FoundationDB has answered lately.", n(&m.state_answers)),
+        ("node_leaving", "gauge", "1 while the node hands over its results before it stops.", n(&m.leaving)),
+    ] {
+        p.one(name, kind, help, v);
+    }
+    p.metrics.concat()
 }
 
 fn metrics_of(a: &App, p: &mut Page) {

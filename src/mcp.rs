@@ -367,6 +367,11 @@ const DOCS: &[(&str, &str, &str)] = &[
         include_str!("../docs/shared-cache.md"),
     ),
     (
+        "running",
+        "Health checks, stopping without failed transactions, passwords from files, containers",
+        include_str!("../docs/running.md"),
+    ),
+    (
         "server-groups",
         "Replicas, failover, server groups, users, limits, usage",
         include_str!("../docs/server-groups.md"),

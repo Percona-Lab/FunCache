@@ -29,6 +29,12 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 ### New
 
 - **[One caching tier for many tenants](tenants.md)**: how applications, teams or customers share a cache, which limits each can have, and what is not separated. Assistants read it as `funcache://docs/tenants`.
+- **Health checks:** `/livez` and `/readyz` on a port of their own, for proxies and cache nodes, and there also `/metrics` if you want: `[health]`. [More](running.md#health-checks).
+- **Proxies can be replaced without failed transactions:** after the signal to stop, connections end when they have finished what they do: `[shutdown]`, with `delay` and `drain`. [More](running.md#stopping-without-failed-transactions).
+- **Passwords, users and tokens from files** that can change without a restart: `password_file`, `user_file`, `token_file`, `read_token_file`. [More](running.md#passwords-and-tokens-from-files).
+- **A cluster file of FoundationDB that is read-only:** FunCache uses a copy in `fdb.state_dir`. [More](running.md#the-cluster-file-of-foundationdb).
+- **A `Dockerfile`** for an image that runs as any user with a read-only file system. [More](running.md#the-container-image).
+- **Metrics of a cache node** that runs by itself: `funcache_node_bytes` and others, on the port of `[health]`.
 
 ### Changed
 
@@ -38,8 +44,10 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 
 ### Fixed
 
+- **A cache node, and a proxy with a `[node]` section, ended when FoundationDB was away at the start.** They wait now, and the proxy serves its clients meanwhile.
 - **`SHOW WARNINGS` and `@@warning_count` after a result from the cache** could give the warnings of an older statement of the same connection. This also holds for a query of a client whose idle connection was used for a refresh in between.
 - **Outdated results of queries with `WITH`,** if a name that it defines is also the name of a table, and the query reads that table in another part. Changes of this table, also by the same session, did not end the result before its time to live. 27.1.1 has this fault.
+- **PostgreSQL: outdated results after `WITH t AS (...) INSERT INTO t ...`,** also `UPDATE` and `DELETE`, if the table has the same name as a part of the `WITH`. With `invalidation.writes`, the write did not end results of that table. 27.1.1 has this fault.
 - **Clients that read slowly held up others that wanted the same large result.** If a result turns out too large to be cached, the waiting clients run the query themselves, at most `max_same_query` at a time. Each now counts only until its answer begins, not until its client has read everything.
 - **With `invalidation.writes`, an outdated result after a write:** if several clients wrote to the same table within about a millisecond on a busy machine, a result from just before one of these writes could be used again, until the next write to the table or the end of its time to live. 27.1.1 has this fault. Following the log of the server (`invalidation.enabled`) is not affected.
 

@@ -4,6 +4,7 @@ use super::bson::{self, Build, elems, get};
 use super::exchange::{ask, rerun};
 use super::login::connect;
 use crate::app::App;
+use crate::log_in;
 use crate::mysql::backend::{Backend, Exec};
 use crate::mysql::wire::Conn;
 use crate::pgsql::auth::proof;
@@ -48,7 +49,7 @@ pub async fn login(b: &Backend, s: &Arc<Server>, user: &str, pw: &str) -> Result
 
 /// Run a query again with the prefetch account. None = there is none.
 pub async fn refresh(app: &App, command: &[u8], max: usize, limit: RunLimit) -> Result<Option<Exec>> {
-    let (Some(user), Some(pw)) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password) else { return Ok(None) };
+    let Some(l) = app.cfg.prefetch.login() else { return Ok(None) };
     let Some(server) = app.backend.servers.now().primary.clone() else { return Ok(None) };
     let old = {
         let mut all = app.mongo.own.lock();
@@ -58,7 +59,7 @@ pub async fn refresh(app: &App, command: &[u8], max: usize, limit: RunLimit) -> 
     };
     let mut own = match old {
         Some(o) => o,
-        None => login(&app.backend, &server, user, pw).await?,
+        None => log_in!(l, |u, p| login(&app.backend, &server, u, p).await)?,
     };
     // Also what clients have read from secondaries: the primary has the newest data.
     let b = elems(command).filter(|e| e.key != b"$readPreference").fold(Build::default(), |b, e| b.raw(e.raw));

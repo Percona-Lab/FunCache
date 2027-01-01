@@ -4,6 +4,7 @@ use crate::app::{Acquired, App, Job, Msg};
 use crate::cache::{Cmd, Entry, Join, Key, Local, Outcome, Spec, Stored, Times};
 use crate::config::Compress;
 use crate::limiter::Work;
+use crate::log_in;
 use crate::mysql::backend::{BackConn, Exec, replay, rerun, reset};
 use crate::mysql::wire::status;
 use crate::sharing::Avg;
@@ -525,11 +526,11 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, cmd: &Cmd, last_us: u64) -> R
             return Ok(Some(x));
         }
     } else if spec.ctx.replayable {
-        if let (Some(u), Some(p)) = (&app.cfg.prefetch.user, &app.cfg.prefetch.password) {
+        if let Some(l) = app.cfg.prefetch.login() {
             let Some(server) = app.backend.servers.now().primary.clone() else { return Ok(None) };
             let (mut b, state) = match app.dedicated.take(&server, spec.ctx.caps, spec.ctx.id) {
                 Some(c) => c,
-                None => (app.backend.login(&server, u, p, spec.ctx.caps).await?, 0),
+                None => (log_in!(l, |u, p| app.backend.login(&server, u, p, spec.ctx.caps).await)?, 0),
             };
             if state != spec.ctx.id {
                 if state != 0 {

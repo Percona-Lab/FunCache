@@ -35,7 +35,7 @@ funcache set query 2c0c9e3f7a514b7e --ttl 1m  # keep results of this pattern for
 
 - **Download** a program for Linux from the [releases](https://github.com/Percona-Lab/FunCache/releases), or build it: [Quick start](../README.md#quick-start)
 - Your database: MySQL and MariaDB ([README](../README.md)), [PostgreSQL](postgresql.md), [MongoDB](mongodb.md)
-- [Where to run it](deployment.md), and [how to watch it](monitoring.md)
+- [Where to run it](deployment.md), [health checks, stopping, containers](running.md), and [how to watch it](monitoring.md)
 
 ## How does it compare?
 

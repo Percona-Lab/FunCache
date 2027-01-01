@@ -11,7 +11,9 @@ use crate::app::App;
 use crate::binlog::Changed;
 use crate::invalidate::{ALL, Abort, Announcer, Catalog, LATE, Roles, VISIBLE};
 use crate::keys::{self, Class, Keys, MAX_KEYS, Value, of_row};
+use crate::log_in;
 use crate::mysql::wire::Conn;
+use crate::secrets::Login;
 use crate::topology::Server;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, Bytes};
@@ -124,10 +126,10 @@ pub async fn read(me: &mut Announcer) -> Result<Infallible> {
     me.place = None;
     let mut servers = app.backend.servers.view.subscribe();
     let server = app.backend.servers.primary(Duration::from_secs(5)).await?;
-    let (user, pw) = app.cfg.invalidation_account(&server.address);
+    let account = app.cfg.invalidation_account(&server.address);
     me.beat.server = server.address.clone();
     let chosen = &app.cfg.invalidation.databases;
-    let mut side = login_any(&app.backend, &server, &user, &pw, chosen).await?;
+    let mut side = log_in!(account, |u, p| login_any(&app.backend, &server, u, p, chosen).await)?;
     let side = &mut side.c;
     let r =
         ask(side, "select pg_catalog.current_setting('wal_level') l, pg_catalog.pg_is_in_recovery()::int r").await?;
@@ -165,7 +167,7 @@ pub async fn read(me: &mut Announcer) -> Result<Infallible> {
             let found = databases(side, chosen, &all).await?;
             all.retain(|db, _| found.contains(db));
             for db in found {
-                all.entry(db.clone()).or_insert_with(|| follow(&app, &server, &user, &pw, db, &wake));
+                all.entry(db.clone()).or_insert_with(|| follow(&app, &server, &account, db, &wake));
             }
         }
         if since.is_none() && cycle <= last {
@@ -294,15 +296,15 @@ async fn databases(c: &mut Conn, chosen: &[String], now: &BTreeMap<String, Follo
     Ok(v)
 }
 
-fn follow(app: &Arc<App>, server: &Arc<Server>, user: &str, pw: &str, db: String, wake: &Arc<Notify>) -> Followed {
+fn follow(app: &Arc<App>, server: &Arc<Server>, account: &Login, db: String, wake: &Arc<Notify>) -> Followed {
     let feed = Arc::new(Feed::default());
     feed.state.lock().why = "connecting".into();
     let (app, server, f, wake) = (app.clone(), server.clone(), feed.clone(), wake.clone());
-    let (user, pw) = (user.to_string(), pw.to_string());
+    let account = account.clone();
     let task = Abort(tokio::spawn(async move {
         let mut pause = 1;
         loop {
-            let Err(e) = one(&app, &server, &user, &pw, &db, &f, &wake).await;
+            let Err(e) = one(&app, &server, &account, &db, &f, &wake).await;
             let was = {
                 let mut s = f.state.lock();
                 s.why = format!("{e:#}");
@@ -331,16 +333,18 @@ fn follow(app: &Arc<App>, server: &Arc<Server>, user: &str, pw: &str, db: String
 async fn one(
     app: &Arc<App>,
     server: &Arc<Server>,
-    user: &str,
-    pw: &str,
+    account: &Login,
     db: &str,
     feed: &Feed,
     wake: &Notify,
 ) -> Result<Infallible> {
     let limit = Duration::from_secs(20);
-    let l = login(&app.backend, server, user, pw, db, &[("replication", "database")]);
+    let l =
+        async { log_in!(account, |u, p| login(&app.backend, server, u, p, db, &[("replication", "database")]).await) };
     let mut stream = tokio::time::timeout(limit, l).await.context("no answer to the login")??;
-    let l = login(&app.backend, server, user, pw, db, &[("search_path", "pg_catalog")]);
+    let l = async {
+        log_in!(account, |u, p| login(&app.backend, server, u, p, db, &[("search_path", "pg_catalog")]).await)
+    };
     let mut side = tokio::time::timeout(limit, l).await.context("no answer to the login")??;
     let mut b = [0u8; 8];
     aws_lc_rs::rand::fill(&mut b).ok().context("random numbers")?;

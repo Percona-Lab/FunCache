@@ -13,6 +13,7 @@ import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, s
 import faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
 from ports import free_port
+from balancer import health, ready, replaced
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get("FUNCACHE", ROOT + "/target/debug/funcache")
@@ -3163,6 +3164,166 @@ def mirror_not_to_the_database_itself():
     eq(mirrored(P)["finished"], 0); eq(q(c, "select 'x'"), (("x",),))
 
 
+# ---------------------------------------------------------------- start and end, as Kubernetes and others do it
+
+def healthy(name, extra="", **kw):
+    h = free_port(); P = Proxy(name, f'[health]\nlisten = "127.0.0.1:{h}"\nmetrics = true\n{extra}', **kw); P.health = h; return P
+
+
+def process(name, kind, conf):
+    """FunCache that need not start properly."""
+    f = f"{TMP}/{name}.toml"; open(f, "w").write(conf); log = f"{TMP}/{name}.log"
+    p = subprocess.Popen([BIN, kind, "-c", f], stderr=open(log, "w"), env={**os.environ, "FUNCACHE_LOG": "debug"}); p.log = lambda: open(log).read(); p.name = name
+    extra_procs.append(p); return p
+
+
+extra_procs = []
+
+
+@test()
+def health_of_a_proxy():
+    """Ready although the database is away: the cache and other groups go on."""
+    r = Relay(); P = healthy("health1", server=f"127.0.0.1:{r.port}", extra="[shutdown]\ndelay = \"1s\"\ndrain = \"5s\"\n")
+    eq(health(P.health, "livez")[0], 200); eq(health(P.health), (200, '{"ready":true,"reasons":[]}')); eq(health(P.health, "v1/status")[0], 404)
+    r.away(); time.sleep(0.5); eq(health(P.health)[0], 200); r.listen()
+    page = health(P.health, "metrics")[1]; assert "funcache_draining 0\n" in page and "funcache_answers_total{db_cluster=" in page, page[:500]
+    c = P.connect(); q(c, "begin"); q(c, "select 1"); P.p.terminate(); until(lambda: health(P.health)[0] == 503, "not ready", 1)
+    eq(json.loads(health(P.health)[1])["reasons"], ["draining"]); eq(health(P.health, "livez")[0], 200); assert "funcache_draining 1\n" in health(P.health, "metrics")[1]
+    P.connect().close()  # As long as load balancers may send somebody.
+    q(c, "commit"); eq(P.p.wait(10), 0)
+    other = Proxy("health2", ""); r = urllib.request.urlopen(f"http://127.0.0.1:{other.admin}/metrics").read(); assert b"funcache_draining 0" in r
+
+
+@test()
+def draining_ends_sessions_in_order():
+    P = healthy("drain1", extra='[shutdown]\ndrain = "5s"\n'); cs = [P.connect() for _ in range(30)]; [q(c, "select 1") for c in cs]
+    trx, temp, long, late = P.connect(), P.connect(), P.connect(), P.connect()
+    q(trx, "begin"); q(trx, "select 1"); q(temp, "create temporary table tmpdrain (a int)"); q(late, "begin"); q(late, "select 1"); t0 = time.time(); got = {}
+    def query(): eq(one(long, "select sleep(2)+1"), 1); got["long"] = time.time() - t0
+    t = threading.Thread(target=query); t.start(); time.sleep(0.2); P.p.terminate(); time.sleep(0.3)
+    try: P.connect(); raise AssertionError("still accepts")
+    except pymysql.err.OperationalError as e: eq(e.args[0], 2003)
+    def gone(c):  # The server has closed it, maybe with a last word.
+        c._sock.settimeout(0.01)
+        try: return c._sock.recv(200, socket.MSG_PEEK)
+        except TimeoutError: return None
+    n = [sum(gone(c) is not None for c in cs)]; time.sleep(0.5); n.append(sum(gone(c) is not None for c in cs)); time.sleep(1.5); n.append(sum(gone(c) is not None for c in cs))
+    assert n[0] < 15 < n[1] + 10 and n[0] < n[2] == 30, n
+    v = one(direct(), "select version()"); said = gone(cs[0])
+    if not MARIADB and tuple(map(int, re.findall(r"\d+", v)[:3])) >= (8, 0, 24): assert said[3] == 0 and said[4] == 255 and int.from_bytes(said[5:7], "little") == 4031, said
+    else: eq(said, b"")
+    eq(gone(temp), None, "with a temporary table: later"); eq(gone(trx), None); q(trx, "select 2"); q(trx, "commit"); until(lambda: gone(trx) is not None, "ends after its transaction", 1)
+    t.join(); assert got, "the query was cut"; eq(P.p.wait(10), 0); took = time.time() - t0; assert 4.5 < took < 8, took
+    log = open(P.log).read(); assert "cut: 1 of app in default" in log, log[-500:]; m = re.search(r"connections ended: (\d+) idle, (\d+) after finishing, (\d+) cut", log); eq(tuple(map(int, m.groups())), (31, 2, 1))
+    return str(n)
+
+
+@test()
+def goodbye_is_understood():
+    """Client libraries take the last word for a lost connection, which pools and applications know how to handle."""
+    P = healthy("drain2", extra='[shutdown]\ndrain = "3s"\n'); a, b = P.connect(), P.connector(); cext = P.connector(use_pure=False) if mysql.connector.HAVE_CEXT else None
+    q(a, "select 1"); P.p.terminate(); time.sleep(1.5); out = []
+    for name, f, codes in (("pymysql", lambda: q(a, "select 1"), (2013, 2006, 4031)), ("connector", lambda: b.cmd_query("select 1"), (2013, 2055, 2006, 4031)), ("C", lambda: cext and cext.cmd_query("select 1"), (2013, 2006, 4031))):
+        try: f(); assert name == "C" and not cext, name
+        except (pymysql.err.OperationalError, mysql.connector.Error) as e: assert e.args[0] in codes, (name, e); out.append(f"{name} {e.args[0]}")
+    eq(P.p.wait(10), 0); return ", ".join(out)
+
+
+@test()
+def second_signal_ends_at_once():
+    P = healthy("drain3", extra='[shutdown]\ndelay = "20s"\ndrain = "20s"\n'); c = P.connect(); q(c, "begin"); q(c, "select 1"); P.p.terminate(); time.sleep(0.5); eq(P.p.poll(), None)
+    P.p.terminate(); eq(P.p.wait(3), 0)
+    P = healthy("drain4"); c = P.connect(); q(c, "begin"); q(c, "select 1"); t = time.time(); P.p.terminate(); eq(P.p.wait(5), 0); assert time.time() - t < 3, "without settings, as before"
+
+
+@test()
+def proxies_replaced_under_load():
+    table("repl"); r = direct(db=DB); q(r, "create table repl_log (id int auto_increment primary key, a int)")
+    def session(port):
+        c = pymysql.connect(host="127.0.0.1", port=port, user="app", password="app-pw", database=DB, read_timeout=15, ssl_disabled=True)
+        def go():
+            try: q(c, "begin")
+            except pymysql.err.OperationalError as e: assert e.args[0] in (2006, 2013, 4031), e; c.close() if c.open else None; return "again"
+            q(c, "/* sqlcache: ttl=5s */ select a from repl where id=1"); q(c, "insert into repl_log (a) values (1)"); q(c, "commit")
+        return go
+    n = replaced(lambda i: healthy(f"repl{i}", extra='[shutdown]\ndelay = "1500ms"\ndrain = "6s"\n'), session)
+    eq(one(r, "select count(*) from repl_log"), n["done"]); return str(n)
+
+
+@test("fdb1")
+def parts_start_in_any_order(_):
+    """FoundationDB, the cluster file and the database come late; nothing ends because of that."""
+    late, state = f"{TMP}/late.cluster", f"{TMP}/late.state"; h, hn, port, pnode = (free_port() for _ in range(4)); r = Relay(); r.away()
+    common = f'[fdb]\ncluster_file = "{late}"\nstate_dir = "{state}%s"\nprefix = "late-{RUN}"\n[shared]\nshare = "always"\n'
+    n = process("late-node", "node", common % "n" + f'[node]\nlisten = "127.0.0.1:{free_port()}"\nsize = "32MB"\nleave_time = "1s"\n[health]\nlisten = "127.0.0.1:{hn}"\nmetrics = true\n')
+    until(lambda: health(hn)[0] == 503, "alive, and not ready", 5); eq(json.loads(health(hn)[1])["reasons"], ["starting"]); eq(health(hn, "livez")[0], 200)
+    # Somebody who stops it now need not wait.
+    x = process("late-stop", "node", open(f"{TMP}/late-node.toml").read().replace(str(hn), str(free_port()))); until(lambda: "no cluster file" in x.log(), "waits", 5); x.terminate(); eq(x.wait(3), 0)
+    shutil.copy(NOFDB, late)
+    until(lambda: json.loads(health(hn)[1])["reasons"] == ["joining"], "has a file, but nobody answers", 10)
+    p = process("late-proxy", "serve", f'listen = "127.0.0.1:{port}"\nbackend.address = "127.0.0.1:{r.port}"\nbackend.tls = "disabled"\n{common % "p"}[admin]\nlisten = "127.0.0.1:{free_port()}"\n[node]\nlisten = "127.0.0.1:{pnode}"\nsize = "32MB"\n[health]\nlisten = "127.0.0.1:{h}"\n')
+    until(lambda: ready(h), "the proxy is ready", 10)
+    conn = lambda: pymysql.connect(host="127.0.0.1", port=port, user="app", password="app-pw", database=DB, ssl_disabled=True, read_timeout=10)
+    try: conn(); raise AssertionError("there is no database")
+    except pymysql.err.OperationalError: pass
+    r.listen(); until(lambda: not raises_any(conn), "serves while FoundationDB is away", 10); eq(json.loads(health(hn)[1])["reasons"], ["joining"])
+    shutil.copy(FDB, late + ".new"); os.replace(late + ".new", late); t = time.time()
+    until(lambda: ready(hn), "joined", 30); took = time.time() - t; until(lambda: p.log().count("MB for results") == 1, "the other one, too", 15)
+    for z in (n, p): eq(z.poll(), None); assert z.log().count("will keep trying") <= 2, z.log()
+    page = health(hn, "metrics")[1]; assert "funcache_node_max_bytes 33554432\n" in page and "funcache_node_foundationdb_available 1\n" in page, page
+    assert open(FDB).read().split("\n")[-2] in open(state + "n/fdb.cluster").read()
+    for z in (n, p): z.terminate(); eq(z.wait(15), 0); assert "panicked" not in z.log()
+    return f"{took:.1f}s after the cluster file"
+
+
+def raises_any(f):
+    try: f().close(); return None
+    except pymysql.err.MySQLError as e: return e
+
+
+@test()
+def starts_without_what_it_cannot_repair():
+    for name, conf, says in (("bad1", '[health]\nlisten = "127.0.0.1:0"\n[monitor]\nuser = "x"\npassword_file = "/nowhere/x"\n', "reading /nowhere/x"),
+                             ("bad2", '[admin]\ntoken = "a"\ntoken_file = "/etc/hostname"\n', "admin.token and admin.token_file: set only one"),
+                             ("bad3", '[health]\nmetrics = true\n', "health.metrics needs health.listen"),
+                             ("bad4", f'[health]\nlisten = "{HOST}:{PORT}"\n', "health.listen")):
+        p = process(name, "serve", conf); assert p.wait(10) != 0; assert says in p.log(), p.log()
+
+
+@test("fdb1")
+def cluster_file_that_cannot_be_written(_):
+    d = f"{TMP}/ro"; os.mkdir(d); shutil.copy(FDB, d + "/fdb.cluster"); os.chmod(d + "/fdb.cluster", 0o444); os.chmod(d, 0o555)
+    P = healthy("rofdb", extra=f'[fdb]\ncluster_file = "{d}/fdb.cluster"\nstate_dir = "{TMP}/rostate"\nprefix = "ro-{RUN}"\n')
+    P.ctl("set", "user", "app", "--ttl", "5s"); assert "app" in P.ctl("rules"); os.chmod(d, 0o755)
+
+
+@test()
+def secrets_in_files():
+    """Passwords and tokens change without a restart, before or after the database."""
+    r = direct(); q(r, "create user filemon@'%' identified by 'first'"); q(r, "create user filemon2@'%' identified by 'second'")
+    for u in ("filemon", "filemon2"): q(r, f"grant {'binlog monitor, slave monitor' if MARIADB else 'replication client'} on *.* to {u}@'%'"); q(r, f"grant select, show view on {DB}.* to {u}@'%'")
+    direct("filemon", "first").close(); direct("filemon2", "second").close()
+    d = f"{TMP}/secret"; os.makedirs(d + "/1")
+    def put(k, **v):  # As Kubernetes does it: the link points to another directory all of a sudden.
+        os.makedirs(f"{d}/{k}", exist_ok=True); [open(f"{d}/{k}/{n}", "w").write(x) for n, x in v.items()]
+        os.symlink(str(k), d + "/new"); os.replace(d + "/new", d + "/now")
+    put(1, user="filemon\n", pw="first\n", token="t1\n", read="r1\n"); R = Relay()
+    P = Proxy("files", f'[monitor]\nuser_file = "{d}/now/user"\npassword_file = "{d}/now/pw"\n[prefetch]\nuser_file = "{d}/now/user"\npassword_file = "{d}/now/pw"\n[admin]\ntoken_file = "{d}/now/token"\nread_token_file = "{d}/now/read"\n', server=f"127.0.0.1:{R.port}")
+    up = lambda t: http(P, "GET", "/v1/servers", token=t)[1]; state = lambda t="t1": [s["state"] for s in up(t)["servers"]] if isinstance(up(t), dict) else up(t)
+    eq(http(P, "GET", "/v1/status", token="t1")[0], 200); eq(http(P, "GET", "/v1/status", token="no")[0], 401); eq(http(P, "GET", "/v1/status")[0], 401)
+    eq(http(P, "POST", "/v1/flush", {"all": True}, token="r1")[0], 403)
+    works = lambda: P.connect().close()
+    until(lambda: not raises_any(P.connect), "the primary is known", 10)
+    def again():  # The monitor has to log in again.
+        R.away(); time.sleep(2.5); R.listen(); until(lambda: not raises_any(P.connect), "monitored again", 15)
+    put(2, user="filemon2", pw="wrong yet", token="t1\nt2\n", read="")
+    for t in ("t1", "t2"): eq(http(P, "GET", "/v1/status", token=t)[0], 200)
+    for t in ("r1", "", "t1\\nt2"): eq(http(P, "GET", "/v1/status", token=t)[0], 401)
+    again(); until(lambda: "the previous one does" in open(P.log).read(), "the previous account goes on", 10)
+    q(r, "drop user filemon@'%'"); put(3, user="filemon2", pw="second", token="t2"); again(); eq(http(P, "GET", "/v1/status", token="t1")[0], 401)
+    log = open(P.log).read(); assert not [x for x in ("first", "second", "wrong yet") if re.search(rf"\b{x}\b", log)], "a password in the log"
+
+
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
     todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "byw1", "auto", "one", "many")) for n in t[1]))]
@@ -3195,7 +3356,7 @@ def main():
             print(f"FAIL  {f.__name__}\n" + "".join(traceback.format_exc().splitlines(True)[-7:]), flush=True)
 
     # Tests that measure time run by themselves; the rest use separate tables and users, so they can overlap.
-    timed = [t for t in todo if re.search("prefetch|coalesc|crash|stalled|not_cacheable", t[0].__name__)]
+    timed = [t for t in todo if re.search("prefetch|coalesc|crash|stalled|not_cacheable|draining|replaced", t[0].__name__)]
     # These need tables whose definitions stay as they are.
     still = [t for t in todo if "by_key" in t[0].__name__]
     list(map(go, still))
@@ -3225,3 +3386,5 @@ if __name__ == "__main__":
                 p.p.kill()
         for n in Node.all:
             n.p.kill()
+        for p in extra_procs:
+            p.kill()

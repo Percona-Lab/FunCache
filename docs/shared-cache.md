@@ -108,7 +108,7 @@ fdbcli --exec "status"
 ```
 
 FoundationDB makes the additional copies while it is running. When it is done, `status` shows `Fault Tolerance - 2 machines` and 5 coordinators. `coordinators auto` is needed: a majority of the coordinators must be there, so with only three
-of them the cluster stops when two of their machines are lost. It also changes `fdb.cluster`, so FunCache and the cache nodes must be allowed to write to that file and its directory.
+of them the cluster stops when two of their machines are lost. It also changes `fdb.cluster`, so FunCache and the cache nodes must be allowed to write to that file and its directory, or have [a copy of their own](running.md#the-cluster-file-of-foundationdb).
 
 **Two copies are enough for most.** The copies are of rules, limits, usage and the list of nodes. Results are kept once in the cache nodes in any case, and while FoundationDB is away, [proxies and nodes go on](#when-foundationdb-is-away).
 Three help if a machine may fail while another one is down for maintenance.
@@ -192,7 +192,7 @@ These measurements and their description were made by an AI assistant and only s
 
 - **Security.** Results travel with TLS 1.3. The certificate of a node and a secret that every proxy must present are in FoundationDB, so there is nothing to set up, but **who can read FoundationDB can read the results**. Allow its port and that of the nodes only between these machines.
 - **Memory only.** If all nodes stop at the same time, the shared results are gone. Restart them one after the other, and none are lost.
-- **`node.leave_time`** has to be enough to send the whole memory: 8 GB in 10 s takes a network of 10 Gbit/s. systemd must wait at least as long (`TimeoutStopSec`).
+- **`node.leave_time`** has to be enough to send the whole memory: 8 GB in 10 s takes a network of 10 Gbit/s. systemd must wait at least as long (`TimeoutStopSec`), see [stopping](running.md#stopping-without-failed-transactions).
 - **Clocks** of the machines must be synchronized. A difference changes the age of results by the same amount.
 - **Upgrades:** nodes and proxies must understand each other. If a new version changes the protocol, the release says so; then a proxy uses only the nodes of its version.
 - **Each server group** has results of its own on the same nodes, and [limits of space](server-groups.md#space) hold over all of them.
