@@ -115,7 +115,7 @@ async fn begin(
     let mut tried: Vec<Arc<Server>> = vec![];
     let (server, mut back) = loop {
         let s = app.backend.choose(reads, app.cfg.reads.fallback, &tried).await?;
-        match login::connect(app, &s).await {
+        match login::connect(&app.backend, &s).await {
             Ok(c) => break (s, c),
             // Another replica may work.
             Err(e) if reads && tried.len() < 3 && !tried.iter().any(|t| Arc::ptr_eq(t, &s)) => {
@@ -130,21 +130,25 @@ async fn begin(
         }
     };
     let (at, open) = (Placed::new(server.clone()), Opened::new(&server));
-    let (user, answer, first) = loop {
-        let Some(m) = login::next(client, &mut back).await? else { return Ok(None) };
-        // While it only watches, it has to follow the primary, too.
-        if app.backend.servers.monitored() && !reads {
-            if app.backend.servers.now().primary.as_ref().is_some_and(|p| !Arc::ptr_eq(p, &server)) {
-                return Ok(None);
+    let start = async {
+        loop {
+            let Some(m) = login::next(client, &mut back).await? else { return Ok(None) };
+            if login::is_hello(&m) || login::is_login(&m) {
+                if let Some((u, answer)) = login::step(app, client, &mut back, &m, peer, reads).await? {
+                    return anyhow::Ok(Some((u, Some(answer), m)));
+                }
+            } else {
+                return Ok(Some((User::default(), None, m)));
             }
         }
-        if login::is_hello(&m) || login::is_login(&m) {
-            if let Some((u, answer)) = login::step(app, client, &mut back, &m, peer).await? {
-                break (u, Some(answer), m);
-            }
-        } else {
-            break (User::default(), None, m);
-        }
+    };
+    let (user, answer, first) = tokio::select! {
+        x = start => match x? {
+            Some(x) => x,
+            None => return Ok(None),
+        },
+        // While it only watches, it has to follow the primary, too. The old one may not answer any more.
+        _ = app.backend.servers.moved(&server), if !reads => return Ok(None),
     };
     let member = Member::new(app.clone());
     let refused = match (member.full(), app.seat(&user.name)) {
@@ -241,6 +245,9 @@ impl Session {
                         }
                         Job::Refresh(job) => {
                             self.q.handle.idle_since.store(0, Relaxed);
+                            if let Cmd::Query(c) = &job.cmd {
+                                self.q.far = self.is_far(c);
+                            }
                             if let Some(behind) = self.q.behind_ms().filter(|_| job.spec.ctx.id == self.q.ctx && idle) {
                                 let limit = self.q.app.db_timeout(&self.q.seat.0, Some(&job.spec.digest));
                                 let max = self.q.app.cfg.cache.max_result.0 as usize;
@@ -299,6 +306,29 @@ impl Session {
         self.session().into_iter().chain([self.me]).collect()
     }
 
+    /// Read from a secondary, unless the client has chosen one itself.
+    fn set_preference(&mut self) -> bool {
+        let pref = self.now.get("$readPreference");
+        let of = |p: &bson::Elem| bson::get(p.doc()?, "mode").and_then(|m| m.str().map(String::from));
+        if pref.is_some_and(|p| of(&p).is_some_and(|m| !m.starts_with("primary"))) {
+            return false;
+        }
+        let rest = elems(&self.now.body).filter(|e| e.key != b"$readPreference");
+        let b = rest.fold(Build::default(), |b, e| b.raw(e.raw));
+        let b = b.doc("$readPreference", &Build::default().str("mode", "secondaryPreferred").end());
+        match Msg::parse(self.now.with(&b.end())) {
+            Ok(m) => self.now = m,
+            Err(_) => return false,
+        }
+        true
+    }
+
+    /// See `Core::far`.
+    fn is_far(&self, body: &[u8]) -> bool {
+        let router = || self.q.server.seen.load().facts.as_ref().is_none_or(|f| f.router);
+        bson::get(body, "$readPreference").is_some_and(|p| !shape::primary(&p)) && router()
+    }
+
     async fn answer(&mut self, doc: &[u8]) -> Result<()> {
         if self.now.wants_answer() {
             self.client.send(&self.now.answer(doc)).await?;
@@ -307,11 +337,16 @@ impl Session {
     }
 
     async fn command(&mut self, raw: Bytes) -> Result<()> {
-        let m = self.now.clone();
-        let name = m.command();
+        let (mut m, mut raw) = (self.now.clone(), raw);
         if login::is_hello(&m) || login::is_login(&m) {
             return self.login(&m).await;
         }
+        // Drivers don't know that this port is for secondaries, which answer only those who want that.
+        if self.reads && m.old.is_none() && m.get("autocommit").is_none() && self.set_preference() {
+            (m, raw) = (self.now.clone(), self.now.raw.clone());
+        }
+        self.q.far = self.is_far(&m.body);
+        let name = m.command();
         if m.old.is_some() {
             let why = "FunCache supports only the protocol since MongoDB 3.6";
             return self.answer(&failure(352, "UnsupportedOpQueryCommand", why)).await;
@@ -344,7 +379,7 @@ impl Session {
         if d.shape.kind == Kind::Select && d.shape.block.is_none() && !inside && m.wants_answer() {
             let directive = shape::directive(&m);
             let mut h = self.q.keyer.clone();
-            h.update(b"M");
+            h.update(if self.q.far { b"F" } else { b"M" });
             shape::canon(&m, &mut h);
             let unknown = d.shape.tables_unknown;
             self.q.since = self.q.app.mongo.writes.floor(&self.who(), &d.shape.tables, unknown);
@@ -358,6 +393,10 @@ impl Session {
     async fn other(&mut self, raw: Bytes, d: Arc<Digest>, inside: bool) -> Result<()> {
         if query::blocked(self, &raw, &d).await? {
             return Ok(());
+        }
+        if self.reads && d.shape.kind == Kind::Write {
+            let why = "this port is for reading only (FunCache)";
+            return self.answer(&failure(20, "IllegalOperation", why)).await;
         }
         let key = self.now.command().key.to_vec();
         self.q.count(&d, Err(d.shape.block.filter(|_| !inside).map_or(No::InTransaction, No::Block)));
@@ -413,7 +452,8 @@ impl Session {
 
     async fn login(&mut self, m: &Msg) -> Result<()> {
         let app = self.q.app.clone();
-        let Some((u, answer)) = login::step(&app, &mut self.client, &mut self.back, m, self.peer).await? else {
+        let Some((u, answer)) = login::step(&app, &mut self.client, &mut self.back, m, self.peer, self.reads).await?
+        else {
             return Ok(());
         };
         if u != self.user {

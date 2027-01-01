@@ -1,11 +1,14 @@
 //! MongoDB. See docs/design-mongodb.md.
 
+pub mod auth;
 pub mod bson;
+pub mod changes;
 pub mod cursors;
 pub mod exchange;
 pub mod login;
 pub mod session;
 pub mod shape;
+pub mod topology;
 pub mod wire;
 
 use crate::stats::now_ms;
@@ -18,8 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct State {
     pub cursors: cursors::Cursors,
     pub writes: Writes,
-    /// Servers that have refused TLS, which nobody had asked for, and until when that is remembered.
-    pub plain: DashMap<String, u64>,
 }
 
 /// When clients last wrote, and what transactions have written so far.

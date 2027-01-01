@@ -79,6 +79,8 @@ pub struct Backend {
     idle: Mutex<Vec<Idle>>,
     pub connects: AtomicU64,
     next_source: AtomicU64,
+    /// MongoDB: servers that don't want TLS, and until when to remember that.
+    pub plain: dashmap::DashMap<String, u64>,
 }
 
 impl Backend {
@@ -93,6 +95,7 @@ impl Backend {
             anyhow::ensure!(s.name.is_some(), "backend.address: bad host name in {}", s.address);
         }
         Ok(Backend {
+            plain: Default::default(),
             cfg: cfg.clone(),
             pool_cfg: pool.clone(),
             tls,

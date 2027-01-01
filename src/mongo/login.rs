@@ -64,9 +64,8 @@ pub async fn first(port: &Port, client: &mut Conn, peer: &mut Peer) -> Result<bo
 /// How long it is remembered that a server does not want TLS.
 const PLAIN_MS: u64 = 60_000;
 
-pub async fn connect(app: &App, s: &Arc<Server>) -> Result<Conn> {
-    let b: &Backend = &app.backend;
-    let plain = &app.mongo.plain;
+pub async fn connect(b: &Backend, s: &Arc<Server>) -> Result<Conn> {
+    let plain = &b.plain;
     let go = async {
         let mut c = Conn::new(b.dial(&s.address).await?);
         // MongoDB has no message to ask for TLS: it either starts with that, or not.
@@ -149,8 +148,12 @@ async fn identity(back: &mut Conn) -> Result<User> {
     let Some(u) = list.and_then(|l| elems(l.array()?).next()) else { return Ok(User::default()) };
     let of = |k: &str| get(u.val, k).and_then(|v| v.str()).unwrap_or("");
     let (name, db) = (of("user"), of("db"));
-    let short = matches!(db, "admin" | "$external");
-    Ok(User { name: if short { name.into() } else { format!("{db}.{name}") }, account: format!("{name}@{db}") })
+    Ok(User { name: short(name, db), account: format!("{name}@{db}") })
+}
+
+/// The name of a user for rules.
+pub fn short(name: &str, db: &str) -> String {
+    if matches!(db, "admin" | "$external") { name.into() } else { format!("{db}.{name}") }
 }
 
 /// One step of a login. The user, if that was the last one; the client gets the second part when he is let in.
@@ -160,6 +163,7 @@ pub async fn step(
     back: &mut Conn,
     m: &Msg,
     peer: Peer,
+    reads: bool,
 ) -> Result<Option<(User, Vec<u8>)>> {
     let exposed = client.is_secure() && !back.is_secure() && !back.is_local() && !app.cfg.backend.cleartext_logins;
     let how = m.get("mechanism").and_then(|e| e.str()).unwrap_or("");
@@ -173,6 +177,12 @@ pub async fn step(
         return Ok(None);
     }
     let r = forward(back, m).await?;
+    // Not the primary any more. The driver tries again, and then there may be another one.
+    let member = is_hello(m) && !reads && r.get("setName").is_some();
+    ensure!(
+        !member || ["isWritablePrimary", "ismaster"].iter().any(|k| r.get(k).is_some_and(|p| p.yes())),
+        "no primary"
+    );
     let failed = said(&r.body).error.is_some();
     let spec = r.get("speculativeAuthenticate").and_then(|s| s.doc());
     let done = !failed

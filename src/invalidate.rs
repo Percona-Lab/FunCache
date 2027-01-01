@@ -33,6 +33,10 @@ pub const ALL: &str = "*";
 pub const LATE: Duration = Duration::from_secs(5);
 /// So long can a change be in the log before others see it. Then look at everything again.
 pub const VISIBLE: Duration = Duration::from_secs(30);
+/// Between the name of a collection of MongoDB and the number of a document in it: only this one has changed.
+pub const DOC: char = '\u{2}';
+/// So many changed documents are remembered for a collection. What is older counts as changed.
+const MAX_DOCS: usize = 10_000;
 /// More tables than this are not listed one by one.
 pub const MAX_LIST: usize = 500;
 const MAX_TABLES: usize = 100_000;
@@ -77,6 +81,47 @@ struct Mark {
     spoiled: u64,
     /// When a client of this proxy last wrote to it. Only with `invalidation.writes`.
     written: u64,
+    /// Number of the last change that is not about single documents.
+    whole: u64,
+    docs: Option<Box<Docs>>,
+}
+
+/// Changed documents, by a hash of their `_id`, and the number of the last change.
+#[derive(Default)]
+struct Docs {
+    seqs: HashMap<u64, u64>,
+    /// Of changes up to this number, the documents are not known any more.
+    since: u64,
+}
+
+impl Mark {
+    /// Has anything changed after `pos` that this query reads? `pin`: the query, if it is about single documents.
+    fn concerns(&self, pos: u64, pin: Option<&[u8]>) -> bool {
+        if self.seq <= pos {
+            return false;
+        }
+        let (Some(q), Some(d)) = (pin, &self.docs) else { return true };
+        if self.whole > pos || d.since > pos {
+            return true;
+        }
+        let ids = crate::mongo::shape::documents(q);
+        ids.is_empty() || ids.iter().any(|i| d.seqs.get(i).is_some_and(|s| *s > pos))
+    }
+    fn mark(&mut self, seq: u64, doc: Option<u64>) {
+        match doc {
+            None => self.whole = self.whole.max(seq),
+            Some(i) => {
+                let d = self.docs.get_or_insert_default();
+                if d.seqs.len() >= MAX_DOCS && !d.seqs.contains_key(&i) {
+                    // Those of the same batch as the last change may still come.
+                    (d.since, d.seqs) = (self.seq, HashMap::new());
+                }
+                let s = d.seqs.entry(i).or_default();
+                *s = seq.max(*s);
+            }
+        }
+        self.seq = self.seq.max(seq);
+    }
 }
 
 #[derive(Serialize)]
@@ -174,6 +219,10 @@ impl Changes {
         }
     }
 
+    /// Do results end with changes?
+    pub fn ends_results(&self) -> bool {
+        self.on || self.writes
+    }
     /// For a query that starts now, on data from this time: the changes that it sees for sure.
     pub fn position(&self, created: u64, behind_ms: u64) -> u64 {
         if !self.on {
@@ -188,13 +237,14 @@ impl Changes {
     }
 
     /// Does a result still show the data as it is, or as old as is accepted?
-    pub fn check(&self, s: &Times, user: &str, tables: &[String], mins: &Mins) -> Result<(), Old> {
+    /// `pin`: see `Mark::concerns`.
+    pub fn check(&self, s: &Times, user: &str, tables: &[String], mins: &Mins, pin: Option<&[u8]>) -> Result<(), Old> {
         if !self.on {
             return Ok(());
         }
         self.allowed(user, s.pos)?;
         let age = now_ms().saturating_sub(s.created);
-        self.changed(s, age, tables, mins)?;
+        self.changed(s, age, tables, mins, pin)?;
         self.confirmed(age, tables, mins)
     }
     /// The same for a result in local memory, which remembers what has been checked.
@@ -211,17 +261,20 @@ impl Changes {
         }
         let age = now_ms().saturating_sub(e.s.created);
         if !done {
-            self.changed(&e.s, age, tables, mins)?;
+            // What has been looked at before does not count again.
+            let s = Times { pos: e.s.pos.max(e.checked.load(Relaxed)), ..e.s };
+            self.changed(&s, age, tables, mins, e.pin())?;
             // Accepted for its age only: look again next time.
-            if self.changed(&e.s, u64::MAX, tables, mins).is_ok() {
+            if self.changed(&s, u64::MAX, tables, mins, e.pin()).is_ok() {
                 e.checked.store(seq, Relaxed);
             }
         }
         self.confirmed(age, tables, mins)
     }
     /// Is there any change that will count sooner or later?
-    pub fn any(&self, s: &Times, tables: &[String], mins: &Mins) -> bool {
-        self.on && self.changed(s, u64::MAX, tables, mins).is_err()
+    pub fn any(&self, e: &Entry) -> bool {
+        let s = Times { pos: e.s.pos.max(e.checked.load(Relaxed)), ..e.s };
+        self.on && self.changed(&s, u64::MAX, e.spec.tables(), &e.spec.mins, e.pin()).is_err()
     }
     /// Has the user kept all privileges since? Otherwise the server has to decide again.
     pub fn allowed(&self, user: &str, pos: u64) -> Result<(), Old> {
@@ -259,7 +312,7 @@ impl Changes {
     fn written_since(&self, s: &Times) -> bool {
         self.writes && self.written.load(Acquire) >= s.created
     }
-    fn changed(&self, s: &Times, age: u64, tables: &[String], mins: &Mins) -> Result<(), Old> {
+    fn changed(&self, s: &Times, age: u64, tables: &[String], mins: &Mins, pin: Option<&[u8]>) -> Result<(), Old> {
         let (pos, created) = (s.pos, s.created);
         if pos >= self.seq.load(Acquire) && !self.written_since(s) {
             return Ok(());
@@ -271,7 +324,7 @@ impl Changes {
             return Err(Old::Changed(age, None));
         }
         for (i, t) in tables.iter().enumerate() {
-            if age >= mins.each[i] && self.tables.get(t).is_some_and(|m| m.seq > pos || m.written >= created) {
+            if age >= mins.each[i] && self.tables.get(t).is_some_and(|m| m.concerns(pos, pin) || m.written >= created) {
                 return Err(Old::Changed(age, Some(i)));
             }
         }
@@ -336,12 +389,16 @@ impl Changes {
                     self.lost.fetch_add(1, Release);
                     continue;
                 }
+                let (t, doc) = match t.split_once(DOC) {
+                    Some((t, i)) => (t, u64::from_str_radix(i, 16).ok()),
+                    None => (t.as_str(), None),
+                };
                 self.stats.trace.changed(t, false);
                 if t == ALL || self.tables.len() >= MAX_TABLES && !self.tables.contains_key(t) {
                     self.all.fetch_max(*seq, Relaxed);
                 } else {
-                    let mut m = self.tables.entry(t.clone()).or_default();
-                    m.seq = m.seq.max(*seq);
+                    let mut m = self.tables.entry(t.into()).or_default();
+                    m.mark(*seq, doc);
                     (m.changes, m.at) = (m.changes + 1, now);
                 }
             }
@@ -625,6 +682,9 @@ impl Announcer {
         let app = self.app.clone();
         if app.postgresql() {
             return crate::pgsql::changes::read(self).await;
+        }
+        if app.mongodb() {
+            return crate::mongo::changes::read(self).await;
         }
         let mut servers = app.backend.servers.view.subscribe();
         let server = app.backend.servers.primary(Duration::from_secs(5)).await?;
@@ -1107,19 +1167,22 @@ mod tests {
         let c = Changes::new(&cfg, Default::default());
         let t: Vec<String> = vec!["d.a".into(), "d.b".into()];
         let (s, now) = (|age: u64| stored(now_ms() - age, 0), mins(&[0, 0], false));
-        assert!(c.working() && c.check(&s(5_000), "u", &t, &now).is_ok());
+        assert!(c.working() && c.check(&s(5_000), "u", &t, &now, None).is_ok());
         c.wrote(Some("d.c"));
-        assert_eq!(c.check(&s(1_000), "u", &t, &now), Ok(()));
+        assert_eq!(c.check(&s(1_000), "u", &t, &now, None), Ok(()));
         // Nobody knows what it reads.
-        assert!(c.check(&s(1_000), "u", &t, &mins(&[0, 0], true)).is_err());
+        assert!(c.check(&s(1_000), "u", &t, &mins(&[0, 0], true), None).is_err());
         c.wrote(Some("d.b"));
-        assert!(matches!(c.check(&s(1_000), "u", &t, &now), Err(Old::Changed(_, Some(1)))));
-        assert!(c.any(&s(1_000), &t, &mins(&[0, 60_000], false)));
-        assert_eq!(c.check(&s(1_000), "u", &t, &mins(&[0, 60_000], false)), Ok(()));
-        assert_eq!(c.check(&stored(now_ms() + 1, 0), "u", &t, &now), Ok(()));
+        assert!(matches!(c.check(&s(1_000), "u", &t, &now, None), Err(Old::Changed(_, Some(1)))));
+        assert!(c.changed(&s(1_000), u64::MAX, &t, &mins(&[0, 60_000], false), None).is_err());
+        assert_eq!(c.check(&s(1_000), "u", &t, &mins(&[0, 60_000], false), None), Ok(()));
+        assert_eq!(c.check(&stored(now_ms() + 1, 0), "u", &t, &now, None), Ok(()));
         // By a procedure: could be any table.
         c.wrote(None);
-        assert!(matches!(c.check(&s(1_000), "u", &["d.x".into()], &mins(&[0], false)), Err(Old::Changed(_, None))));
+        assert!(matches!(
+            c.check(&s(1_000), "u", &["d.x".into()], &mins(&[0], false), None),
+            Err(Old::Changed(_, None))
+        ));
         assert_eq!((c.list(9).len(), c.list(9)[0].changes), (2, 1));
     }
 
@@ -1131,27 +1194,33 @@ mod tests {
         c.working.store(true, Relaxed);
         c.apply(news(1, &["d.a"]));
         c.apply(news(2, &["d.c"]));
-        assert_eq!(c.check(&stored(now, 1), "u", &t, &mins(&[0, 0], false)), Ok(()));
-        assert!(matches!(c.check(&stored(now, 0), "u", &t, &mins(&[0, 0], false)), Err(Old::Changed(_, Some(0)))));
+        assert_eq!(c.check(&stored(now, 1), "u", &t, &mins(&[0, 0], false), None), Ok(()));
+        assert!(matches!(
+            c.check(&stored(now, 0), "u", &t, &mins(&[0, 0], false), None),
+            Err(Old::Changed(_, Some(0)))
+        ));
         // Nobody knows what it reads.
-        assert!(matches!(c.check(&stored(now, 1), "u", &t, &mins(&[0, 0], true)), Err(Old::Changed(_, None))));
-        assert_eq!(c.check(&stored(now, 2), "u", &t, &mins(&[0, 0], true)), Ok(()));
+        assert!(matches!(c.check(&stored(now, 1), "u", &t, &mins(&[0, 0], true), None), Err(Old::Changed(_, None))));
+        assert_eq!(c.check(&stored(now, 2), "u", &t, &mins(&[0, 0], true), None), Ok(()));
         // Young enough, for this table only.
         let s = stored(now - 3_000, 0);
-        assert_eq!(c.check(&s, "u", &t, &mins(&[60_000, 0], false)), Ok(()));
-        assert!(c.any(&s, &t, &mins(&[60_000, 0], false)));
-        assert!(c.check(&s, "u", &t, &mins(&[1_000, 0], false)).is_err());
+        assert_eq!(c.check(&s, "u", &t, &mins(&[60_000, 0], false), None), Ok(()));
+        assert!(c.changed(&s, u64::MAX, &t, &mins(&[60_000, 0], false), None).is_err());
+        assert!(c.check(&s, "u", &t, &mins(&[1_000, 0], false), None).is_err());
         c.apply(news(3, &["d.b"]));
-        assert!(matches!(c.check(&s, "u", &t, &mins(&[60_000, 0], false)), Err(Old::Changed(_, Some(1)))));
+        assert!(matches!(c.check(&s, "u", &t, &mins(&[60_000, 0], false), None), Err(Old::Changed(_, Some(1)))));
         c.apply(news(4, &[ALL]));
-        assert!(matches!(c.check(&stored(now - 9, 3), "u", &t, &mins(&[0, 0], false)), Err(Old::Changed(_, None))));
-        assert_eq!(c.check(&stored(now, 4), "u", &t, &mins(&[0, 0], false)), Ok(()));
+        assert!(matches!(
+            c.check(&stored(now - 9, 3), "u", &t, &mins(&[0, 0], false), None),
+            Err(Old::Changed(_, None))
+        ));
+        assert_eq!(c.check(&stored(now, 4), "u", &t, &mins(&[0, 0], false), None), Ok(()));
         // Changes are not known any more.
         c.working.store(false, Relaxed);
-        assert_eq!(c.check(&stored(now, 4), "u", &t, &mins(&[0, 0], false)), Ok(()));
+        assert_eq!(c.check(&stored(now, 4), "u", &t, &mins(&[0, 0], false), None), Ok(()));
         let s = stored(now - 20_000, 4);
-        assert_eq!(c.check(&s, "u", &t, &mins(&[0, 0], false)), Err(Old::Unconfirmed));
-        assert_eq!(c.check(&s, "u", &t, &mins(&[60_000, 60_000], false)), Ok(()));
+        assert_eq!(c.check(&s, "u", &t, &mins(&[0, 0], false), None), Err(Old::Unconfirmed));
+        assert_eq!(c.check(&s, "u", &t, &mins(&[60_000, 60_000], false), None), Ok(()));
     }
 
     #[test]
@@ -1169,9 +1238,35 @@ mod tests {
     }
 
     #[test]
+    fn single_documents() {
+        use crate::mongo::{bson::Build, shape::documents};
+        let c = changes();
+        let q = |i: i32| {
+            let b = Build::default().str("find", "a");
+            b.doc("filter", &Build::default().int("_id", i).end()).end()
+        };
+        let (q5, q6) = (q(5), q(6));
+        let doc = |i: i32| format!("d.a{DOC}{:016x}", documents(&q(i))[0]);
+        let changed = |pos, q: Option<&[u8]>| {
+            c.changed(&stored(now_ms(), pos), 0, &["d.a".into()], &mins(&[0], false), q).is_err()
+        };
+        c.apply(news(1, &[&doc(5)]));
+        assert_eq!([changed(0, Some(&q5)), changed(0, Some(&q6)), changed(0, None)], [true, false, true]);
+        assert_eq!([changed(1, Some(&q5)), changed(1, None)], [false, false]);
+        c.apply(news(2, &["d.a"]));
+        assert_eq!([changed(1, Some(&q6)), changed(2, Some(&q6))], [true, false]);
+        // Too many to remember each.
+        (0..=MAX_DOCS as i32).for_each(|i| c.apply(news(3, &[&doc(100 + i)])));
+        assert_eq!([changed(2, Some(&q6)), changed(3, Some(&q6))], [true, false]);
+        c.apply(news(4, &[&doc(6)]));
+        assert_eq!([changed(3, Some(&q5)), changed(3, Some(&q6))], [false, true]);
+    }
+
+    #[test]
     fn lost_privileges() {
         let c = changes();
-        let me = |c: &Changes, u: &str, pos| c.check(&stored(now_ms(), pos), u, &["d.a".into()], &mins(&[0], false));
+        let me =
+            |c: &Changes, u: &str, pos| c.check(&stored(now_ms(), pos), u, &["d.a".into()], &mins(&[0], false), None);
         c.apply(news(5, &["d.b"]));
         assert_eq!(me(&c, "a", 4), Ok(()));
         let mark = |u: &str| format!("{USER}{u}");

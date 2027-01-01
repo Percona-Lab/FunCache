@@ -45,6 +45,7 @@ compression_level = 3
 # but never makes any. MySQL:   GRANT REPLICATION CLIENT ON *.* and GRANT SELECT ON performance_schema.*
 #                     MariaDB: GRANT SLAVE MONITOR, REPLICATION MASTER ADMIN, PROCESS ON *.*
 #                     PostgreSQL: GRANT pg_monitor
+#                     MongoDB: needs none
 # user = "funcache_mon"
 # password = "..."
 interval = "1s"
@@ -146,6 +147,7 @@ in_transaction = "never"
 #   MySQL:   GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, REPLICATION CLIENT ON *.*
 #   MariaDB: GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, BINLOG MONITOR ON *.*
 # PostgreSQL needs wal_level = logical, and a role with LOGIN REPLICATION. See docs/postgresql.md.
+# MongoDB needs a replica set or a sharded cluster, and a role of its own. See docs/mongodb.md.
 enabled = false
 # Or, without the binary log: stop using a result when a write to one of its tables passes through FunCache. Needs no
 # account and no settings on the server, but misses writes that take another way.

@@ -1,6 +1,6 @@
 # MongoDB: design
 
-> **January 2027, being built.** Steps 1 to 3 [below](#order-of-work) work and have tests with a single server, a replica set and a sharded cluster; the others do not exist yet. What was measured is marked as such: MongoDB 8.3.18 and PyMongo 4.20 on one machine. Written with an AI assistant; it may
+> **January 2027, being built.** Steps 1 to 5 [below](#order-of-work) work ([how to use it](mongodb.md)) and have tests with a single server, a replica set and a sharded cluster; the others do not exist yet. What was measured is marked as such: MongoDB 8.3.18 and PyMongo 4.20 on one machine. Written with an AI assistant; it may
 > contain mistakes.
 
 The aim is the same as for [MySQL](design.md) and [PostgreSQL](postgresql.md): a transparent proxy that does not change what an application sees, knows no passwords, caches only what it has been told to, and ends results when their data
@@ -39,7 +39,7 @@ So we found no proxy that caches and also follows changes from any source.
 ### What we take from them
 
 1. **Queries for one document, by `_id`, end only with that document.** In SQL we know only the table. Here each event has the `_id` of its document, and finding a document by `_id` is the most usual query. So a busy collection does not empty the cache. The idea is from client-query-cache; it
-   needs no extra account, option or setting. First for changes, then also for a session's own writes.
+   needs no extra account, option or setting. Done for changes; still to do for a session's own writes.
 2. **The hash of the server beside our number of a pattern** (`queryShapeHash`), so that a query can be found in the slow log, the profiler and `explain`.
 3. **What to look out for, in the report:** patterns that read from all shards, have no limit, or return very many documents.
 4. **Rules by application.** Drivers say the name of the application (`appName`) when they connect. So "not more than 2 at once from Compass" is possible, which SQL has nothing for.
@@ -120,7 +120,7 @@ could come from the cache on a busy server.
 | Sharded cluster, **one stream for each shard**, through `mongos` | `$_passthroughToShard` | **0.2 ms, worst 0.7 ms** |
 | Single server without replication | has no log | writes through the proxy only |
 
-A cache does not need the order between shards, so it takes one stream for each. The option is not documented, so FunCache checks at the start whether it works, and otherwise uses the documented stream and says how late it can be.
+A cache does not need the order between shards, so it takes one stream for each. The option is not documented, so FunCache checks at the start whether it works, and otherwise uses the documented stream. Then it is often not known for more than 5 s whether something has changed, so results are not used, except with a minimum TTL.
 To get a log from a single server, make it a replica set with one member.
 
 - **All kinds of changes** were seen, with `showExpandedEvents`: inserts, updates and deletes, also in capped collections; transactions; `$out` (as a rename over the old collection) and `$merge`; indexes, validators, views, `drop`, `dropDatabase`.
@@ -129,7 +129,7 @@ To get a log from a single server, make it a replica set with one member.
 - **After a change of the primary** writes can be undone that results have seen, without an event. So a new term counts as a change of everything.
 - **If the place in the log is lost**, the same.
 - **Views and `$lookup`** end with the collections behind them.
-- **Privileges** that were taken away: change streams leave out the `admin` database. So they last until the TTL, or until `funcache flush`; to be looked at again.
+- **Privileges** that were taken away: change streams leave out the `admin` database. So FunCache asks for all users and roles every 5 seconds, and compares.
 
 ## Servers
 

@@ -262,6 +262,67 @@ pub fn full(db: &str, coll: &str) -> String {
     format!("{db}.{coll}").to_lowercase()
 }
 
+/// A number for an `_id`, the same for all values that the server takes for equal. None = there may be others.
+pub fn document(id: &Elem) -> Option<u64> {
+    let n = id.int().filter(|n| id.t != 1 || id.val == (*n as f64).to_le_bytes());
+    let hash = |t: u8, v: &[u8]| xxhash_rust::xxh3::xxh3_64_with_seed(v, t as u64);
+    match (id.t, n) {
+        (_, Some(n)) => Some(hash(1, &n.to_le_bytes())),
+        // -0.0 is 0.
+        (1, None) if id.val == (-0.0f64).to_le_bytes() => Some(hash(1, &[0; 8])),
+        (1 | 2 | 5 | 7 | 8 | 9 | 17, None) => Some(hash(id.t, id.val)),
+        _ => None,
+    }
+}
+
+/// At most so many in a list.
+const MAX_IDS: usize = 100;
+
+/// The documents that a query reads, if it can't read any others: `_id` is one value, or in a list of them. Empty = it
+/// may read all of the collection.
+pub fn documents(cmd: &[u8]) -> Vec<u64> {
+    let of = |filter: &[u8]| -> Option<Vec<u64>> {
+        let id = get(filter, "_id")?;
+        let Some(d) = id.doc() else { return Some(vec![document(&id)?]) };
+        let op = elems(d).next().filter(|_| elems(d).count() == 1)?;
+        match op.key {
+            b"$eq" => Some(vec![document(&op)?]),
+            b"$in" => {
+                let all = elems(op.array()?);
+                let v: Option<Vec<u64>> = all.take(MAX_IDS + 1).map(|e| document(&e)).collect();
+                v.filter(|v| v.len() <= MAX_IDS)
+            }
+            _ => None,
+        }
+    };
+    let find = || {
+        let c = elems(cmd).next()?;
+        // Other rules for what is equal.
+        if c.str().is_none() || get(cmd, "collation").is_some() {
+            return None;
+        }
+        match c.key {
+            b"find" => of(get(cmd, "filter")?.doc()?),
+            b"count" | b"distinct" => of(get(cmd, "query")?.doc()?),
+            b"aggregate" => {
+                let mut ids = None;
+                for (i, s) in elems(get(cmd, "pipeline")?.array()?).enumerate() {
+                    let s = elems(s.doc()?).next()?;
+                    match s.key {
+                        b"$match" if i == 0 => ids = of(s.doc()?),
+                        b"$match" | b"$project" | b"$set" | b"$addFields" | b"$unset" | b"$limit" | b"$skip"
+                        | b"$sort" | b"$group" | b"$unwind" | b"$count" | b"$replaceRoot" | b"$replaceWith" => {}
+                        _ => return None,
+                    }
+                }
+                ids
+            }
+            _ => None,
+        }
+    };
+    find().unwrap_or_default()
+}
+
 struct Look<'a> {
     db: &'a str,
     reads: Vec<String>,
@@ -357,6 +418,14 @@ impl Look<'_> {
             }
         }
     }
+}
+
+/// What a view reads, and whether that is all.
+pub fn view(db: &str, options: &[u8]) -> (Vec<String>, bool) {
+    let mut l = Look { db, reads: vec![], writes: vec![], unknown: false, block: None, nondeterministic: false };
+    l.read(get(options, "viewOn"));
+    l.stages(get(options, "pipeline"), 0);
+    (l.reads, !l.unknown)
 }
 
 /// Commands that change no data and no rights.
@@ -467,6 +536,7 @@ pub fn shape(m: &Msg) -> Shape {
         block: l.block,
         functions: vec![],
         nondeterministic: l.nondeterministic,
+        pinned: kind == Kind::Select && !documents(&m.body).is_empty(),
     }
 }
 
@@ -492,9 +562,18 @@ pub fn canon(m: &Msg, h: &mut blake3::Hasher) {
     }
 }
 
+/// Does this read preference want the primary?
+pub fn primary(p: &Elem) -> bool {
+    p.doc().is_some_and(|d| get(d, "mode").is_some_and(|m| m.str() == Some("primary")))
+}
+
 /// The command as it can be repeated at any time.
 pub fn plain(m: &Msg) -> Vec<u8> {
     let b = elems(&m.body).filter(|e| !ASIDE.contains(&e.key)).fold(super::bson::Build::default(), |b, e| b.raw(e.raw));
+    let b = match m.get("$readPreference").filter(|p| !primary(p)) {
+        Some(p) => b.raw(p.raw),
+        None => b,
+    };
     let level = m.get("readConcern").and_then(|r| get(r.doc()?, "level"));
     match level {
         Some(l) => b.doc("readConcern", &super::bson::Build::default().raw(l.raw).end()),
@@ -586,6 +665,34 @@ mod tests {
         assert_eq!(of("find", r#"{"readConcern": {"level": "majority"}}"#).block, None);
         assert_eq!((of("ping", "{}").kind, of("dropDatabase", "{}").tables_unknown), (Kind::Other, true));
         assert_eq!(of("bulkWrite", r#"{"nsInfo": [{"ns": "x.Y"}, {"ns": "x.z"}]}"#).tables, ["x.y", "x.z"]);
+    }
+
+    #[test]
+    fn single_documents() {
+        let of = |n: &str, more: &str| documents(&cmd(n, "a", j(more)).body);
+        let one = of("find", r#"{"filter": {"_id": 5, "x": 1}}"#);
+        assert_eq!(one.len(), 1);
+        assert_eq!(of("find", r#"{"filter": {"_id": {"$eq": 5}}}"#), one);
+        assert_eq!(of("count", r#"{"query": {"_id": {"$in": [5]}}}"#), one);
+        assert_eq!(of("aggregate", r#"{"pipeline": [{"$match": {"_id": 5}}, {"$project": {"a": 1}}]}"#), one);
+        for (n, q) in [
+            ("find", r#"{"filter": {"x": 5}}"#),
+            ("find", r#"{"filter": {"_id": {"$gt": 5}}}"#),
+            ("find", r#"{"filter": {"_id": {"$in": [5], "$gt": 1}}}"#),
+            ("find", r#"{"filter": {"_id": 5}, "collation": {"locale": "en"}}"#),
+            ("aggregate", r#"{"pipeline": [{"$match": {"_id": 5}}, {"$unionWith": "a"}]}"#),
+            ("aggregate", r#"{"pipeline": [{"$project": {"_id": "$x"}}, {"$match": {"_id": 5}}]}"#),
+        ] {
+            assert!(of(n, q).is_empty(), "{q}");
+        }
+        // 5, 5.0 and NumberLong(5) are the same document.
+        let id = |b: Build| document(&get(&b.end(), "_id").unwrap());
+        let n = id(Build::default().int("_id", 5));
+        assert_eq!((id(Build::default().double("_id", 5.0)), id(Build::default().long("_id", 5))), (n, n));
+        assert_ne!(id(Build::default().double("_id", 5.5)), n);
+        assert_eq!(id(Build::default().double("_id", -0.0)), id(Build::default().int("_id", 0)));
+        assert_ne!(id(Build::default().str("_id", "5")), n);
+        assert_eq!(id(Build::default().doc("_id", &[5, 0, 0, 0, 0])), None);
     }
 
     #[test]

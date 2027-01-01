@@ -340,7 +340,7 @@ fn due_now(app: &App, e: &Arc<Entry>, now: u64) {
         if let Some(e) = app.local().remove(&key, created) {
             expired(app, &e);
         }
-    } else if now + TICK_MS < e.s.expires - lead(&e.s) && !app.changes.any(&e.s, e.spec.tables(), &e.spec.mins) {
+    } else if now + TICK_MS < e.s.expires - lead(&e.s) && !app.changes.any(e) {
         // Looked at for its minimum TTL, but nothing has changed.
         app.sched.look(e.s.expires - lead(&e.s), e);
     } else {
@@ -415,8 +415,9 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
     let Join::Leader(flight) = local.flights.join(e.key, app.cfg.cache.max_same_query) else {
         return Next::LetExpire;
     };
-    let good =
-        |s: &Stored| s.created > e.s.created && app.changes.check(s, &spec.ctx.user, spec.tables(), &spec.mins).is_ok();
+    let good = |s: &Stored| {
+        s.created > e.s.created && app.changes.check(s, &spec.ctx.user, spec.tables(), &spec.mins, e.pin()).is_ok()
+    };
     let lease = match app.acquire(e.key, &spec.digest, good, grant.ttl_ms, None).await {
         Acquired::Hit(s) => {
             inc(&app.reg.t().refresh_shared);

@@ -770,8 +770,7 @@ impl Config {
             (b.proxy_protocol, "backend.proxy_protocol"),
             (!b.compression.is_empty(), "backend.compression"),
             (!self.users.is_empty(), "users: each server group needs its own address"),
-            (self.monitor.user.is_some(), "monitor.user"),
-            (self.invalidation.enabled, "invalidation.enabled"),
+            (self.monitor.user.is_some(), "monitor.user, which is not needed: servers tell their role without a login"),
             (!self.mirror.address.0.is_empty(), "mirror.address"),
             (self.prefetch.user.is_some(), "prefetch.user"),
         ] {
@@ -800,12 +799,10 @@ impl Config {
             "backend.tls: a Unix socket in backend.address needs no TLS"
         );
         ensure!(self.monitor.interval.0 >= 100, "monitor.interval: at least 100ms");
+        let finds = self.monitor.user.is_some() || self.protocol == Protocol::Mongodb;
+        ensure!(finds || n == 1, "several servers need monitor.user, to find out which one is the primary");
         ensure!(
-            self.monitor.user.is_some() || n == 1,
-            "several servers need monitor.user, to find out which one is the primary"
-        );
-        ensure!(
-            self.monitor.user.is_some() || self.reads.listen.0.is_empty(),
+            finds || self.reads.listen.0.is_empty(),
             "reads.listen needs monitor.user, to find the replicas and how far they are behind"
         );
         let i = &self.invalidation;

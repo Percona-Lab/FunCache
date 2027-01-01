@@ -3,6 +3,7 @@
 //! The monitoring user only looks. Nothing here changes a server; failover is somebody else's job.
 
 use crate::config::{Config, Monitor, Protocol};
+use crate::mongo;
 use crate::mysql::backend::{BackConn, Backend, ServerInfo, rows};
 use crate::pgsql::{auth, topology as pg};
 use crate::stats::now_ms;
@@ -57,8 +58,11 @@ pub struct Facts {
     pub source: Option<Source>,
     /// Group Replication: state and role of this server.
     pub member: Option<(String, String)>,
-    /// PostgreSQL: which cluster, and how far.
+    /// PostgreSQL and MongoDB: which cluster, and how far.
     pub wal: Option<pg::Wal>,
+    /// MongoDB: a `mongos`.
+    #[serde(skip)]
+    pub router: bool,
     /// Galera: ready to be used.
     pub galera: Option<bool>,
     /// None = unknown or not replicating at the moment.
@@ -97,10 +101,10 @@ pub struct Topology {
     last: Mutex<Option<Arc<Server>>>,
     /// Other addresses of servers that we know already.
     twins: Mutex<HashSet<String>>,
-    postgresql: bool,
-    /// PostgreSQL: the cluster and its highest timeline so far.
+    protocol: Protocol,
+    /// PostgreSQL and MongoDB: the cluster and its highest timeline so far.
     top: Mutex<Option<pg::Wal>>,
-    /// PostgreSQL: when the primary had written how much WAL.
+    /// The same: when the primary had written how much WAL.
     past: Mutex<(String, VecDeque<(u64, u64)>)>,
 }
 
@@ -108,6 +112,8 @@ pub struct Topology {
 enum Look {
     Mysql(BackConn),
     Postgresql(auth::Own),
+    /// And what to send to wait for news.
+    Mongodb(Box<mongo::auth::Own>, Option<Vec<u8>>),
 }
 
 /// MySQL and MariaDB measure the lag in whole seconds.
@@ -177,7 +183,7 @@ impl Topology {
     pub fn new(cfg: &Config) -> Self {
         let servers: Vec<_> = cfg.backend.address.0.iter().map(|a| server(a, true)).collect();
         let first = servers[0].clone();
-        let fixed = cfg.monitor.user.is_none();
+        let fixed = cfg.monitor.user.is_none() && cfg.protocol != Protocol::Mongodb;
         let view = View { kind: "single", primary: fixed.then(|| first.clone()), ..Default::default() };
         Topology {
             cfg: cfg.monitor.clone(),
@@ -187,14 +193,15 @@ impl Topology {
             view: watch::Sender::new(Arc::new(view)),
             last: Mutex::new(fixed.then_some(first)),
             twins: Default::default(),
-            postgresql: cfg.protocol == Protocol::Postgresql,
+            protocol: cfg.protocol,
             top: Default::default(),
             past: Default::default(),
         }
     }
 
     pub fn monitored(&self) -> bool {
-        self.cfg.user.is_some()
+        // MongoDB tells everybody.
+        self.cfg.user.is_some() || self.protocol == Protocol::Mongodb
     }
     pub fn now(&self) -> Arc<View> {
         self.view.borrow().clone()
@@ -212,6 +219,14 @@ impl Topology {
         }
         let v = self.now();
         anyhow::bail!("no primary: {}", v.problem.as_deref().unwrap_or("unknown reason"))
+    }
+
+    /// Until another server than this one is the primary.
+    pub async fn moved(&self, from: &Arc<Server>) {
+        let other = |v: &Arc<View>| v.primary.as_ref().is_some_and(|p| !Arc::ptr_eq(p, from));
+        if self.view.subscribe().wait_for(other).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// The usable replica with the fewest sessions.
@@ -240,15 +255,24 @@ impl Topology {
                 let at = now_ms();
                 let look = async {
                     if conn.is_none() {
-                        conn = Some(match me.postgresql {
-                            true => Look::Postgresql(auth::login_any(&b, &s, &user, &pw, &[]).await?),
-                            false => Look::Mysql(b.login(&s, &user, &pw, 0).await?),
+                        conn = Some(match me.protocol {
+                            Protocol::Postgresql => Look::Postgresql(auth::login_any(&b, &s, &user, &pw, &[]).await?),
+                            Protocol::Mysql => Look::Mysql(b.login(&s, &user, &pw, 0).await?),
+                            Protocol::Mongodb => {
+                                Look::Mongodb(Box::new(mongo::auth::login(&b, &s, "", "").await?), None)
+                            }
                         });
                     }
                     match conn.as_mut().unwrap() {
                         Look::Mysql(c) => facts(c, &me.reader).await,
                         Look::Postgresql(c) => {
                             let mut f = pg::facts(&mut c.c, &me.reader).await?;
+                            me.lag(&s, &mut f, at);
+                            Ok(f)
+                        }
+                        Look::Mongodb(c, version) => {
+                            let (mut f, v) = mongo::topology::facts(c).await?;
+                            *version = v;
                             me.lag(&s, &mut f, at);
                             Ok(f)
                         }
@@ -278,7 +302,18 @@ impl Topology {
                 if !me.update(&b, &s) {
                     return;
                 }
-                tokio::time::sleep(me.cfg.interval.get()).await;
+                let time = me.cfg.interval.get();
+                match &mut conn {
+                    // Told at once when something changes.
+                    Some(Look::Mongodb(c, Some(v))) => {
+                        let news = tokio::time::timeout(time + limit, mongo::topology::wait(c, v, time)).await;
+                        // The answer may still come, when nobody expects it.
+                        if !matches!(news, Ok(Ok(_))) {
+                            conn = None;
+                        }
+                    }
+                    _ => tokio::time::sleep(time).await,
+                }
             }
         });
     }
@@ -349,9 +384,10 @@ impl Topology {
         let was: Vec<usize> = old.reads.iter().filter_map(at).collect();
         let stray: Vec<bool> = servers.iter().map(|s| s.stray.load(Relaxed)).collect();
         let before = last.as_ref().and_then(at);
-        let d = if self.postgresql {
+        let d = if self.protocol != Protocol::Mysql {
             let mut top = self.top.lock();
-            let d = pg::decide(&look, before, &was, &top, self.max_lag);
+            let of = if self.protocol == Protocol::Mongodb { mongo::topology::decide } else { pg::decide };
+            let d = of(&look, before, &was, &top, self.max_lag);
             let of = d.primary.and_then(|i| look[i].as_ref()?.wal.clone());
             // Also a replica can be the first to tell of a promotion.
             let system = of.as_ref().or(top.as_ref()).map(|w| w.system.clone());

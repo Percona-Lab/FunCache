@@ -84,7 +84,7 @@ fn mac(key: &[u8], text: &[u8]) -> [u8; 32] {
 }
 
 /// What to send, and what the server has to answer. `first`: our first message without its head.
-fn proof(pw: &str, first: &str, server: &str) -> Result<(String, String)> {
+pub fn proof(pw: &str, first: &str, server: &str) -> Result<(String, String)> {
     let get = |k: &str| server.split(',').find_map(|p| p.strip_prefix(k)).context("bad SCRAM message");
     let (nonce, salt, n) = (get("r=")?, B64.decode(get("s=")?)?, get("i=")?.parse::<u32>()?);
     ensure!(nonce.starts_with(first.split("r=").nth(1).unwrap_or("?")), "the server has changed the nonce");

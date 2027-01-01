@@ -139,6 +139,8 @@ pub struct Core {
     plans: HashMap<u64, Plan>,
     /// Names mean something else than in SQL.
     pub mongodb: bool,
+    /// MongoDB: `mongos` reads this from a secondary, and nobody knows how far that one is behind.
+    pub far: bool,
     /// Results must be newer than this, for reasons that the protocol knows.
     pub since: u64,
     /// What the session has set for all its queries. Not part of the keys: the results are the same.
@@ -267,6 +269,7 @@ impl Core {
             names: None,
             plans: HashMap::new(),
             mongodb: false,
+            far: false,
             since: 0,
             hint: None,
             guess: 0,
@@ -380,6 +383,9 @@ impl Core {
 
     /// How old the data of this session's server can be. None = unknown.
     pub fn behind_ms(&self) -> Option<u64> {
+        if self.far && self.app.changes.ends_results() {
+            return None;
+        }
         self.app.backend.behind_ms(&self.server)
     }
 
@@ -871,6 +877,10 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
     // Found, but the data has changed since.
     let (changes, tables, mins) = (&app.changes, &r.plan.reads.tables, &r.plan.mins);
     let me = s.q().user.clone();
+    let pin = match &r.cmd {
+        Cmd::Query(q) if r.digest.shape.pinned => Some(&q[..]),
+        _ => None,
+    };
     let old = Mutex::new(None);
     let current = |x: Result<(), Old>| match x {
         Ok(()) => true,
@@ -949,7 +959,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         if early {
             s.q().remark("evicted");
         }
-        let good = |x: &Stored| young(x) && current(changes.check(x, &me, tables, mins));
+        let good = |x: &Stored| young(x) && current(changes.check(x, &me, tables, mins, pin));
         let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
             Acquired::Hit(x) => {
                 let e = Entry::new(r.key, &x, spec, &r.cmd);
@@ -980,7 +990,7 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         let created = started.saturating_sub(behind);
         let from = (created, changes.position(created, behind));
         // After the number was read: what is lost from now on ends this result.
-        let same_rights = s.q().names.is_some() || changes.lost() == s.q().lost;
+        let same_rights = s.q().names.is_some() || s.q().mongodb || changes.lost() == s.q().lost;
         // Shared between the callback for oversized results and the normal end.
         let mut hold = Some((flight, lease));
         let mut too_large = || {

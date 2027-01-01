@@ -118,7 +118,6 @@ impl<'a> Elem<'a> {
     pub fn yes(&self) -> bool {
         if self.t == BOOL { self.val[0] != 0 } else { self.int().is_some_and(|n| n != 0) }
     }
-    #[cfg(test)]
     pub fn binary(&self) -> Option<&'a [u8]> {
         (self.t == BINARY).then(|| &self.val[5..])
     }
@@ -152,6 +151,9 @@ impl Build {
     }
     pub fn bool(self, key: &str, v: bool) -> Self {
         self.put(BOOL, key, &[&[v as u8]])
+    }
+    pub fn binary(self, key: &str, v: &[u8]) -> Self {
+        self.put(BINARY, key, &[&(v.len() as i32).to_le_bytes(), &[0], v])
     }
     pub fn doc(self, key: &str, v: &[u8]) -> Self {
         self.put(DOC, key, &[v])

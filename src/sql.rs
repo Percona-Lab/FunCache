@@ -492,6 +492,8 @@ pub struct Shape {
     pub functions: Vec<String>,
     /// Uses NOW(), RAND() and the like: only cached when asked for explicitly.
     pub nondeterministic: bool,
+    /// MongoDB: reads only documents whose `_id` it names.
+    pub pinned: bool,
 }
 
 pub fn word_eq(sql: &[u8], t: &Tok, w: &str) -> bool {
@@ -637,7 +639,15 @@ pub fn shape(sql: &[u8], sc: &Scan) -> Shape {
         block = Some(if block == Some(Block::MultiStatement) { Block::MultiStatement } else { Block::NotSelect });
     }
     let (tables, tables_unknown) = tables(sql, toks);
-    Shape { kind, tables, tables_unknown: tables_unknown || sc.broken, block, functions: vec![], nondeterministic }
+    Shape {
+        kind,
+        tables,
+        tables_unknown: tables_unknown || sc.broken,
+        block,
+        functions: vec![],
+        nondeterministic,
+        pinned: false,
+    }
 }
 
 /// Collect table names. Returns (names, unsure).

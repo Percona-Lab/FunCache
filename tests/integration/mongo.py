@@ -18,9 +18,14 @@ TMP, PW, NAME = tempfile.mkdtemp(), "pw" + secrets.token_hex(8), f"fcmongo{os.ge
 procs, names = [], []
 
 
+given, lock = set(), threading.Lock()
+
+
 def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+    while True:
+        with socket.socket() as s, lock:
+            s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]
+            if p not in given: given.add(p); return p
 
 
 @atexit.register
@@ -96,6 +101,8 @@ for u in ("app", "other", "team1", "team2"):
     root.admin.command("createUser", u, pwd=PW, roles=["readWriteAnyDatabase"])
 root[BASE].command("createUser", "local", pwd=PW, roles=["readWrite"])
 root.admin.command("createUser", "reader", pwd=PW, roles=[{"role": "read", "db": BASE + "_secret"}])
+root.admin.command("createRole", "follow", privileges=[{"resource": {"cluster": True}, "actions": ["viewUser"]}, {"resource": {"db": "", "collection": ""}, "actions": ["viewRole"]}], roles=["readAnyDatabase", "clusterMonitor"])
+for u in ("follower", "follower2"): root.admin.command("createUser", u, pwd=PW, roles=["follow"])
 app = connect()
 if KIND == "sharded": root.admin.command("enableSharding", BASE)
 
@@ -119,6 +126,8 @@ class Proxy:
     def http(self, method, path, body=None):
         r = urllib.request.Request(f"http://127.0.0.1:{self.admin}{path}", None if body is None else json.dumps(body).encode(), {"content-type": "application/json"}, method=method)
         b = urllib.request.urlopen(r, timeout=10).read(); return json.loads(b) if b else None
+
+    def changes(self): return self.http("GET", "/v1/changes")[0]
 
     def patterns(self): return {q["text"]: q for q in self.http("GET", "/v1/queries?limit=1000")}
 
@@ -371,6 +380,132 @@ def rough_clients(p):
     assert "panicked" not in open(p.log).read()
 
 
+def wait(f, what, seconds=10):
+    end = time.time() + seconds
+    while not (r := f()):
+        if time.time() > end: raise AssertionError(f"not after {seconds} s: {what() if callable(what) else what}")
+        time.sleep(0.01)
+    return r
+
+
+def follower(name, **o):
+    p = Proxy(name, f'[invalidation]\nenabled = true\nuser = "{o.pop('user', 'follower')}"\npassword = "{PW}"\n' + o.pop("extra", ""), **o)
+    if KIND != "one": wait(lambda: p.changes()["working"], p.changes, 30); time.sleep(1.3)  # Everything is announced twice at the start.
+    return p
+
+
+L = "sqlcache: ttl=1h"
+
+
+def ends(f, change, name):
+    """The stored result of f ends after the change; how long that took."""
+    a = f(); eq(f(), a, name); change(); t = time.time(); wait(lambda: f() != a, f"{name}: still {str(a)[:200]}"); return time.time() - t
+
+
+@test
+def follows(_):
+    """Whatever changes at the server, without the proxy, ends the results that have read it."""
+    if KIND == "one":
+        p = follower("follows"); wait(lambda: "single server without a log" in str(p.changes()), p.changes); return
+    p = follower("follows"); cl = p.connect(); took = {}; d, q = app[BASE], cl[BASE]
+    def go(name, f, *changes, show=None):
+        for i, c in enumerate(changes): took[f"{name} {i}"] = ends(f, c, f"{name} {i}")
+    rows = lambda c: (lambda: sorted((str(x) for x in through(c, cl).find({}, comment=L))))
+    def crud():
+        c = items(5); go("crud", rows(c), lambda: c.insert_one({"_id": 50}), lambda: c.update_one({"_id": 50}, {"$set": {"a": 1}}), lambda: c.replace_one({"_id": 50}, {"b": 1}), lambda: c.delete_one({"_id": 50}), lambda: c.delete_many({"g": 1}), lambda: c.insert_many([{"_id": 1000 + i} for i in range(1500)]), lambda: c.drop())
+    def kinds():
+        c = items(5); x = through(c, cl); w = lambda i: lambda: c.insert_one({"_id": i, "g": 1, "t": f"n{i}"})
+        go("count", lambda: x.count_documents({}, comment=L), w(20)); go("distinct", lambda: sorted(x.distinct("t", comment=L)), w(21))
+        go("aggregate", lambda: list(x.aggregate([{"$group": {"_id": None, "n": {"$sum": 1}}}], comment=L)), w(22))
+    def views():
+        c, o = items(5), items(5); d.command("create", c.name + "v", viewOn=c.name, pipeline=[{"$match": {"g": 1}}])
+        d.command("create", c.name + "w", viewOn=c.name + "v", pipeline=[{"$lookup": {"from": o.name, "localField": "g", "foreignField": "_id", "as": "o"}}])
+        f = lambda n: lambda: sorted(str(x) for x in q[n].find({}, comment=L))
+        time.sleep(1); go("view", f(c.name + "v"), lambda: c.insert_one({"_id": 9, "g": 1})); go("view of a view", f(c.name + "w"), lambda: c.insert_one({"_id": 10, "g": 1}), lambda: o.update_one({"_id": 1}, {"$set": {"k": 1}}))
+        go("redefined", f(c.name + "v"), lambda: root[BASE].command("collMod", c.name + "v", viewOn=c.name, pipeline=[{"$match": {"g": 0}}]))
+        go("lookup", lambda: str(list(q[c.name].aggregate([{"$sort": {"_id": 1}}, {"$lookup": {"from": o.name, "pipeline": [{"$sort": {"_id": 1}}], "as": "o"}}], comment=L))), lambda: o.insert_one({"_id": 99}))
+    def names():
+        c = items(5, spread=False); n = c.name + "new"; go("renamed away", rows(c), lambda: c.rename(n)); o = d[n]
+        go("renamed to", rows(c), lambda: o.rename(c.name))
+        list(c.aggregate([{"$out": n}])); go("$out", lambda: sorted(str(x) for x in q[n].find({}, comment=L)), lambda: list(c.aggregate([{"$match": {"_id": 1}}, {"$out": n}])))
+        e = BASE + "_drop"; app[e].x.insert_one({"_id": 1}); go("dropDatabase", lambda: cl[e].x.count_documents({}, comment=L), lambda: root.drop_database(e))
+        u = items(1, spread=False); un = d["C" + u.name]; un.insert_one({"_id": 1}); go("capital letters", lambda: q[un.name].count_documents({}, comment=L), lambda: un.insert_one({"_id": 2}))
+    def special():
+        n = f"c{next(made)}"; d.create_collection(n, timeseries={"timeField": "at", "metaField": "m"}); s = d[n]; t = __import__("datetime").datetime(2027, 1, 1)
+        add = lambda i: lambda: s.insert_one({"at": t, "m": 1, "v": i}); add(0)(); time.sleep(1)
+        go("time series", lambda: q[n].count_documents({}, comment=L), add(1), add(2), lambda: s.delete_many({"m": 1}))
+        n = f"c{next(made)}"; d.create_collection(n, capped=True, size=4096, max=3); s = d[n]; s.insert_many([{"_id": i} for i in range(3)]); time.sleep(1)
+        go("capped", lambda: q[n].find_one({"_id": 0}, comment=L), lambda: s.insert_one({"_id": 3}))
+        n = f"c{next(made)}"; d.create_collection(n, collation={"locale": "en", "strength": 2}); s = d[n]; s.insert_one({"_id": "a", "v": 1}); time.sleep(1)
+        go("collation", lambda: q[n].find_one({"_id": "A"}, comment=L), lambda: s.update_one({"_id": "a"}, {"$set": {"v": 2}}))
+    def transactions():
+        c, o = items(5), items(5)
+        def both():
+            with app.start_session() as s:
+                with s.start_transaction(): c.insert_one({"_id": 70}, session=s); o.insert_one({"_id": 70}, session=s)
+        go("transaction", rows(c), both); eq(through(o, cl).count_documents({}, comment=L), 6)
+    fs = [crud, kinds, views, names, special, transactions]; many(len(fs), lambda i: fs[i]())
+    t = sorted(took.values()); print(f"     {len(t)} changes: median {t[len(t) // 2] * 1000:.0f} ms, longest {t[-1] * 1000:.0f} ms ({max(took, key=took.get)})", flush=True)
+    assert p.changes()["working"]
+
+
+@test
+def single_documents(_):
+    """A result for one document stays when others change."""
+    if KIND == "one": return
+    c = items(20); p = follower("documents"); q = through(c, p.connect()); calls = lambda: sum(x["backend_calls"] for x in p.patterns().values() if c.name in x["text"])
+    fs = {"find": lambda: q.find_one({"_id": 1}, comment=L), "$in": lambda: list(q.find({"_id": {"$in": [1, 2]}}, comment=L).sort("_id", 1)), "count": lambda: q.count_documents({"_id": 1, "x": {"$exists": False}}, comment=L), "aggregate": lambda: list(q.aggregate([{"$match": {"_id": 1}}, {"$set": {"k": 1}}], comment=L))}
+    a = {n: f() for n, f in fs.items()}; n = calls(); rest = lambda: q.count_documents({}, comment=L)
+    for i in range(30): ends(rest, lambda: c.insert_one({"_id": 100 + i}), "all") if i % 10 == 0 else c.update_one({"_id": 5 + i % 10}, {"$inc": {"n": 1}})
+    time.sleep(0.5); before = calls(); eq({n: f() for n, f in fs.items()}, a); eq(calls(), before, "asked the server again")
+    for n, f in fs.items(): ends(f, lambda: c.update_one({"_id": 1}, {"$set": {"x": n}} if n != "aggregate" else {"$set": {"x": 1}}) if n != "count" else c.update_one({"_id": 1}, {"$unset": {"x": 1}}), n)
+    ends(lambda: q.find_one({"_id": 7.0}, comment=L), lambda: c.update_one({"_id": 7}, {"$set": {"x": 1}}), "another type of number"); ends(lambda: q.find_one({"_id": 500}, comment=L), lambda: c.insert_one({"_id": bson.Int64(500)}), "not there yet")
+    ends(lambda: q.find_one({"_id": 8}, comment=L), lambda: c.delete_one({"_id": 8}), "deleted"); ends(lambda: q.find_one({"_id": 600}, comment=L), lambda: c.insert_one({"_id": bson.Decimal128("600")}), "a decimal number")
+
+
+@test
+def lost_rights(_):
+    if KIND == "one": return
+    u, r = f"{BASE}u", f"{BASE}r"; c = items(3); root.admin.command("createRole", r, privileges=[], roles=[{"role": "read", "db": BASE}]); root.admin.command("createUser", u, pwd=PW, roles=[r])
+    p = follower("rights"); cl = p.connect(u); f = lambda: through(c, cl).find_one({"_id": 1}, comment=L)["t"]; eq(f(), "row 1")
+    root.admin.command("revokeRolesFromRole", r, roles=[{"role": "read", "db": BASE}])
+    def gone():
+        try: f(); return False
+        except errors.OperationFailure as e: eq(e.code, 13); return True
+    wait(gone, "still has the result", 15); root.admin.command("dropUser", u); root.admin.command("dropRole", r)
+
+
+@test
+def writes_all_the_time(_):
+    """Under many changes, what is read is never older than the delay, and results are still confirmed."""
+    if KIND == "one": return
+    p = follower("busy"); c = items(50); q = through(c, p.connect()); end = time.time() + 6; last = {}; worst = [0.0]
+    def write(k):
+        n = 0
+        while time.time() < end: n += 1; c.update_one({"_id": k}, {"$set": {"v": n, "at": time.time()}}); last.setdefault(k, {})[n] = time.time()
+    def read(k):
+        while time.time() < end:
+            t = time.time(); r = q.find_one({"_id": k}, comment=L); v = r.get("v", 0); nxt = last.get(k, {}).get(v + 1)
+            if nxt: worst[0] = max(worst[0], t - nxt)
+            time.sleep(0.002)
+    many(8, lambda i: (write if i < 4 else read)(i % 4)); print(f"     {sum(map(len, last.values())) / 6:.0f} changes/s, oldest result {worst[0] * 1000:.0f} ms behind", flush=True)
+    assert worst[0] < 2, worst; s = p.changes(); assert s["working"], s
+
+
+@test
+def streams_break(_):
+    """What was written while nobody followed is found, too."""
+    if KIND == "one": return
+    p = follower("breaks", user="follower2"); c = items(20); q = through(c, p.connect()); time.sleep(1)
+    for i in range(3):
+        fs = [lambda k=k: q.find_one({"_id": k}, comment=L)["n"] for k in range(20)]; [f() for f in fs]
+        ops = lambda: list(root.admin.aggregate([{"$currentOp": {"allUsers": True, **({"localOps": True} if KIND == "sharded" else {})}}, {"$match": {"effectiveUsers.user": "follower2", "command.getMore": {"$exists": True}}}]))
+        for x in wait(ops, "no streams"): root.admin.command("killOp", op=x["opid"])
+        c.update_many({}, {"$set": {"n": -i}})
+        wait(lambda: {f() for f in fs} == {-i}, lambda: f"old results after a break: {p.changes()}", 15); wait(lambda: p.changes()["working"], p.changes, 15)
+    assert "following changes of" in open(p.log).read(), "nothing was broken"
+
+
 p = Proxy("main")
 picked = [t for t in TESTS if not args or t.__name__ in args]
 bad = []
@@ -386,6 +521,11 @@ many(6, lambda i: [run(t) for t in picked[i::6]])
 if "panicked" in open(p.log).read(): bad.append("panic"); print([l for l in open(p.log) if "panicked" in l])
 for d in root.list_database_names():
     if d.startswith(BASE): root.drop_database(d)
-for u in ("app", "other", "team1", "team2", "reader"): root.admin.command("dropUser", u)
+for u in ("app", "other", "team1", "team2", "reader", "follower", "follower2"): root.admin.command("dropUser", u)
+root.admin.command("dropRole", "follow")
+for x in root.admin.command("usersInfo")["users"]:
+    if x["user"].startswith(BASE): root.admin.command("dropUser", x["user"])
+for x in root.admin.command("rolesInfo")["roles"]:
+    if x["role"].startswith(BASE): root.admin.command("dropRole", x["role"])
 print(f"{KIND}: {len(picked) - len(bad)} of {len(picked)} ok" + (f", failed: {', '.join(bad)}" if bad else ""), flush=True)
 os._exit((stop(), bool(bad))[1])

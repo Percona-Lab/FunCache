@@ -1,0 +1,125 @@
+# MongoDB
+
+> **Experimental, a first part.** Tested with MongoDB 8.3.18 and PyMongo 4.20 only. [What is missing](#what-is-missing). Why it is built this way: [design](design-mongodb.md). Written with an AI assistant; it may contain mistakes.
+
+FunCache can be in front of a single server, a replica set, or a sharded cluster, and keeps results of `find`, `aggregate`, `count` and `distinct`.
+
+```toml
+protocol = "mongodb"
+listen = "0.0.0.0:27016"
+[backend]
+address = "mongo1:27017"      # any member of a replica set, a mongos, or a single server; or a list of them
+```
+
+Point the application at it, with the same user and password as before:
+
+```
+mongodb://app:...@funcache:27016/shop?authSource=admin
+```
+
+Drivers see a `mongos`. That keeps transactions and retries working, and keeps them from going to the other members past the proxy. So leave `replicaSet=` out of the connection string. In front of a single server they see a single server.
+
+## Choose what to cache
+
+Nothing is cached until you say so. With a comment in the query:
+
+```js
+db.items.find({ category: 7 }).comment("sqlcache: ttl=30s")
+```
+
+Or without a change to the application, by pattern, collection or user:
+
+```sh
+funcache queries                                    # patterns, with an ID
+funcache set query 5f2c... --ttl 30s
+funcache set table shop.items --ttl 1m              # `table` is a collection
+```
+
+Rules, limits, reports, refreshes and the MCP server work as [for SQL](query-rules.md).
+
+**Never cached:** anything in a transaction, tailable cursors, `$changeStream`, read concern `linearizable` and `snapshot`. With `$rand`, `$sample`, `$$NOW`, `$where` or `$function` only if a comment or a rule for that pattern says so.
+
+## Following changes
+
+With this, results end as soon as their data changes, whoever changes it. It needs a replica set or a sharded cluster, and an account:
+
+```js
+use admin
+db.createRole({ role: "funcache",
+  roles: ["readAnyDatabase", "clusterMonitor"],
+  privileges: [
+    { resource: { cluster: true }, actions: ["viewUser"] },
+    { resource: { db: "", collection: "" }, actions: ["viewRole"] } ] })
+db.createUser({ user: "funcache", pwd: passwordPrompt(), roles: ["funcache"] })
+```
+
+```toml
+[invalidation]
+enabled = true
+user = "funcache"
+password = "..."
+```
+
+| | |
+|---|---|
+| `readAnyDatabase` | to open the change streams, and to see which collections are behind a view. FunCache asks for the `_id` of changed documents, not for their content. But the account can read all data |
+| `clusterMonitor` | shards and their primaries |
+| `viewUser`, `viewRole` | to notice privileges that a user loses, within 5 seconds. Without them, FunCache says so in its log, and results stay until they end |
+
+It must be a user of the database `admin` with a password (SCRAM-SHA-256).
+
+**Queries for one document stay when others change.** If a filter has `_id: value` or `_id: {$in: [up to 100 values]}`, its result ends only with these documents. All others end with any change in their collections. This is not done for collections with a collation and for capped ones.
+
+**How fast:** from the answer to the write until the old result was gone, in our test with both on one machine: median 13 to 23 ms, and up to 0.2 s, for 26 kinds of changes. While four clients wrote as fast as they could, no result was more than 0.1 s behind.
+
+**When in doubt, results are not used:** if a stream breaks, or a shard gets another primary, everything counts as changed. If nothing has been heard for 5 seconds, only results younger than `fallback_ttl` or a minimum TTL are used.
+
+**Sharded clusters:** there is one stream for each shard, with an option of `mongos` that MongoDB has not documented (`$_passthroughToShard`). If your version does not know it, FunCache takes the documented stream for all shards. There changes came up to 10 s late in our test, so then only results
+with a minimum TTL are used, and `funcache status` says why. Changes in time series also need an undocumented option (`showSystemEvents`); without it, results from them last up to `fallback_ttl`.
+
+**A single server has no log.** Make it a replica set with one member (`replication.replSetName`, then `rs.initiate()`), or use
+
+```toml
+[invalidation]
+writes = true
+```
+
+Then results end when a write to their collection passes through FunCache. Writes that take another way are not seen.
+
+## Replica sets: failover and secondaries
+
+FunCache finds the other members and the primary by itself. That needs no account: MongoDB tells its role to everybody. The names of the members in the configuration of the replica set must lead to them from the proxy, too; name at least two of them in `backend.address`, so that it can start while one is down.
+
+When another member becomes the primary, sessions go there. In our test, which wrote all the time with `w: "majority"`:
+
+| The primary | Longest pause of writes, through FunCache | Without it, at the same time |
+|---|---|---|
+| steps down | 1.0 s | less than 0.1 s |
+| is killed | 2.1 s | 2.1 s |
+| does not answer any more | 13.6 s | 13.6 s |
+
+(Three members on one machine, `electionTimeoutMillis: 2000`; the default is 10000. One run.) No confirmed write was missing, and no result was older than it may be.
+
+**Reading from secondaries** has a port of its own, as the application would otherwise have to choose:
+
+```toml
+[reads]
+listen = "0.0.0.0:27026"
+max_lag = "10s"               # those further behind are not used
+```
+
+There, FunCache asks the secondary with the fewest connections, and results still end with their changes. Writes are refused. On the other port everything goes to the primary, also with a read preference of the client.
+
+**Several `mongos`:** put all of them into `backend.address`. FunCache uses one, and the next one when it does not answer: after 0.4 s in our test. With the port for reads, or a read preference of the client, `mongos` reads from secondaries. It does not say how far these are behind. So while FunCache follows
+changes, it does not keep such results.
+
+## What a client sees of its own writes
+
+Always all of them, whatever the TTL. A driver may send the next command over another connection, so FunCache takes the number of the session and, in addition, the user together with the address of the client.
+
+## What is missing
+
+- Shared results on cache nodes for results with more than one part (over 101 documents), and refreshes with an account of its own.
+- Results that `mongos` has read from secondaries, while changes are followed.
+- Mirroring, limits per user from `users` in the configuration, X.509 certificates of clients, and compression between client and proxy.
+- Tests with drivers for other languages, other versions, and Percona Server for MongoDB.

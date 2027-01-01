@@ -401,7 +401,7 @@ pub fn shape(sql: &[u8], sc: &Scan) -> Shape {
     }
     functions.sort();
     functions.dedup();
-    Shape { kind, tables, tables_unknown: unknown || sc.broken, block, functions, nondeterministic }
+    Shape { kind, tables, tables_unknown: unknown || sc.broken, block, functions, nondeterministic, pinned: false }
 }
 
 /// The name that starts at a token: its parts with dots between them, and the position of its last token.
