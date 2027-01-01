@@ -684,9 +684,11 @@ fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
     let mut st = vec![Level::default()];
     let mut found: Vec<(String, usize)> = vec![];
     let mut unknown = false;
+    let deletes = toks.first().is_some_and(|t| word_eq(sql, t, "delete") || word_eq(sql, t, "with"));
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i];
+        let top = st.len() == 1;
         let lv = st.last_mut().unwrap();
         match t.t {
             T::P(b'(') => {
@@ -723,6 +725,8 @@ fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
                     "join" if in_for_hint(sql, toks, i) => {}
                     "order" | "group" if in_for_hint(sql, toks, i) => {}
                     "join" => (lv.in_from, lv.expect) = (true, true),
+                    // DELETE FROM a USING t AS a JOIN ...; not JOIN ... USING (column).
+                    "using" if top && deletes && !kw_call(toks, i) => (lv.in_from, lv.expect) = (true, true),
                     "straight_join" if lv.in_from => (lv.in_from, lv.expect) = (true, true),
                     // ON DUPLICATE KEY UPDATE, FOR UPDATE, ON UPDATE are not table positions.
                     "update" if i > 0 && ["key", "for", "on"].iter().any(|w| word_eq(sql, &toks[i - 1], w)) => {
@@ -1315,6 +1319,8 @@ mod tests {
             ("update a, b set a.x=b.y where 1", "a b"),
             ("update low_priority ignore a set x=1, y=2", "a"),
             ("delete t1 from t1 join t2 on 1", "t1 t2"),
+            ("delete from a using t1 as a join t2 using (id), t3 where convert(a.x using utf8mb4) = 'x'", "a t1 t2 t3"),
+            ("with c as (select 1) delete from a using t1 a join c on 1", "a t1"),
             ("select replace(a,'x','y'), insert(a,1,1,'x') from t for update", "t"),
             ("select t.from_date, t.`from` from t partition (p0,p1) as z, q", "q t"),
             ("select a from t1 straight_join t2", "t1 t2"),

@@ -51,6 +51,7 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 - **PostgreSQL: outdated results after `WITH t AS (...) INSERT INTO t ...`,** also `UPDATE` and `DELETE`, if the table has the same name as a part of the `WITH`. With `invalidation.writes`, the write did not end results of that table. 27.1.1 has this fault.
 - **Clients that read slowly held up others that wanted the same large result.** If a result turns out too large to be cached, the waiting clients run the query themselves, at most `max_same_query` at a time. Each now counts only until its answer begins, not until its client has read everything.
 - **With `invalidation.writes`, an outdated result after a write:** if several clients wrote to the same table within about a millisecond on a busy machine, a result from just before one of these writes could be used again, until the next write to the table or the end of its time to live. 27.1.1 has this fault. Following the log of the server (`invalidation.enabled`) is not affected.
+- **Deleted rows in results after `DELETE FROM a USING t AS a ...`** (MySQL, MariaDB): FunCache took the alias for the table. With `invalidation.writes`, results of the table stayed until the end of their time to live; with the log, the session that deleted could still get them for a moment. 27.1.1 has this fault.
 
 ## 27.1.1 (2027-01-01)
 
