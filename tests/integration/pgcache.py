@@ -8,6 +8,7 @@ import asyncio, atexit, json, os, re, secrets, socket, struct, subprocess, sys, 
 from concurrent.futures import ThreadPoolExecutor
 import asyncpg, psycopg
 from psycopg import sql as _
+from ports import free_port as port
 
 args = sys.argv[1:]
 IMAGE = args.pop(0) if args and ":" in args[0] else "postgres:18"
@@ -15,11 +16,6 @@ VERSION = int(re.search(r":(\d+)", IMAGE).group(1))
 PW, TMP = "pw" + secrets.token_hex(8), tempfile.mkdtemp()
 NAME = f"fcpgcache{VERSION}-{os.getpid()}"
 procs = []
-
-
-def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
 
 
 @atexit.register

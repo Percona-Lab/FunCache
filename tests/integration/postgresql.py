@@ -7,16 +7,12 @@ The server has random passwords and listens on 127.0.0.1 and Docker's own networ
 Fails if a login works that should not, or the other way round."""
 import asyncio, atexit, os, secrets, socket, subprocess, sys, tempfile, threading, time, urllib.request
 import asyncpg, psycopg
+from ports import free_port as port
 
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "postgres:18"
 NAME, PW, TMP = f"fcpostgresql-{os.getpid()}", "pw-" + secrets.token_hex(8), tempfile.mkdtemp()
 HOST = subprocess.run(["docker", "network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"], capture_output=True, text=True).stdout.strip()
 failed = []
-
-
-def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
 
 
 procs = []

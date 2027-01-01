@@ -6,6 +6,7 @@
 The servers listen on 127.0.0.1 only and have random passwords. They are removed at the end."""
 import atexit, json, os, re, secrets, socket, subprocess, sys, tempfile, time, traceback, urllib.request
 import psycopg
+from ports import free_port as port
 
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "postgres:18"
 VERSION = int(re.search(r":(\d+)", IMAGE).group(1))
@@ -13,11 +14,6 @@ PW, TMP, T0 = "pw" + secrets.token_hex(8), tempfile.mkdtemp(), time.time()
 NAME = f"fcpgtopo{VERSION}-{os.getpid()}"
 BIN = os.environ.get("FUNCACHE", "target/debug/funcache")
 procs, servers = [], []
-
-
-def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
 
 
 def sh(*a): return subprocess.run(a, check=True, capture_output=True, text=True).stdout

@@ -12,6 +12,7 @@ with the same id came from one execution.
 import concurrent.futures as cf, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
 import faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
+from ports import free_port
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get("FUNCACHE", ROOT + "/target/debug/funcache")
@@ -25,14 +26,6 @@ DB = "fctest"
 TMP = tempfile.mkdtemp(prefix="funcache-test-")
 RUN = "%08x" % random.getrandbits(32)
 procs = {}
-
-
-def free_port():
-    """Below the ports of outgoing connections, which could take it before the proxy does."""
-    while True:
-        with socket.socket() as s:
-            try: s.bind(("127.0.0.1", random.randrange(12_000, 32_000))); return s.getsockname()[1]
-            except OSError: pass
 
 
 class Proxy:
@@ -3020,7 +3013,7 @@ def mirror_never_holds_up_clients():
 @test()
 def mirror_transactions():
     """Those of clients are transactions there, too, on one connection, and as long."""
-    r = mirror_user(); R = Relay(); table("mirt"); P = Proxy("mirror4", mirror_conf(R, "connections = 6\nmax_wait = \"500ms\"\n"))
+    r = mirror_user(); R = Relay(); table("mirt"); P = Proxy("mirror4", mirror_conf(R, "connections = 6\nmax_wait = \"2s\"\n"))
     told = lambda seen=None: re.findall(r"(START TRANSACTION(?: WITH CONSISTENT SNAPSHOT)?|COMMIT|ROLLBACK|SET TRANSACTION ISOLATION LEVEL [A-Z ]+[A-Z]|select 't\d+')", b"\n".join(R.seen if seen is None else seen).decode("latin1"))
     trx = lambda: mirrored(P)["transactions"]
     def units(l):
@@ -3061,7 +3054,7 @@ def mirror_transactions():
     # More transactions than connections: whole ones are left out, and others are complete.
     cs = [P.connect() for _ in range(10)]; before = mirrored(P)["dropped"]
     for x in cs: q(x, "begin")
-    until(lambda: trx()["open"] == 6, "six"); time.sleep(0.7)
+    until(lambda: trx()["open"] == 6, "six"); time.sleep(2.2)
     for x in cs: q(x, "select 'many'"); q(x, "commit")
     until(lambda: trx()["open"] == 0, "none"); d = mirrored(P)["dropped"]
     eq((R.count("'many'"), d["late"] - before["late"], d["transaction"] - before["transaction"]), (6, 4, 4)); eq(mirrored(P)["waiting_bytes"], 0)

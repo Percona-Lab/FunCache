@@ -7,6 +7,7 @@ The servers can be reached from this machine only and get a random root password
 """
 import json, os, secrets, socket, subprocess, sys, tempfile, threading, time, traceback
 import pymysql
+from ports import free_port
 
 PW = secrets.token_hex(12)
 KIND = sys.argv[1]
@@ -91,12 +92,6 @@ class Proxy:
         n = one(c, "select @@port") - BASE
         c.close()
         return n
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def one(c, sql):

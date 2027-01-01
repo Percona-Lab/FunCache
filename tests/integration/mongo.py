@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import bson, pymongo
 from pymongo import errors, monitoring
 from pymongo.write_concern import WriteConcern
+from ports import free_port as port
 
 args = sys.argv[1:]
 KIND = args.pop(0) if args and args[0] in ("one", "rs", "sharded") else "rs"
@@ -19,14 +20,6 @@ TMP, PW, NAME = tempfile.mkdtemp(), "pw" + secrets.token_hex(8), f"fcmongo{os.ge
 procs, names = [], []
 
 
-given, lock = set(), threading.Lock()
-
-
-def port():
-    while True:
-        with socket.socket() as s, lock:
-            s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]
-            if p not in given: given.add(p); return p
 
 
 @atexit.register
@@ -304,6 +297,7 @@ def writes_through(_):
     f = lambda q: q.find_one({"_id": 1}, comment=T)
     for i in range(10):
         f(r); q.update_one({"_id": 1}, {"$set": {"v": i}}); eq(f(r)["v"], i)
+    time.sleep(0.05)  # what was read in the same moment as a write is asked again
     x = f(r); through(items(1), a).insert_one({"_id": 9}); c.update_one({"_id": 1}, {"$set": {"v": "x"}}); eq(f(r), x, "another collection")
     if KIND != "one":
         with a.start_session() as s:

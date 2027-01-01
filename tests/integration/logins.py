@@ -6,6 +6,7 @@
 The servers have random passwords and listen on 127.0.0.1 and Docker's own network on this machine: on 127.0.0.1, MariaDB's client
 does not verify certificates, and FunCache allows more. Prints a table; fails if something differs from expected()."""
 import atexit, os, secrets, socket, subprocess, sys, tempfile, time
+from ports import free_port as port
 
 KIND = sys.argv[1]
 MARIA = KIND == "mariadb"
@@ -15,11 +16,6 @@ CLIENT = "mariadb" if MARIA else "mysql"
 
 
 HOST = subprocess.run(["docker", "network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"], capture_output=True, text=True).stdout.strip()
-
-
-def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
 
 
 def inside(*a, env=None, user=None):

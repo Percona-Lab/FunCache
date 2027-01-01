@@ -7,6 +7,7 @@ The server listens on 127.0.0.1 only and has random passwords."""
 import atexit, json, os, re, secrets, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 import psycopg
+from ports import free_port as port
 
 args = sys.argv[1:]
 IMAGE = args.pop(0) if args and ":" in args[0] else "postgres:18"
@@ -14,11 +15,6 @@ VERSION = int(re.search(r":(\d+)", IMAGE).group(1))
 PW, TMP = "pw" + secrets.token_hex(8), tempfile.mkdtemp()
 NAME = f"fcpgchanges{VERSION}-{os.getpid()}"
 FDB, procs = os.environ.get("FDB_CLUSTER_FILE"), []
-
-
-def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
 
 
 @atexit.register

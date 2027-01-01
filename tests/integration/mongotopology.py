@@ -6,6 +6,7 @@ import atexit, base64, json, os, secrets, socket, subprocess, sys, tempfile, thr
 from concurrent.futures import ThreadPoolExecutor
 import pymongo
 from pymongo import errors
+from ports import free_port as port
 
 args = sys.argv[1:]
 IMAGE = args.pop(0) if args and ":" in args[0] else "mongo:8"
@@ -14,14 +15,6 @@ procs, names = [], []
 L = "sqlcache: ttl=1h"
 
 
-given, lock = set(), threading.Lock()
-
-
-def port():
-    while True:
-        with socket.socket() as s, lock:
-            s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]
-            if p not in given: given.add(p); return p
 
 
 @atexit.register
