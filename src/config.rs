@@ -141,6 +141,7 @@ section!(Config {
     user_quotas: BTreeMap<String, Quota> = Default::default(),
     /// Set by `groups()`.
     users: Vec<String> = vec![],
+    live_rules: Option<LiveRules> = None,
     /// Several server groups in one process. Without any, the settings above describe the only one.
     group: Vec<Group> = vec![],
 });
@@ -188,6 +189,15 @@ section!(Backend {
 });
 
 // One server group: what is different from the settings outside of the groups.
+/// May rules be changed while FunCache runs, other than by their owners?
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveRules {
+    Allow,
+    /// Only emergencies: to suspend a group or user, and to block a query.
+    Deny,
+}
+
 section!(Group {
     name: String = String::new(),
     protocol: Protocol = Protocol::Mysql,
@@ -201,6 +211,8 @@ section!(Group {
     mirror: Mirror = Mirror::default(),
     prefetch: Option<Prefetch> = None,
     policy: Policy = Policy::default(),
+    /// Instead of admin.live_rules.
+    live_rules: Option<LiveRules> = None,
     /// Of the whole group.
     quota: Quota = Quota::default(),
     /// Of every user in it. local_size is a limit here; no memory is set aside.
@@ -560,6 +572,7 @@ section!(Admin {
     read_token: Option<String> = None,
     read_token_file: Option<String> = None,
     mcp: Mcp = Mcp::Full,
+    live_rules: LiveRules = LiveRules::Allow,
 });
 
 /// What AI assistants can do at /mcp.
@@ -741,6 +754,7 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| if pg(g) { Default::default() } else { self.prefetch.clone() }),
             policy: g.policy.clone(),
+            live_rules: g.live_rules,
             quota: g.quota.clone().effective(),
             users: g.users.clone(),
             user_quota: g.user_quota.clone(),

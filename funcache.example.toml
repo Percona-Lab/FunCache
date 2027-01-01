@@ -284,6 +284,9 @@ listen = "127.0.0.1:3380"
 # read_token_file = "/run/secrets/funcache/read_token"
 # Tools for AI assistants at /mcp: full, read (no changes, whatever the token), off.
 mcp = "full"
+# Rules can be changed while FunCache runs. deny: only by programs that manage rules (docs/managed-rules.md), and in
+# emergencies: to suspend a user, or block a query. Can be set per group.
+live_rules = "allow"
 
 # For those who start and stop FunCache, such as Kubernetes: /livez and /readyz on a port of their own, without a token.
 # See docs/running.md.

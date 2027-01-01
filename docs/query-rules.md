@@ -25,6 +25,8 @@ patterns, limit its [user](server-groups.md#limits-of-the-database) instead.
 
 An AI assistant can do all of this [over MCP](mcp.md), with `list_queries` and `set_query_rule`.
 
+`funcache set query --sql "select * from items where id = ?" --database shop --ttl 30s` needs no id. Rules can also be [declared in files](managed-rules.md).
+
 ## Blocking
 
 Clients get an error at once, and the query does not reach the database, also if its result is in the cache:

@@ -696,6 +696,27 @@ impl Registry {
 mod tests {
     use super::*;
 
+    /// People write rules with the text that we show them, or with ?.
+    #[test]
+    fn a_pattern_has_the_id_of_its_queries() {
+        let id = |q: &str| {
+            let sc = crate::sql::scan(q.as_bytes(), false);
+            (sc.digest(q.as_bytes()), sc.digest_text(q.as_bytes()))
+        };
+        for (q, same) in [
+            ("select * from items where id = 7", "SELECT * FROM items  WHERE id = ?"),
+            ("select a from t where b = 'x' and c = -1.5", "select a from t where b = ? and c = -?"),
+            ("select a from t where b = 5 and c = 'x'", "select a from t where b = ? and c = ?"),
+            ("select a from t where b in (1, 2, 3)", "select a from t where b in (?, ?)"),
+            ("select a from t limit 10 offset 20", "select a from t limit ? offset ?"),
+            ("insert into t values (1, 'a'), (2, 'b')", "insert into t values (?, ?), (?)"),
+        ] {
+            let (n, text) = id(q);
+            assert_eq!(n, id(same).0, "{q}: {text}");
+            assert_eq!(n, id(&text).0, "{q}: its own text {text}");
+        }
+    }
+
     #[test]
     fn quantiles() {
         let h = Hist::default();

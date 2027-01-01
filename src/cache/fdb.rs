@@ -3,6 +3,7 @@
 //!
 //! Layout below `<prefix>/<server group>/`:
 //!   s/r/{u,t,q}/<name>     rules        s/f/{a,t/..,q/..}  flush times
+//!   s/o/<rule>             its owner    s/e/<rule>             what was stopped in an emergency, see `owned`
 //!   s/v                    version, watched by all proxies
 //!   s/u/{g,u/<user>}       saved request units     s/t/<node>  its connections by user
 //!   s/h/<hour><user>       usage: sums; s/m/{s,c}/<hour><user>: highest shared size and connections
@@ -20,6 +21,9 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+
+/// What to change, from the rules and their version. May be asked several times.
+pub type Decide<'a> = dyn Fn(&Rules, u64) -> Result<Vec<Change>> + Send + Sync + 'a;
 
 pub type Changed = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -84,6 +88,15 @@ mod stub {
         pub async fn change(&self, _: &[Change]) -> Result<()> {
             match *self {}
         }
+        pub async fn edit(&self, _: &Decide<'_>) -> Result<Vec<Change>> {
+            match *self {}
+        }
+        pub async fn groups(&self) -> Result<Vec<String>> {
+            match *self {}
+        }
+        pub async fn purge(&self, _: Option<&str>) -> Result<bool> {
+            match *self {}
+        }
         pub async fn publish(&self, _: &str, _: Vec<u8>, _: Vec<(String, Vec<u8>)>) -> Result<()> {
             match *self {}
         }
@@ -128,6 +141,7 @@ mod real {
     use super::*;
     use crate::config::Quota;
     use crate::invalidate::USER;
+    use crate::owned::Stop;
     use crate::policy::{MAX_TTL_MS, QueryRule, TableRule, UserRule};
     use crate::stats::now_ms;
     use anyhow::Context;
@@ -176,6 +190,21 @@ mod real {
         // Like "7.4.11,<commit>,<protocol>".
         let v = unsafe { std::ffi::CStr::from_ptr(fdb_get_client_version()) };
         Some(v.to_string_lossy().split(',').next()?.into())
+    }
+
+    /// A newer version may know more about a rule: what this one does not know is left out, instead of the whole rule.
+    fn known<T: serde::de::DeserializeOwned>(v: &[u8]) -> Result<T, serde_json::Error> {
+        let mut r = serde_json::from_slice(v);
+        let Ok(mut all) = serde_json::from_slice::<serde_json::Value>(v) else { return r };
+        while let Err(e) = &r {
+            let text = e.to_string();
+            let Some(name) = text.strip_prefix("unknown field `").and_then(|t| t.split('`').next()) else { break };
+            if all.as_object_mut().and_then(|m| m.remove(name)).is_none() {
+                break;
+            }
+            r = serde_json::from_value(all.clone());
+        }
+        r
     }
 
     impl Fdb {
@@ -426,42 +455,7 @@ mod real {
         pub async fn load(&self) -> Result<(Rules, Flushes, u64, Changed)> {
             let vkey = self.k("s/v", b"");
             retry!(self, tr, {
-                let base = self.k("s/", b"");
-                let (rules, flushes, v) = tokio::try_join!(
-                    self.range(&tr, self.k("s/r/", b""), self.k("s/r0", b""), 0),
-                    self.range(&tr, self.k("s/f/", b""), self.k("s/f0", b""), 0),
-                    async { tr.get(&vkey, true).await }
-                )?;
-                let (mut r, mut f) = (Rules::default(), Flushes::default());
-                for (k, v) in rules {
-                    let k = String::from_utf8_lossy(&k[base.len()..]).into_owned();
-                    let ok = match k.split_at(4) {
-                        ("r/u/", n) => {
-                            serde_json::from_slice::<UserRule>(&v).map(|x| drop(r.users.insert(n.into(), x)))
-                        }
-                        ("r/t/", n) => {
-                            serde_json::from_slice::<TableRule>(&v).map(|x| drop(r.tables.insert(n.into(), x)))
-                        }
-                        ("r/n/", n) => {
-                            serde_json::from_slice::<Quota>(&v).map(|x| drop(r.user_quotas.insert(n.into(), x)))
-                        }
-                        ("r/g/", _) => serde_json::from_slice::<Quota>(&v).map(|x| r.quota = Some(x)),
-                        (_, n) => serde_json::from_slice::<QueryRule>(&v).map(|x| drop(r.queries.insert(n.into(), x))),
-                    };
-                    if let Err(e) = ok {
-                        tracing::error!("ignoring unreadable rule {k}: {e}");
-                    }
-                }
-                for (k, v) in flushes {
-                    let k = String::from_utf8_lossy(&k[base.len()..]).into_owned();
-                    let at = u64::from_be_bytes(v[..].try_into().unwrap_or_default());
-                    match k.split_at(4.min(k.len())) {
-                        ("f/t/", n) => drop(f.tables.insert(n.into(), at)),
-                        ("f/q/", n) => drop(f.queries.insert(n.into(), at)),
-                        _ => f.all = at,
-                    }
-                }
-                let v = v.map(|v| u64::from_le_bytes(v[..].try_into().unwrap_or_default())).unwrap_or(0);
+                let (r, f, v) = self.read(&tr, true).await?;
                 let w = tr.watch(&vkey);
                 let w: Changed = Box::pin(async move {
                     if w.await.is_err() {
@@ -471,37 +465,165 @@ mod real {
                 Ok((r, f, v, w))
             })
         }
+        /// All of the rules, and their version. Without `snapshot`, the transaction fails if anybody changes one meanwhile.
+        async fn read(&self, tr: &Transaction, snapshot: bool) -> R<(Rules, Flushes, u64)> {
+            let (base, vkey) = (self.k("s/", b""), self.k("s/v", b""));
+            let all = |a: &str, b: &str| self.range(tr, self.k(a, b""), self.k(b, b""), 0);
+            let (rules, owners, stops, flushes, v) = tokio::try_join!(
+                all("s/r/", "s/r0"),
+                all("s/o/", "s/o0"),
+                all("s/e/", "s/e0"),
+                all("s/f/", "s/f0"),
+                async { tr.get(&vkey, snapshot).await }
+            )?;
+            let (mut r, mut f) = (Rules::default(), Flushes::default());
+            let name = |k: Vec<u8>| String::from_utf8_lossy(&k[base.len()..]).into_owned();
+            for (k, v) in rules {
+                let k = name(k);
+                let ok = match k.split_at(4) {
+                    ("r/u/", n) => known::<UserRule>(&v).map(|x| drop(r.users.insert(n.into(), x))),
+                    ("r/t/", n) => known::<TableRule>(&v).map(|x| drop(r.tables.insert(n.into(), x))),
+                    ("r/n/", n) => known::<Quota>(&v).map(|x| drop(r.user_quotas.insert(n.into(), x))),
+                    ("r/g/", _) => known::<Quota>(&v).map(|x| r.quota = Some(x)),
+                    (_, n) => known::<QueryRule>(&v).map(|x| drop(r.queries.insert(n.into(), x))),
+                };
+                if let Err(e) = ok {
+                    tracing::error!("ignoring unreadable rule {k}: {e}");
+                }
+            }
+            for (k, v) in owners {
+                r.owners.insert(name(k)[2..].into(), String::from_utf8_lossy(&v).into_owned());
+            }
+            for (k, v) in stops {
+                if let Ok(s) = known::<Stop>(&v) {
+                    r.emergency.insert(name(k)[2..].into(), s);
+                }
+            }
+            for (k, v) in flushes {
+                let k = name(k);
+                let at = u64::from_be_bytes(v[..].try_into().unwrap_or_default());
+                match k.split_at(4.min(k.len())) {
+                    ("f/t/", n) => drop(f.tables.insert(n.into(), at)),
+                    ("f/q/", n) => drop(f.queries.insert(n.into(), at)),
+                    _ => f.all = at,
+                }
+            }
+            let v = v.map(|v| u64::from_le_bytes(v[..].try_into().unwrap_or_default())).unwrap_or(0);
+            Ok((r, f, v))
+        }
 
         pub async fn change(&self, changes: &[Change]) -> Result<()> {
-            let now = now_ms();
+            retry!(self, tr, self.write(&tr, changes).await)
+        }
+        /// Change rules depending on what they are now: nobody else changes them in between.
+        pub async fn edit(&self, decide: &Decide<'_>) -> Result<Vec<Change>> {
             retry!(self, tr, {
-                for c in changes {
-                    let (k, v) = match c {
-                        Change::User(n, v) => (format!("r/u/{n}"), v.as_ref().map(serde_json::to_vec)),
-                        Change::Table(n, v) => (format!("r/t/{n}"), v.as_ref().map(serde_json::to_vec)),
-                        Change::Query(n, v) => (format!("r/q/{n}"), v.as_ref().map(serde_json::to_vec)),
-                        Change::Quota(Some(n), v) => (format!("r/n/{n}"), v.as_ref().map(serde_json::to_vec)),
-                        Change::Quota(None, v) => ("r/g/".into(), v.as_ref().map(serde_json::to_vec)),
-                        Change::FlushAll => ("f/a".into(), Some(Ok(now.to_be_bytes().to_vec()))),
-                        Change::FlushTable(n) => (format!("f/t/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
-                        Change::FlushQuery(n) => (format!("f/q/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
-                    };
-                    let k = self.k("s/", k.as_bytes());
-                    match v {
-                        Some(Ok(v)) => tr.set(&k, &v),
-                        Some(Err(e)) => tracing::error!("cannot encode a rule: {e}"),
-                        None => tr.clear(&k),
+                // It may have to begin again several times when others change rules, too.
+                tr.set_option(O::Timeout(5_000))?;
+                let (rules, _, version) = self.read(&tr, false).await?;
+                match decide(&rules, version) {
+                    Ok(c) if c.is_empty() => Ok(Ok(c)),
+                    Ok(c) => self.write(&tr, &c).await.map(|_| Ok(c)),
+                    Err(e) => Ok(Err(e)),
+                }
+            })?
+        }
+        async fn write(&self, tr: &Transaction, changes: &[Change]) -> R<()> {
+            let now = now_ms();
+            for c in changes {
+                let (k, v) = match c {
+                    Change::User(n, v) => (format!("r/u/{n}"), v.as_ref().map(serde_json::to_vec)),
+                    Change::Table(n, v) => (format!("r/t/{n}"), v.as_ref().map(serde_json::to_vec)),
+                    Change::Query(n, v) => (format!("r/q/{n}"), v.as_ref().map(serde_json::to_vec)),
+                    Change::Quota(Some(n), v) => (format!("r/n/{n}"), v.as_ref().map(serde_json::to_vec)),
+                    Change::Quota(None, v) => ("r/g/".into(), v.as_ref().map(serde_json::to_vec)),
+                    Change::Owner(n, v) => (format!("o/{n}"), v.as_ref().map(|v| Ok(v.as_bytes().to_vec()))),
+                    Change::Stop(n, v) => (format!("e/{n}"), v.as_ref().map(serde_json::to_vec)),
+                    Change::FlushAll => ("f/a".into(), Some(Ok(now.to_be_bytes().to_vec()))),
+                    Change::FlushTable(n) => (format!("f/t/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
+                    Change::FlushQuery(n) => (format!("f/q/{n}"), Some(Ok(now.to_be_bytes().to_vec()))),
+                };
+                let k = self.k("s/", k.as_bytes());
+                match v {
+                    Some(Ok(v)) => tr.set(&k, &v),
+                    Some(Err(e)) => tracing::error!("cannot encode a rule: {e}"),
+                    None => tr.clear(&k),
+                }
+            }
+            // Flush marks older than the longest TTL cannot matter any more.
+            for (k, v) in self.range(tr, self.k("s/f/", b""), self.k("s/f0", b""), 200).await? {
+                if u64::from_be_bytes(v[..].try_into().unwrap_or_default()) + MAX_TTL_MS < now {
+                    tr.clear(&k);
+                }
+            }
+            tr.atomic_op(&self.k("s/v", b""), &1u64.to_le_bytes(), MutationType::Add);
+            Ok(())
+        }
+
+        /// The names of all server groups that have something here.
+        pub async fn groups(&self) -> Result<Vec<String>> {
+            let base = format!("{}/", self.root);
+            retry!(self, tr, {
+                let (mut all, mut from) = (vec![], base.clone().into_bytes());
+                // '0' comes after '/'.
+                let end = format!("{}0", self.root).into_bytes();
+                while let Some((k, _)) = self.range(&tr, from, end.clone(), 1).await?.pop() {
+                    let name = k[base.len()..].split(|b| *b == b'/').next().unwrap_or_default();
+                    let name = String::from_utf8_lossy(name).into_owned();
+                    from = format!("{base}{name}0").into_bytes();
+                    if !name.is_empty() {
+                        all.push(name);
                     }
                 }
-                // Flush marks older than the longest TTL cannot matter any more.
-                for (k, v) in self.range(&tr, self.k("s/f/", b""), self.k("s/f0", b""), 200).await? {
-                    if u64::from_be_bytes(v[..].try_into().unwrap_or_default()) + MAX_TTL_MS < now {
-                        tr.clear(&k);
-                    }
-                }
-                tr.atomic_op(&self.k("s/v", b""), &1u64.to_le_bytes(), MutationType::Add);
-                Ok(())
+                Ok(all)
             })
+        }
+
+        /// Remove everything of a server group, or of all of them and the cache nodes. Refused while it is in use. Returns whether
+        /// there was anything.
+        pub async fn purge(&self, group: Option<&str>) -> Result<bool> {
+            let names = match group {
+                Some(g) => vec![g.to_string()],
+                None => self.groups().await?,
+            };
+            let r: Result<bool> = retry!(self, tr, {
+                // Large clusters may take longer than a lookup.
+                tr.set_option(O::Timeout(10_000))?;
+                let seen = |v: &[u8]| serde_json::from_slice::<serde_json::Value>(v).ok()?["seen"].as_u64();
+                let now = now_ms();
+                for name in &names {
+                    let of = self.group(name);
+                    let (from, to) = (of.k("s/n/", b""), of.k("s/n0", b""));
+                    let proxies = self.range(&tr, from.clone(), to.clone(), 0).await?;
+                    // One that comes meanwhile.
+                    tr.add_conflict_range(&from, &to, foundationdb::options::ConflictRangeType::Read)?;
+                    if proxies.iter().any(|(_, v)| seen(v).is_some_and(|s| s + 30_000 > now)) {
+                        return Ok(Err(anyhow::anyhow!(
+                            "server group {name} is in use: a proxy serves it, or did so within the last 30 seconds"
+                        )));
+                    }
+                }
+                let (from, to) = match group {
+                    Some(g) => (format!("{}/{g}/", self.root), format!("{}/{g}0", self.root)),
+                    None => (format!("{}/", self.root), format!("{}0", self.root)),
+                };
+                if group.is_none() {
+                    let (a, b) = (format!("{}//m/n/", self.root), format!("{}//m/n0", self.root));
+                    let nodes = self.range(&tr, a.into_bytes(), b.into_bytes(), 0).await?;
+                    let on = |v: &[u8]| seen(v).is_some_and(|s| s + 15_000 > now);
+                    if nodes.iter().any(|(_, v)| on(v)) {
+                        return Ok(Err(anyhow::anyhow!("a cache node runs, or did so within the last 15 seconds")));
+                    }
+                }
+                let any = !self.range(&tr, from.clone().into_bytes(), to.clone().into_bytes(), 1).await?.is_empty();
+                tr.clear_range(from.as_bytes(), to.as_bytes());
+                if let (Some(g), true) = (group, any) {
+                    // Cache nodes may still have results: a new group with this name must not get them.
+                    tr.set(&self.group(g).k("s/", b"f/a"), &now.to_be_bytes());
+                }
+                Ok(Ok(any))
+            })?;
+            r
         }
 
         /// Become, or stay, the one who reads the binary log.

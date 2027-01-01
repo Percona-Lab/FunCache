@@ -5,15 +5,17 @@ use crate::config::{Compress, Mcp, Quota, Share};
 use crate::dbload::DbLimits;
 use crate::limiter::Limiter;
 use crate::mcp::{self, Access};
-use crate::policy::{Change, InTransaction, No, QueryRule, Reads, Source, TableRule, UserRule};
+use crate::owned::{self, How, Key, Refused};
+use crate::policy::{Change, InTransaction, No, QueryRule, Reads, Rules, Source, TableRule, UserRule};
 use crate::report::{self, pct};
 use crate::sharing;
 use crate::state::Code;
 use crate::stats::{self, BUCKETS_US, Digest, HistCounts, Row, SOURCE_NAMES, now_ms};
 use crate::tenants::{Tenant, UsageCounts};
 use crate::topology::{Server, View};
+use crate::transfer;
 use crate::usage::{Used, hour, hour_text};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::{FromRef, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Uri, header};
@@ -21,6 +23,7 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -35,7 +38,8 @@ impl IntoResponse for Fail {
 }
 impl From<anyhow::Error> for Fail {
     fn from(e: anyhow::Error) -> Self {
-        Fail(StatusCode::BAD_REQUEST, format!("{e:#}"))
+        let status = e.downcast_ref::<Refused>().and_then(|r| StatusCode::from_u16(r.status).ok());
+        Fail(status.unwrap_or(StatusCode::BAD_REQUEST), format!("{e:#}"))
     }
 }
 type Out = Result<Json<Value>, Fail>;
@@ -106,6 +110,11 @@ pub fn router(common: &Arc<Common>) -> Router {
         .route("/v1/rules/users/{name}", put(put_user).patch(patch_user_rule).delete(del_user))
         .route("/v1/rules/tables/{name}", put(put_table).patch(patch_table).delete(del_table))
         .route("/v1/rules/queries/{id}", put(put_query).patch(patch_query).delete(del_query))
+        .route("/v1/rules/queries", patch(patch_by_text))
+        .route("/v1/rules/owned/{owner}", put(put_owned))
+        .route("/v1/export", get(export))
+        .route("/v1/import", post(import))
+        .route("/v1/purge", post(purge))
         .route("/v1/rules/quota", patch(patch_group).delete(del_group))
         .route("/v1/rules/quota/{user}", patch(patch_user).delete(del_user_quota))
         .route("/v1/explain", post(explain))
@@ -276,15 +285,18 @@ fn shared_cache(a: &App, d: &Digest, ttl_ms: u64) -> Value {
     })
 }
 
+fn digest(a: &App, sql: &str, user: &str, database: &str) -> (crate::sql::Scan, Digest, Reads) {
+    if a.postgresql() {
+        return crate::pgsql::names::understand(a, sql.as_bytes(), user, database);
+    }
+    let sc = crate::sql::scan(sql.as_bytes(), false);
+    let d = Digest::new(sql.as_bytes(), &sc);
+    let reads = Reads::new(&d, database);
+    (sc, d, reads)
+}
+
 async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
-    let (sc, d, reads) = if a.postgresql() {
-        crate::pgsql::names::understand(&a, q.sql.as_bytes(), &q.user, &q.database)
-    } else {
-        let sc = crate::sql::scan(q.sql.as_bytes(), false);
-        let d = Digest::new(q.sql.as_bytes(), &sc);
-        let reads = Reads::new(&d, &q.database);
-        (sc, d, reads)
-    };
+    let (sc, d, reads) = digest(&a, &q.sql, &q.user, &q.database);
     let policy = a.policy.load();
     let hints = crate::sql::Hints { comment: sc.directive, session: crate::sql::session_directive(&q.session) };
     let r = policy.decide(&q.user, &reads, &d, hints);
@@ -345,6 +357,14 @@ async fn explain(One(a): One, Json(q): Json<AskExplain>) -> Out {
     let rule = policy.query(&d);
     if let Some(r) = rule {
         v["rule"] = json!(r);
+    }
+    let tables = reads.tables.iter().filter_map(|t| policy.table_key(t)).map(Key::Table);
+    let keys = [Key::Query(d.id_text.clone()), Key::User(q.user.clone())].into_iter().chain(tables);
+    let owner = |k: Key| Some((k.path(), policy.rules.owners.get(&k.path())?.clone()));
+    let owners: BTreeMap<_, _> = keys.filter_map(owner).collect();
+    if !owners.is_empty() {
+        // The rules that matter here, and who manages them.
+        v["owners"] = json!(owners);
     }
     let q_min = rule.and_then(|q| q.min_ttl);
     if !a.changes.on() && (min(sc.directive.or(hints.session).and_then(|d| d.min_ttl_ms)) || min(q_min)) {
@@ -874,91 +894,278 @@ async fn queries(One(a): One, Query(q): Query<Ask>) -> Out {
     Ok(Json(serde_json::to_value(out).unwrap_or_default()))
 }
 
-async fn rules(One(a): One) -> Out {
+/// With the version of the rules, also as an ETag for If-Match.
+async fn rules(One(a): One) -> Result<Response, Fail> {
+    let version = a.rules_version.load(Relaxed);
     let p = a.policy.load();
-    Ok(Json(json!({ "rules": p.rules, "flushes": p.flushes })))
+    let v = json!({ "version": version, "rules": p.rules, "flushes": p.flushes });
+    Ok(([(header::ETAG, format!("\"{version}\""))], Json(v)).into_response())
 }
 
-async fn change(a: &App, c: Change) -> Out {
-    a.change(vec![c]).await?;
-    Ok(Json(json!({ "ok": true })))
+/// How the caller wants rules to be changed: ?force=true, and the version in If-Match.
+impl FromRequestParts<Process> for How {
+    type Rejection = Fail;
+    async fn from_request_parts(p: &mut Parts, all: &Process) -> Result<Self, Fail> {
+        #[derive(Deserialize)]
+        struct Ask {
+            #[serde(default)]
+            force: bool,
+        }
+        let bad = |e: String| Fail(StatusCode::BAD_REQUEST, e);
+        let Query(q) = Query::<Ask>::try_from_uri(&p.uri).map_err(|e| bad(e.to_string()))?;
+        let version = match p.headers.get(header::IF_MATCH).map(|v| v.to_str().unwrap_or("").trim()) {
+            None | Some("*") => None,
+            Some(v) => {
+                let v = v.trim_start_matches("W/").trim_matches('"').parse();
+                Some(v.map_err(|_| bad("If-Match: expected the version of the rules".into()))?)
+            }
+        };
+        let One(a) = One::from_request_parts(p, all).await?;
+        Ok(How { force: q.force, version, deny: !a.live_rules() })
+    }
 }
-async fn put_user(One(a): One, Path(n): Path<String>, Json(r): Json<UserRule>) -> Out {
-    change(&a, Change::User(n, Some(r))).await
-}
-async fn del_user(One(a): One, Path(n): Path<String>) -> Out {
-    change(&a, Change::User(n, None)).await
+
+/// Change a rule as `f` says, and tell what it was.
+async fn edit(a: &App, f: impl Fn(&Rules, u64) -> Result<owned::Edit> + Send + Sync) -> Out {
+    let said = Mutex::new((Value::Null, Value::Null));
+    let decide = |r: &Rules, version| {
+        let (c, was, now) = f(r, version)?;
+        *said.lock() = (was, now);
+        Ok(c)
+    };
+    let version = a.edit(&decide).await?;
+    let (was, now) = said.into_inner();
+    Ok(Json(json!({ "ok": true, "version": version, "was": was, "now": now })))
 }
 type Fields = Json<serde_json::Map<String, Value>>;
-/// The fields given replace those of `old`; null removes one.
-fn merged<T: Serialize + serde::de::DeserializeOwned>(
-    old: &Option<T>,
-    new: serde_json::Map<String, Value>,
-) -> Result<T> {
-    let mut v = old.as_ref().map(serde_json::to_value).transpose()?.unwrap_or(json!({}));
-    for (k, x) in new {
-        match (x, v.as_object_mut()) {
-            (Value::Null, Some(m)) => drop(m.remove(&k)),
-            (x, _) => v[k] = x,
-        }
-    }
-    Ok(serde_json::from_value(v)?)
+async fn patched(a: &App, how: How, key: Key, new: serde_json::Map<String, Value>, note: Option<String>) -> Out {
+    // So that it is found under the same name as later.
+    let key = named(a, key)?;
+    edit(a, |r, v| owned::patch(r, v, how, &key, &new, &note)).await
 }
-/// Change what is given in a rule, and say what it was.
-async fn merge<T: Serialize + serde::de::DeserializeOwned>(
-    a: &App,
-    old: Option<T>,
-    new: serde_json::Map<String, Value>,
-    c: impl FnOnce(T) -> Change,
-) -> Out {
-    let now: T = merged(&old, new)?;
-    let v = json!({ "ok": true, "was": old, "now": now });
-    a.change(vec![c(now)]).await?;
-    Ok(Json(v))
+async fn set<T: Serialize>(a: &App, how: How, key: Key, rule: Option<T>) -> Out {
+    let (key, rule) = (named(a, key)?, rule.map(|r| serde_json::to_value(r)).transpose().map_err(anyhow::Error::from)?);
+    edit(a, |r, v| owned::put(r, v, how, &key, rule.clone())).await
 }
-async fn patch_user_rule(One(a): One, Path(n): Path<String>, Json(new): Fields) -> Out {
-    let old = a.policy.load().rules.users.get(&n).cloned();
-    merge(&a, old, new, |r| Change::User(n, Some(r))).await
-}
-async fn patch_table(One(a): One, Path(n): Path<String>, Json(new): Fields) -> Out {
-    let old = a.policy.load().rules.tables.get(&n).cloned();
-    merge(&a, old, new, |r| Change::Table(n, Some(r))).await
-}
-async fn patch_query(One(a): One, Path(n): Path<String>, Json(new): Fields) -> Out {
-    let old = a.policy.load().rules.queries.get(&n).cloned();
-    let note = note_for(&a, &n);
-    may_block(&note, new.get("blocked") == Some(&Value::Bool(true)))?;
-    let all = |r: QueryRule| Some(QueryRule { note: r.note.clone().or(note), ..r }).filter(|r| r.any());
-    merge(&a, old, new, |r| Change::Query(n, all(r))).await
+const GONE: Option<()> = None;
+/// With the name as it is stored.
+fn named(a: &App, key: Key) -> Result<Key> {
+    let c = match key {
+        Key::User(n) => Change::User(n, None),
+        Key::Table(n) => Change::Table(n, None),
+        Key::Query(n) => Change::Query(n, None),
+        Key::Quota(n) => Change::Quota(n, None),
+    };
+    Ok(Key::of(&c.check(a.postgresql())?).expect("a rule stays a rule"))
 }
 
-/// Change what is given. null = as configured.
-async fn patch_quota(a: &App, user: Option<String>, Json(new): Fields) -> Out {
-    let rules = a.policy.load().rules.clone();
-    let old = match &user {
-        Some(u) => rules.user_quotas.get(u).cloned(),
-        None => rules.quota,
+async fn put_user(One(a): One, how: How, Path(n): Path<String>, Json(r): Json<UserRule>) -> Out {
+    set(&a, how, Key::User(n), Some(r)).await
+}
+async fn del_user(One(a): One, how: How, Path(n): Path<String>) -> Out {
+    set(&a, how, Key::User(n), GONE).await
+}
+async fn patch_user_rule(One(a): One, how: How, Path(n): Path<String>, Json(new): Fields) -> Out {
+    patched(&a, how, Key::User(n), new, None).await
+}
+async fn put_table(One(a): One, how: How, Path(n): Path<String>, Json(r): Json<TableRule>) -> Out {
+    set(&a, how, Key::Table(n), Some(r)).await
+}
+async fn del_table(One(a): One, how: How, Path(n): Path<String>) -> Out {
+    set(&a, how, Key::Table(n), GONE).await
+}
+async fn patch_table(One(a): One, how: How, Path(n): Path<String>, Json(new): Fields) -> Out {
+    patched(&a, how, Key::Table(n), new, None).await
+}
+async fn put_query(One(a): One, how: How, Path(n): Path<String>, Json(mut r): Json<QueryRule>) -> Out {
+    r.note = r.note.or_else(|| note_for(&a, &n));
+    may_block(&r.note, r.blocked)?;
+    set(&a, how, Key::Query(n), Some(r)).await
+}
+async fn del_query(One(a): One, how: How, Path(n): Path<String>) -> Out {
+    set(&a, how, Key::Query(n), GONE).await
+}
+async fn patch_query(One(a): One, how: How, Path(n): Path<String>, Json(new): Fields) -> Out {
+    let note = note_for(&a, &n);
+    may_block(&note, new.get("blocked") == Some(&Value::Bool(true)))?;
+    patched(&a, how, Key::Query(n), new, note).await
+}
+async fn patch_user(One(a): One, how: How, Path(u): Path<String>, Json(new): Fields) -> Out {
+    patched(&a, how, Key::Quota(Some(u)), new, None).await
+}
+async fn patch_group(One(a): One, how: How, Json(new): Fields) -> Out {
+    patched(&a, how, Key::Quota(None), new, None).await
+}
+async fn del_user_quota(One(a): One, how: How, Path(u): Path<String>) -> Out {
+    set(&a, how, Key::Quota(Some(u)), GONE).await
+}
+async fn del_group(One(a): One, how: How) -> Out {
+    set(&a, how, Key::Quota(None), GONE).await
+}
+
+/// The id of a query pattern, from the text of a query. `database`: as in `explain`.
+fn id_of(a: &App, sql: &str, database: &str) -> Result<String> {
+    anyhow::ensure!(!a.mongodb(), "sql: not for MongoDB; use the id");
+    let d = digest(a, sql, "", database).1;
+    Ok(d.id_text.clone())
+}
+/// Take `sql` and `database` out of a rule, and say which query it is.
+fn by_text(a: &App, rule: &mut serde_json::Map<String, Value>) -> Result<Option<(String, String)>> {
+    let mut text = |k: &str| match rule.remove(k) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => anyhow::bail!("{k}: expected a text"),
     };
-    merge(a, old, new, |q: Quota| Change::Quota(user, Some(q).filter(|q| *q != Quota::default()))).await
+    let (sql, database) = (text("sql")?, text("database")?);
+    let Some(sql) = sql.filter(|s| !s.trim().is_empty()) else { return Ok(None) };
+    Ok(Some((id_of(a, &sql, &database.unwrap_or_default())?, sql)))
 }
-async fn patch_user(One(a): One, Path(u): Path<String>, new: Fields) -> Out {
-    patch_quota(&a, Some(u), new).await
+/// A rule for a query by its text instead of its id.
+async fn patch_by_text(One(a): One, how: How, Json(mut new): Fields) -> Out {
+    let (id, sql) = by_text(&a, &mut new)?.context("say which query: sql, and its database")?;
+    may_block(&Some(sql.clone()), new.get("blocked") == Some(&Value::Bool(true)))?;
+    let note = note_for(&a, &id).or(Some(sql.chars().take(200).collect()));
+    let Json(mut v) = patched(&a, how, Key::Query(id.clone()), new, note).await?;
+    v["id"] = json!(id);
+    Ok(Json(v))
 }
-async fn patch_group(One(a): One, new: Fields) -> Out {
-    patch_quota(&a, None, new).await
+
+/// All rules of an owner, in the form of `Rules`. Queries can also be a list, each with its `id` or its `sql`.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Default)]
+struct Wanted {
+    users: BTreeMap<String, UserRule>,
+    tables: BTreeMap<String, TableRule>,
+    queries: Queries,
+    quota: Option<Quota>,
+    user_quotas: BTreeMap<String, Quota>,
 }
-async fn del_user_quota(One(a): One, Path(u): Path<String>) -> Out {
-    change(&a, Change::Quota(Some(u), None)).await
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Queries {
+    ById(BTreeMap<String, Value>),
+    List(Vec<serde_json::Map<String, Value>>),
 }
-async fn del_group(One(a): One) -> Out {
-    change(&a, Change::Quota(None, None)).await
+impl Default for Queries {
+    fn default() -> Self {
+        Queries::List(vec![])
+    }
 }
-async fn put_table(One(a): One, Path(n): Path<String>, Json(r): Json<TableRule>) -> Out {
-    change(&a, Change::Table(n, Some(r))).await
+#[derive(Deserialize)]
+struct AskOwned {
+    #[serde(default)]
+    take_over: bool,
 }
-async fn del_table(One(a): One, Path(n): Path<String>) -> Out {
-    change(&a, Change::Table(n, None)).await
+async fn put_owned(
+    One(a): One,
+    how: How,
+    Path(owner): Path<String>,
+    Query(q): Query<AskOwned>,
+    Json(w): Json<Wanted>,
+) -> Result<Response, Fail> {
+    owned::check_owner(&owner)?;
+    let mut rules =
+        Rules { users: w.users, tables: w.tables, quota: w.quota, user_quotas: w.user_quotas, ..Default::default() };
+    // In the order of the request.
+    let mut ids = vec![];
+    let all: Vec<(Option<String>, Value)> = match w.queries {
+        Queries::ById(m) => m.into_iter().map(|(id, r)| (Some(id), r)).collect(),
+        Queries::List(l) => l.into_iter().map(|r| (None, r.into())).collect(),
+    };
+    for (i, (id, rule)) in all.into_iter().enumerate() {
+        let at = || format!("queries: number {}", i + 1);
+        let Value::Object(mut rule) = rule else { return Err(anyhow::anyhow!("{}: expected an object", at()).into()) };
+        let named = by_text(&a, &mut rule).with_context(at)?;
+        let id = match (id, rule.remove("id"), &named) {
+            (Some(id), None, None) => id,
+            (None, Some(Value::String(id)), None) => id,
+            (None, None, Some((id, _))) => id.clone(),
+            _ => return Err(anyhow::anyhow!("{}: give either id, or sql and database", at()).into()),
+        };
+        let mut r: QueryRule = serde_json::from_value(rule.into()).map_err(anyhow::Error::from).with_context(at)?;
+        r.note = r.note.or(named.as_ref().map(|n| n.1.chars().take(200).collect()));
+        may_block(&r.note, r.blocked)?;
+        ids.push(id.to_lowercase());
+        if rules.queries.insert(id.to_lowercase(), r).is_some() {
+            return Err(anyhow::anyhow!("{}: another one has the same pattern, {id}", at()).into());
+        }
+    }
+    let want: Vec<Change> = rules.changes().map(|c| c.check(a.postgresql())).collect::<Result<_>>()?;
+    let said = Mutex::new(Value::Null);
+    let decide = |r: &Rules, version| {
+        let c = owned::replace(r, version, how, &owner, &want, q.take_over)?;
+        *said.lock() = owned::differences(r, &c);
+        Ok(c)
+    };
+    match a.edit(&decide).await {
+        Ok(version) => {
+            let v = json!({ "ok": true, "version": version, "changed": said.into_inner(), "query_ids": ids });
+            Ok(Json(v).into_response())
+        }
+        Err(e) => match e.downcast::<Refused>() {
+            Ok(r) if !r.conflicts.is_empty() => {
+                let c: Vec<_> = r.conflicts.iter().map(|(p, o)| json!({ "rule": p, "owner": o })).collect();
+                Ok((StatusCode::CONFLICT, Json(json!({ "error": r.why, "conflicts": c }))).into_response())
+            }
+            Ok(r) => Err(anyhow::Error::from(r).into()),
+            Err(e) => Err(e.into()),
+        },
+    }
 }
+
+/// Everything about rules, to keep it or to take it elsewhere.
+async fn export(State(all): S, uri: Uri) -> Out {
+    let groups = chosen(&all, &uri)?;
+    let one = |a: &Arc<App>| (a.cfg.cluster.clone(), json!({ "rules": a.policy.load().stored() }));
+    Ok(Json(transfer::file(groups.iter().map(one).collect())))
+}
+/// Rules with the same names are replaced, others stay.
+async fn import(State(all): S, uri: Uri, Json(f): Json<transfer::File>) -> Out {
+    let groups = chosen(&all, &uri)?;
+    let mut to = vec![];
+    for (name, x) in f.groups(groups.iter().map(|a| a.cfg.cluster.clone()).collect())? {
+        let a = groups.iter().find(|a| a.cfg.cluster == name).expect("only these");
+        let live =
+            x.rules.clone().changes().filter_map(|c| Key::of(&c)).any(|k| !x.rules.owners.contains_key(&k.path()));
+        if live && !a.live_rules() {
+            let why = format!("{name}: only rules with an owner can be imported (admin.live_rules = \"deny\")");
+            return Err(Fail(StatusCode::FORBIDDEN, why));
+        }
+        to.push((a, x.rules));
+    }
+    let mut out = serde_json::Map::new();
+    for (a, rules) in to {
+        let said = Mutex::new(Value::Null);
+        let decide = |r: &Rules, _| {
+            let c = transfer::changes(r, &rules);
+            *said.lock() = owned::differences(r, &c);
+            Ok(c)
+        };
+        a.edit(&decide).await?;
+        out.insert(a.cfg.cluster.clone(), said.into_inner());
+    }
+    Ok(Json(json!({ "ok": true, "changed": out })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskPurge {
+    server_group: String,
+}
+/// Remove what FoundationDB has of a server group that is no longer there.
+async fn purge(State(p): State<Process>, Json(q): Json<AskPurge>) -> Out {
+    let Some(s) = &p.0.state else {
+        return Err(Fail(StatusCode::BAD_REQUEST, "there is no FoundationDB to remove anything from".into()));
+    };
+    let name = &q.server_group;
+    if p.0.groups.load().iter().any(|a| a.cfg.cluster == *name) {
+        return Err(Fail(StatusCode::CONFLICT, format!("server group {name} is in use: this proxy serves it")));
+    }
+    let there = s.purge(Some(name)).await.map_err(|e| Fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "removed": there })))
+}
+
 /// So that people recognize the query in the rules.
 fn note_for(a: &App, id: &str) -> Option<String> {
     let i = u64::from_str_radix(id, 16).ok()?;
@@ -989,15 +1196,6 @@ fn may_block(text: &Option<String>, blocked: bool) -> Result<(), Fail> {
     }
     Ok(())
 }
-async fn put_query(One(a): One, Path(n): Path<String>, Json(mut r): Json<QueryRule>) -> Out {
-    r.note = r.note.or_else(|| note_for(&a, &n));
-    may_block(&r.note, r.blocked)?;
-    change(&a, Change::Query(n, Some(r))).await
-}
-async fn del_query(One(a): One, Path(n): Path<String>) -> Out {
-    change(&a, Change::Query(n, None)).await
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FlushAsk {

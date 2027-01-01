@@ -1,9 +1,9 @@
 //! State shared by all connections of one proxy process.
 
-use crate::cache::fdb::Fdb;
+use crate::cache::fdb::{self, Fdb};
 use crate::cache::{Cmd, Ctx, Key, Local, Same, Spec, Stored};
-use crate::config::Config;
 use crate::config::Quota;
+use crate::config::{Config, LiveRules};
 use crate::dbload::{DEMAND, DbLimits, PATTERN, Slots};
 use crate::invalidate::Changes;
 use crate::limiter::{Limiter, Rate, Work};
@@ -566,9 +566,15 @@ impl App {
         }
     }
 
+    /// `p.rules`: as they are stored.
     pub fn set_policy(&self, mut p: Policy) {
         let old = self.policy.load();
-        if p.rules != old.rules || p.flushes != old.flushes || p.unread != old.unread {
+        p.stored = None;
+        if !p.rules.emergency.is_empty() {
+            let counts = p.rules.effective();
+            p.stored = Some(Arc::new(std::mem::replace(&mut p.rules, counts)));
+        }
+        if p.stored() != old.stored() || p.flushes != old.flushes || p.unread != old.unread {
             p.generation = old.generation + 1;
             tracing::info!(
                 "rules: {} users, {} tables, {} queries",
@@ -712,31 +718,55 @@ impl App {
 
     /// Change rules or flush. Takes effect here at once and on other proxies within moments.
     pub async fn change(&self, changes: Vec<Change>) -> Result<()> {
-        let changes: Vec<Change> = changes.into_iter().map(|c| c.check(self.postgresql())).collect::<Result<_>>()?;
-        for c in &changes {
-            if let Change::Quota(None, Some(Quota { local_size: Some(s), .. })) = c {
-                self.common.check_part(&self.cfg.cluster, s.0)?;
+        self.edit(&|_, _| Ok(changes.clone())).await.map(drop)
+    }
+
+    /// Change rules depending on those that are stored, and on their version. `decide` may be asked several times.
+    /// Returns the version afterwards.
+    pub async fn edit(&self, decide: &fdb::Decide<'_>) -> Result<u64> {
+        let seen = AtomicU64::new(0);
+        let decide = |r: &Rules, version| {
+            seen.store(version, Relaxed);
+            let all = decide(r, version)?;
+            let all: Vec<Change> = all.into_iter().map(|c| c.check(self.postgresql())).collect::<Result<_>>()?;
+            for c in &all {
+                if let Change::Quota(None, Some(Quota { local_size: Some(s), .. })) = c {
+                    self.common.check_part(&self.cfg.cluster, s.0)?;
+                }
             }
-        }
+            Ok(all)
+        };
         if let Some(s) = &self.state {
-            s.change(&changes).await?;
-            let (rules, flushes, version, _) = s.load().await?;
-            self.rules_version.store(version, Relaxed);
-            self.set_policy(Policy { rules, flushes, ..Default::default() });
-            return Ok(());
+            if !s.edit(&decide).await?.is_empty() {
+                // If this fails, it is changed all the same, and known here in a moment.
+                let Ok((rules, flushes, version, _)) = s.load().await else { return Ok(seen.into_inner() + 1) };
+                self.rules_version.store(version, Relaxed);
+                self.set_policy(Policy { rules, flushes, ..Default::default() });
+                return Ok(version);
+            }
+            return Ok(seen.into_inner());
         }
         let _one = self.change_lock.lock();
-        let mut p = Policy::clone(&self.policy.load());
-        let now = now_ms();
-        changes.iter().for_each(|c| c.apply(&mut p.rules, &mut p.flushes, now));
-        if let Some(f) = self.cfg.policy.file.as_ref().filter(|_| p.rules != self.policy.load().rules) {
+        let now = self.policy.load_full();
+        let done = decide(now.stored(), self.rules_version.load(Relaxed))?;
+        if done.is_empty() {
+            return Ok(seen.into_inner());
+        }
+        let mut p = Policy { rules: now.stored().clone(), ..Policy::clone(&now) };
+        done.iter().for_each(|c| c.apply(&mut p.rules, &mut p.flushes, now_ms()));
+        if let Some(f) = self.cfg.policy.file.as_ref().filter(|_| p.rules != *now.stored()) {
             let tmp = format!("{f}.tmp");
             std::fs::write(&tmp, toml::to_string(&p.rules)?)
                 .and_then(|_| std::fs::rename(&tmp, f))
                 .with_context(|| format!("writing {f}"))?;
         }
         self.set_policy(p);
-        Ok(())
+        Ok(self.rules_version.fetch_add(1, Relaxed) + 1)
+    }
+
+    /// May rules be changed here while FunCache runs?
+    pub fn live_rules(&self) -> bool {
+        self.cfg.live_rules.unwrap_or(self.common.cfg.admin.live_rules) == LiveRules::Allow
     }
 
     /// Ask the shared cache for a result that is `good`, if that is worth the time. `wait_until` = how long to wait for

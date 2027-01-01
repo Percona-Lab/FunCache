@@ -49,6 +49,7 @@ nav:
       - MongoDB: mongodb.md
       - Following changes: invalidation.md
       - Rules for queries: query-rules.md
+      - Rules from Git and live: managed-rules.md
       - Several servers, groups and limits: server-groups.md
       - Mirroring: mirroring.md
   - Run it:

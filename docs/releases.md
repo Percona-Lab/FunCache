@@ -26,6 +26,8 @@ A new version of FunCache ends the connections of the proxy that it replaces, an
 
 Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together; rules and settings stay. While both run with a shared cache, a client of an old proxy can get a result with warnings, and `SHOW WARNINGS` there does not know them.
 
+Once rules have owners, 27.1.1 still shows and changes them as if they had none, and it does not know of emergencies for such rules. So use owners when all proxies have this version.
+
 Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have a new key in the cache: their shared results are not found once.
 
 `funcache` works with the client libraries 7.4 and 8.0 of FoundationDB, so there is no need to upgrade FoundationDB.
@@ -38,6 +40,9 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 - **Passwords, users and tokens from files** that can change without a restart: `password_file`, `user_file`, `token_file`, `read_token_file`. [More](running.md#passwords-and-tokens-from-files).
 - **Most settings change without a restart,** and connections stay: `funcache reload`, SIGHUP, `POST /v1/reload`, or by itself with `reload_interval`. Server groups can come and go. A wrong file changes nothing. Certificates are read again as soon as their files change. [More](running.md#changing-the-configuration).
 - **`funcache check -c FILE`** says whether a configuration is valid.
+- **Rules with an owner,** for programs that set rules from files in Git: they change only their own, and live changes of them are refused unless forced. Suspending users and blocking queries always works. `admin.live_rules`, `If-Match`. [More](managed-rules.md).
+- **Rules for queries by their text** instead of the id: `funcache set query --sql "…" --database shop`.
+- **`funcache export`, `import` and `purge`:** keep rules in a file, and remove what FoundationDB has of a server group that is gone, so that a new one with its name starts empty. [More](managed-rules.md#when-a-server-group-is-gone).
 - **`GET /v1/state`**, also `funcache state`: the state of a proxy or cache node for programs, in a form that stays, with codes for what is wrong. The metric `funcache_problems` has the same codes for alerts. [More](running.md#state-for-programs).
 - **Proxies can have a name:** `name` or `--name`, by default that of the host.
 - **`funcache status` shows the versions of FoundationDB,** of the library and of the servers.

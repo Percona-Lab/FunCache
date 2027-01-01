@@ -83,7 +83,8 @@ mod tests {
         for t in ["a:b@1.2.3.4:4500", "# c\n\nd:x@h-1.svc:4501:tls,[::1]:4500\n", "a:b@1.2.3.4:4500(fromHostname)"] {
             usable(t).unwrap();
         }
-        for t in ["", " \n", "# only this\n", "a:b", "a:b@", "a:b@h", "a:b@h:", ":b@h:1", "a:@h:1", "a:b@h:1,", "a@h:1"] {
+        for t in ["", " \n", "# only this\n", "a:b", "a:b@", "a:b@h", "a:b@h:", ":b@h:1", "a:@h:1", "a:b@h:1,", "a@h:1"]
+        {
             assert!(usable(t).is_err(), "{t:?}");
         }
     }

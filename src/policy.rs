@@ -1,6 +1,7 @@
 //! What may be cached, for whom and for how long.
 
 use crate::config::Quota;
+use crate::owned::{Key, Owners, Stop, Stops, check_owner};
 use crate::sql::{Block, Hints};
 use crate::stats::Digest;
 use serde::{Deserialize, Serialize};
@@ -164,6 +165,12 @@ pub struct Rules {
     /// Limits of users in it. `*` = every user.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub user_quotas: BTreeMap<String, Quota>,
+    /// Who manages a rule, by its name; see `owned`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub owners: Owners,
+    /// What was stopped or let in again in an emergency, for rules with an owner.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub emergency: Stops,
 }
 
 /// Results produced before these times (ms since epoch) must not be used any more.
@@ -262,7 +269,10 @@ pub struct Mins {
 /// The current rules, ready for lookups. Replaced as a whole when anything changes.
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
+    /// As they count.
     pub rules: Rules,
+    /// As they are stored, if that is different because of emergencies.
+    pub stored: Option<Arc<Rules>>,
     pub flushes: Flushes,
     pub generation: u64,
     /// The rules could not be read since the start. Nothing is cached: they may forbid it.
@@ -334,6 +344,15 @@ impl Reads {
 }
 
 impl Policy {
+    /// What is stored, without emergencies.
+    pub fn stored(&self) -> &Rules {
+        self.stored.as_deref().unwrap_or(&self.rules)
+    }
+    /// The name of the rule for a table.
+    pub fn table_key(&self, full: &str) -> Option<String> {
+        let r = self.table_rule(full)?;
+        self.rules.tables.iter().find(|t| std::ptr::eq(t.1, r)).map(|t| t.0.clone())
+    }
     fn table_rule(&self, full: &str) -> Option<&TableRule> {
         let t = &self.rules.tables;
         if t.is_empty() {
@@ -499,6 +518,10 @@ pub enum Change {
     Query(String, Option<QueryRule>),
     /// Of a user, or of the whole group.
     Quota(Option<String>, Option<Quota>),
+    /// Who manages the rule with this name.
+    Owner(String, Option<String>),
+    /// Also by the name of the rule.
+    Stop(String, Option<Stop>),
     FlushAll,
     FlushTable(String),
     FlushQuery(String),
@@ -542,6 +565,11 @@ impl Change {
                 anyhow::ensure!(n.as_deref() != Some(""), "empty user name");
                 q.iter().try_for_each(Quota::check)?;
             }
+            Change::Owner(n, o) => {
+                anyhow::ensure!(Key::parse(n).is_some(), "no such kind of rule: {n}");
+                o.iter().try_for_each(|o| check_owner(o))?;
+            }
+            Change::Stop(n, _) => anyhow::ensure!(Key::parse(n).is_some(), "no such kind of rule: {n}"),
             Change::FlushAll => {}
         }
         Ok(self)
@@ -560,6 +588,8 @@ impl Change {
             Change::Query(k, v) => put(&mut r.queries, k, v),
             Change::Quota(Some(k), v) => put(&mut r.user_quotas, k, v),
             Change::Quota(None, v) => r.quota = v.clone(),
+            Change::Owner(k, v) => put(&mut r.owners, k, v),
+            Change::Stop(k, v) => put(&mut r.emergency, k, v),
             Change::FlushAll => f.all = now,
             Change::FlushTable(t) => drop(f.tables.insert(t.clone(), now)),
             Change::FlushQuery(q) => drop(f.queries.insert(q.clone(), now)),
@@ -574,6 +604,8 @@ impl Rules {
             .chain(self.queries.into_iter().map(|(k, v)| Change::Query(k, Some(v))))
             .chain(self.user_quotas.into_iter().map(|(k, v)| Change::Quota(Some(k), Some(v))))
             .chain(self.quota.map(|q| Change::Quota(None, Some(q))))
+            .chain(self.owners.into_iter().map(|(k, v)| Change::Owner(k, Some(v))))
+            .chain(self.emergency.into_iter().map(|(k, v)| Change::Stop(k, Some(v))))
     }
 }
 

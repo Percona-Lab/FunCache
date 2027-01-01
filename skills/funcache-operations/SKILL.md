@@ -119,6 +119,8 @@ All of it in `docs/running.md` (`funcache://docs/running`). Off by default.
 - **Replace a proxy without failed transactions:** `[shutdown] delay` (longer than the load balancer needs to notice) and `drain` (longer than the longest transaction), then SIGTERM. Whoever kills the process afterwards must wait `delay` + the longer of `drain` and `node.leave_time` + 5 s.
 - **Passwords from files:** `password_file`, `user_file`, `token_file`, `read_token_file`. New content counts from the next login on.
 - **Change the configuration without a restart:** `funcache check -c FILE`, then `funcache reload` (or SIGHUP). A wrong file changes nothing. `restart_needed` in the answer lists settings that only count at the start. Changed certificates need nothing.
+- **"This rule is managed by ...":** it comes from files, through a program. Change it there. `--force` lasts until the next synchronization only, so ask before using it. `suspend` and `set query --blocked true` always work. `docs/managed-rules.md`.
+- **Keep or move rules:** `funcache export`, `funcache import`. A server group is gone: `funcache -g NAME purge` removes its data; ask first.
 - **What is wrong?** `funcache state`: `problems` with codes, severity and since when; the codes are explained in `docs/running.md`. `funcache_problems` in `/metrics` for alerts.
 - **Read-only cluster file of FoundationDB:** `fdb.state_dir`, a writable directory for each process.
 

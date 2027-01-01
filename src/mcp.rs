@@ -382,6 +382,11 @@ const DOCS: &[(&str, &str, &str)] = &[
         include_str!("../docs/query-rules.md"),
     ),
     (
+        "managed-rules",
+        "Rules set by programs from files, next to those set live: owners, emergencies, export, removal",
+        include_str!("../docs/managed-rules.md"),
+    ),
+    (
         "invalidation",
         "Results that end when their data changes: setup, checks, minimum TTL, limits",
         include_str!("../docs/invalidation.md"),

@@ -21,6 +21,7 @@ mod mirror;
 mod mongo;
 mod mysql;
 mod net;
+mod owned;
 mod pack;
 mod pgsql;
 mod policy;
@@ -38,6 +39,7 @@ mod stats;
 mod tenants;
 mod topology;
 mod trace;
+mod transfer;
 mod usage;
 mod version;
 
@@ -199,11 +201,24 @@ enum Cmd {
     /// Show the caching rules
     Rules,
     /// Set a rule
-    #[command(subcommand)]
-    Set(Set),
+    Set(Change<Set>),
     /// Remove a rule
-    #[command(subcommand)]
-    Unset(Unset),
+    Unset(Change<Unset>),
+    /// Write rules, limits and their owners as JSON: of one server group, or of all
+    Export {
+        #[command(flatten)]
+        db: Direct,
+    },
+    /// Read them again, from a file or `-`. Rules with the same names are replaced, others stay
+    Import { file: String },
+    /// Remove everything that FoundationDB has of a server group which is no longer there (--server-group)
+    Purge {
+        /// Of all server groups and cache nodes. Needs --cluster-file
+        #[arg(long, requires = "cluster_file")]
+        everything: bool,
+        #[command(flatten)]
+        db: Direct,
+    },
     /// Discard cached results on all proxies
     Flush(Flush),
     /// Would this statement be cached, and why not?
@@ -280,8 +295,15 @@ enum Set {
         limits: Box<Limits>,
     },
     /// Cache, block or limit a query pattern; what is not given stays as it is
+    #[command(group(clap::ArgGroup::new("which").required(true).args(["id", "sql"])))]
     Query {
-        id: String,
+        id: Option<String>,
+        /// The text of such a query, instead of the id
+        #[arg(long)]
+        sql: Option<String>,
+        /// Where it runs
+        #[arg(long, requires = "sql")]
+        database: Option<String>,
         #[command(flatten)]
         rule: Box<PatternRule>,
     },
@@ -358,6 +380,26 @@ struct Limits {
     /// true: do not enforce the database limits, only count what they would do
     #[arg(long)]
     database_trial: Option<String>,
+}
+
+/// Without a proxy.
+#[derive(Args)]
+struct Direct {
+    /// Use FoundationDB directly, with this cluster file, instead of asking a proxy
+    #[arg(long)]
+    cluster_file: Option<String>,
+    /// fdb.prefix of the configuration
+    #[arg(long, default_value = "funcache")]
+    prefix: String,
+}
+
+#[derive(Args)]
+struct Change<T: Subcommand> {
+    /// Also if the rule is managed by somebody else. Then it lasts until they set it again
+    #[arg(long, global = true)]
+    force: bool,
+    #[command(subcommand)]
+    what: T,
 }
 
 #[derive(Subcommand)]
@@ -596,6 +638,15 @@ async fn start(cfg: config::Config, file: Option<reload::File>, health: &Arc<hea
     Ok(Proxy { common, node })
 }
 
+/// Work with FoundationDB without a proxy.
+fn direct<T>(file: &str, prefix: &str, f: impl AsyncFnOnce(Arc<cache::fdb::Fdb>) -> Result<T>) -> Result<T> {
+    cache::cluster_file::look(file)?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    anyhow::ensure!(!prefix.is_empty() && !prefix.contains('/'), "--prefix: not empty, no '/'");
+    let s = cache::fdb::Fdb::open(file, prefix, 0, 10_000)?;
+    rt.block_on(f(Arc::new(s)))
+}
+
 fn ctl(cli: &Cli) -> Result<()> {
     let enc = mcp::encode;
     let call = |m: &str, p: &str, b: Option<Value>| {
@@ -603,7 +654,11 @@ fn ctl(cli: &Cli) -> Result<()> {
             .server_group
             .as_ref()
             .map(|g| format!("{}server_group={}", if p.contains('?') { '&' } else { '?' }, enc(g)));
-        http(&cli.admin, cli.token.as_deref(), m, &format!("{p}{}", g.unwrap_or_default()), b)
+        let mut path = format!("{p}{}", g.unwrap_or_default());
+        if matches!(&cli.cmd, Cmd::Set(Change { force: true, .. }) | Cmd::Unset(Change { force: true, .. })) {
+            path += if path.contains('?') { "&force=true" } else { "?force=true" };
+        }
+        http(&cli.admin, cli.token.as_deref(), m, &path, b)
     };
     let show = |v: Value| -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -654,7 +709,14 @@ fn ctl(cli: &Cli) -> Result<()> {
         }
         Cmd::Suspend(w) | Cmd::Resume(w) => {
             let v = if matches!(cli.cmd, Cmd::Suspend(_)) { json!(true) } else { Value::Null };
-            done(call("PATCH", &quota_of(&w.user), Some(json!({ "suspended": v }))))
+            let set = |v: Value| call("PATCH", &quota_of(&w.user), Some(json!({ "suspended": v })));
+            let r = set(v.clone())?;
+            // Somebody else's rule says it. This counts more.
+            if v.is_null() && r["now"]["suspended"] == true {
+                set(json!(false))?;
+            }
+            println!("ok");
+            Ok(())
         }
         Cmd::Report { since, json } => {
             let format = if *json { "json" } else { "text" };
@@ -686,6 +748,39 @@ fn ctl(cli: &Cli) -> Result<()> {
             print!("{}", report::mirror_text(&v));
             Ok(())
         }
+        Cmd::Export { db } => match &db.cluster_file {
+            None => show(call("GET", "/v1/export", None)?),
+            Some(f) => show(direct(f, &db.prefix, async |s| {
+                let mut all = serde_json::Map::new();
+                for g in s.groups().await? {
+                    if cli.server_group.as_ref().is_none_or(|x| *x == g) {
+                        all.insert(g.clone(), json!({ "rules": s.group(&g).load().await?.0 }));
+                    }
+                }
+                Ok(transfer::file(all))
+            })?),
+        },
+        Cmd::Import { file } => {
+            let text = if file == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?
+            };
+            show(call("POST", "/v1/import", Some(serde_json::from_str(&text).context("expected JSON")?))?)
+        }
+        Cmd::Purge { everything, db } => {
+            let g = cli.server_group.as_deref();
+            anyhow::ensure!(*everything != g.is_some(), "say what to remove: --server-group NAME, or --everything");
+            let there = match &db.cluster_file {
+                Some(f) => direct(f, &db.prefix, async |s| s.purge(g).await)?,
+                None => {
+                    let b = Some(json!({ "server_group": g }));
+                    http(&cli.admin, cli.token.as_deref(), "POST", "/v1/purge", b)?["removed"] == true
+                }
+            };
+            println!("{}", if there { "removed" } else { "there was nothing" });
+            Ok(())
+        }
         Cmd::Rules => show(call("GET", "/v1/rules", None)?),
         Cmd::Queries { sort, limit, since, all_nodes, json } => {
             let since = since.as_ref().map(|s| format!("&since={}", enc(s))).unwrap_or_default();
@@ -697,7 +792,7 @@ fn ctl(cli: &Cli) -> Result<()> {
             print!("{}", report::queries_text(&v));
             Ok(())
         }
-        Cmd::Set(s) => done(match s {
+        Cmd::Set(s) => done(match &s.what {
             Set::User { name, ttl, min_ttl, group, in_transaction, ignore_comments } => call(
                 "PUT",
                 &format!("/v1/rules/users/{}", enc(name)),
@@ -732,7 +827,7 @@ fn ctl(cli: &Cli) -> Result<()> {
                 anyhow::ensure!(!b.is_empty(), "say which limit to change, see --help");
                 call("PATCH", &quota_of(user), Some(Value::Object(b)))
             }
-            Set::Query { id, rule } => {
+            Set::Query { id, sql, database, rule } => {
                 let mut b = serde_json::Map::new();
                 let Value::Object(all) = serde_json::to_value(rule)? else { unreachable!() };
                 for (k, v) in all {
@@ -746,10 +841,18 @@ fn ctl(cli: &Cli) -> Result<()> {
                     b.insert(k, v);
                 }
                 anyhow::ensure!(!b.is_empty(), "say what to set, see --help");
-                call("PATCH", &format!("/v1/rules/queries/{}", enc(id)), Some(Value::Object(b)))
+                let path = match (id, sql) {
+                    (Some(id), _) => format!("/v1/rules/queries/{}", enc(id)),
+                    (None, sql) => {
+                        b.insert("sql".into(), json!(sql));
+                        b.insert("database".into(), json!(database.as_deref().unwrap_or("")));
+                        "/v1/rules/queries".into()
+                    }
+                };
+                call("PATCH", &path, Some(Value::Object(b)))
             }
         }),
-        Cmd::Unset(u) => done(match u {
+        Cmd::Unset(u) => done(match &u.what {
             Unset::Quota { user } => call("DELETE", &quota_of(user), None),
             Unset::User { name } => call("DELETE", &format!("/v1/rules/users/{}", enc(name)), None),
             Unset::Table { name } => call("DELETE", &format!("/v1/rules/tables/{}", enc(name)), None),

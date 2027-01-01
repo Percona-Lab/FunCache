@@ -3519,6 +3519,94 @@ def state_for_programs():
     state_ = lambda: http(Q, "GET", "/v1/state")[1]; raises_any(Q.connect); until_(lambda: "ServerUnreachable" in str(state_()["problems"]) and (not FDB or "FoundationDBUnavailable" in str(state_()["problems"])), "both are away", 15); t = time.time(); s = state_(); assert time.time() - t < 0.5; eq(s["server_groups"][0]["servers"][0]["up"], False); eq(s["name"], socket.gethostname())
 
 
+# ---------------------------------------------------------------- rules with an owner, and what is left of a server group
+
+def owned_rules(P, owner, want, ok=200, **how):
+    args = "".join(f"&{k}={str(v).lower()}" for k, v in how.items()); code, v = http(P, "PUT", f"/v1/rules/owned/{urllib.parse.quote(owner, safe='')}?x=1{args}", want); eq(code, ok, v); return v
+
+
+@test()
+def rules_with_an_owner():
+    F = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "owned-{RUN}"\n' if FDB else ""; A = Proxy("owned-a", F); B = Proxy("owned-b", F) if FDB else A; table("own")
+    rules = lambda P=A: http(P, "GET", "/v1/rules")[1]; sql = f"select a from own where id = 1"; c = A.connect(); q(c, sql); raw = http(A, "POST", "/v1/explain", {"sql": sql, "database": DB})[1]; id_ = raw["id"]
+    want = {"tables": {f"{DB}.OWN": {"ttl": "30s"}}, "users": {"app": {"group": "x"}}, "queries": [{"sql": "select  a from own where id = ?", "database": DB, "ttl": "40s"}], "quota": {"max_connections": 500}}
+    r = owned_rules(A, "k8s:shop/rules", want); eq(r["query_ids"], [id_], "the same id with ? and another number of spaces"); eq(sorted(x["rule"] for x in r["changed"]), ["queries/" + id_, "quota", f"tables/{DB}.own", "users/app"])
+    again = owned_rules(B, "k8s:shop/rules", want); eq((again["changed"], again["version"]), ([], r["version"]), "nothing to do"); until(lambda: rules(B)["version"] == r["version"], "B knows", 3); eq(len(rules(B)["rules"]["owners"]), 4)
+    e = http(A, "POST", "/v1/explain", {"sql": sql, "database": DB, "user": "app"})[1]; eq(e["ttl_ms"], 40000); eq(set(e["owners"].values()), {"k8s:shop/rules"}); eq(len(e["owners"]), 3)
+    # Others: refused, by all ways; and with --force until the next time.
+    code, err = A.ctl("set", "table", f"{DB}.own", "--ttl", "1s", ok=False); assert code and "This rule is managed by `k8s:shop/rules`. Change it there, or use --force" in err, err
+    code, err = A.ctl("unset", "user", "app", ok=False); assert code and "managed by" in err; code, err = A.ctl("set", "query", "--sql", sql, "--database", DB, "--ttl", "1s", ok=False); assert code and "managed by" in err, err
+    m = http(A, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "set_table_rule", "arguments": {"table": f"{DB}.own", "ttl": "1s"}}})[1]; assert m["result"]["isError"] and "managed by" in str(m), m
+    m = http(A, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "set_table_rule", "arguments": {"table": f"{DB}.own?force=true", "ttl": "1s", "force": True}}})[1]; assert "no argument" in str(m), m
+    A.ctl("set", "--force", "table", f"{DB}.own", "--ttl", "1s"); eq(rules()["rules"]["tables"][f"{DB}.own"]["ttl"], "1s"); r = owned_rules(B, "k8s:shop/rules", want); eq(r["changed"], [{"rule": f"tables/{DB}.own", "was": {"ttl": "1s"}, "now": {"ttl": "30s"}}])
+    # Emergencies need no force, and a synchronization does not take them back.
+    A.ctl("set", "query", id_, "--blocked", "true", "--message", "not at night"); x = raises_any(lambda: q(c, sql)); assert "not at night" in str(x), x
+    eq(owned_rules(B, "k8s:shop/rules", want)["changed"], []); assert raises_any(lambda: q(c, sql)); A.ctl("set", "query", id_, "--blocked", "false", "--message", "default"); q(c, sql); eq(rules()["rules"].get("emergency"), None)
+    A.ctl("suspend", "--everyone"); eq(owned_rules(B, "k8s:shop/rules", want)["changed"], []); assert raises_any(A.connect); A.ctl("resume", "--everyone"); A.connect().close()
+    owned_rules(A, "k8s:shop/rules", {**want, "quota": {"max_connections": 500, "suspended": True}}); assert raises_any(A.connect); A.ctl("resume", "--everyone"); A.connect().close(); owned_rules(A, "k8s:shop/rules", want); eq(rules()["rules"]["quota"], {"max_connections": 500, "suspended": False}); http(A, "PATCH", "/v1/rules/quota", {"suspended": None})
+    # Rules that exist already.
+    A.ctl("set", "table", f"{DB}.live", "--ttl", "3s"); more = {**want, "tables": {**want["tables"], f"{DB}.live": {"ttl": "4s"}}}; before = rules()["version"]
+    v = owned_rules(A, "k8s:shop/rules", more, ok=409); eq(v["conflicts"], [{"rule": f"tables/{DB}.live", "owner": None}]); eq(rules()["version"], before)
+    v = owned_rules(A, "other", {"users": {"app": {"ttl": "1s"}}}, ok=409, take_over=True); eq(v["conflicts"], [{"rule": "users/app", "owner": "k8s:shop/rules"}])
+    owned_rules(A, "k8s:shop/rules", more, take_over=True); owned_rules(A, "k8s:shop/rules", want); assert f"{DB}.live" not in rules()["rules"]["tables"], "missing in the set: removed"
+    # Two writers notice each other.
+    def put(version): r = urllib.request.Request(f"http://127.0.0.1:{A.admin}/v1/rules/users/two", json.dumps({"ttl": "1s"}).encode(), {"If-Match": version, "Content-Type": "application/json"}, method="PUT"); return urllib.request.urlopen(r).status
+    tag = urllib.request.urlopen(f"http://127.0.0.1:{A.admin}/v1/rules").headers["etag"]; eq(put(tag), 200)
+    try: put(tag); raise Exception("not noticed")
+    except urllib.error.HTTPError as e: eq(e.code, 412)
+    for bad in ({"queries": [{"ttl": "1s"}]}, {"queries": [{"sql": sql, "id": id_}]}, {"queries": [{"sql": sql, "ttl": "1s"}, {"sql": sql + "0", "ttl": "2s"}]}, {"owners": {}}, {"tables": {"x": {"ttl": "1s"}}}): owned_rules(A, "x", bad, ok=422 if "owners" in bad else 400)
+    # Both sides at the same time, over both proxies: nothing is lost.
+    stop, errors, n = time.time() + 12, [], [0] * 4
+    def sync():
+        try:
+            while time.time() < stop: n[0] += 1; owned_rules((A, B)[n[0] % 2], "k8s:shop/rules", {**want, "users": {"app": {"ttl": f"{n[0] % 7 + 1}s"}, **({"now": {"ttl": "1s"}} if n[0] % 2 else {})}}); time.sleep(0.03)
+        except Exception as e: errors.append(e)
+    def live(i):
+        try:
+            while time.time() < stop:
+                n[i] += 1; eq(http((A, B)[(n[i] + i) % 2], "PUT", f"/v1/rules/users/live{i}_{n[i]}", {"ttl": "1s"})[0], 200)
+                if n[i] % 3 == 0: eq(http((A, B)[n[i] % 2], "DELETE", f"/v1/rules/users/live{i}_{n[i] - 1}")[0], 200)
+                time.sleep(0.05)
+        except Exception as e: errors.append(e)
+    ts = [threading.Thread(target=f, args=a) for f, a in ((sync, ()), (live, (1,)), (live, (2,)), (live, (3,)))]; [t.start() for t in ts]; [t.join() for t in ts]; assert not errors, errors[0]; owned_rules(A, "k8s:shop/rules", want)
+    left = {f"live{i}_{k}" for i in (1, 2, 3) for k in range(1, n[i] + 1) if not (k % 3 == 2 and k < n[i])}; time.sleep(0.5)
+    for P in (A, B): r = rules(P)["rules"]; eq(set(r["users"]), left | {"app", "two"}); eq(r["users"]["app"], {"group": "x"}); eq(len(r["owners"]), 4)
+    if not FDB:  # In the file, too.
+        was = rules()["rules"]; A.p.terminate(); A.p.wait(); A.start(); eq(rules()["rules"], was)
+    eq(owned_rules(A, "k8s:shop/rules", {})["ok"], True); assert "owners" not in rules()["rules"]
+    return f"{n[0]} synchronizations, {sum(n[1:])} live changes"
+
+
+@test()
+def no_live_rules():
+    P = Proxy("noliverules", '[admin]\nlive_rules = "deny"\n'); table("nolive"); c = P.connect(); sql = "select a from nolive where id = 1"; q(c, sql); set_ = lambda *a: P.ctl("set", *a, ok=False)
+    for a in (("user", "app", "--ttl", "1s"), ("--force", "table", f"{DB}.nolive", "--ttl", "1s"), ("quota", "--max-connections", "5"), ("query", "--sql", sql, "--ttl", "1s")): code, err = set_(*a); assert code and "live_rules" in err, err
+    P.ctl("set", "query", "--sql", sql, "--blocked", "true"); assert raises_any(lambda: q(c, sql)); P.ctl("set", "query", "--sql", sql, "--blocked", "false"); q(c, sql)
+    P.ctl("suspend", "app"); assert raises_any(P.connect); P.ctl("resume", "app"); owned_rules(P, "git", {"users": {"app": {"ttl": "9s"}}}); c = P.connect(); P.ctl("flush", "--all"); one(c, "select uuid() from nolive where id = 1")
+
+
+@test("fdb1")
+def what_is_left_of_a_server_group(_):
+    """A new tenant with the name of a former one gets neither its rules nor its results."""
+    F = f'[fdb]\ncluster_file = "{FDB}"\nprefix = "purge-{RUN}"\n'; n = Node("purge", "purge-node"); table("remains"); cli = lambda *a: subprocess.run([BIN, *a], capture_output=True, text=True)
+    start = lambda name, group: Proxy(name, f'cluster = "{group}"\n' + F + '[shared]\nshare = "always"\n'); sql = "select a from remains where id = 1"
+    old, other = start("purge-old", "shop"), start("purge-other", "shop-2"); [until(lambda: json.loads(P.ctl("status"))["shared_cache"]["available"], "node", 10) for P in (old, other)]
+    old.ctl("set", "table", f"{DB}.remains", "--ttl", "10m"); owned_rules(old, "git", {"users": {"app": {"group": "all"}}}); other.ctl("set", "user", "app", "--ttl", "7s"); c = old.connect(); v = one(c, sql); q(direct(db=DB), "update remains set a = 'new' where id = 1"); eq(one(c, sql), v)
+    until(lambda: sum(x["bytes"] for x in json.loads(old.ctl("status"))["shared_cache"]["nodes"]) > 0, "stored at the node", 5); saved = old.ctl("export"); eq(list(json.loads(saved)["server_groups"]), ["shop"])
+    purge = lambda P, g: P.ctl("-g", g, "purge", ok=False)
+    for P, g in ((old, "shop"), (other, "shop")): code, err = purge(P, g); assert code and "in use" in err, err
+    r = cli("-g", "shop", "purge", "--cluster-file", FDB, "--prefix", f"purge-{RUN}"); assert r.returncode and "in use" in r.stderr, r
+    old.p.terminate(); old.p.wait(); eq(other.ctl("-g", "shop", "purge").strip(), "removed")
+    new = start("purge-new", "shop"); eq(json.loads(new.ctl("rules"))["rules"], {"users": {}, "tables": {}, "queries": {}}); until(lambda: json.loads(new.ctl("status"))["shared_cache"]["available"], "node", 10)
+    eq(other.ctl("rules").count("7s"), 1, "its neighbour keeps everything"); new.ctl("set", "table", f"{DB}.remains", "--ttl", "10m"); new.ctl("set", "user", "app", "--group", "all"); eq(one(new.connect(), sql), "new", "not the result of the former one")
+    # Take the rules back from the file; also to a group with another name, and without a proxy.
+    f = f"{TMP}/rules.json"; open(f, "w").write(saved); r = json.loads(new.ctl("import", f)); eq([x["rule"] for x in r["changed"]["shop"]], []); eq(json.loads(new.ctl("export")), json.loads(saved)); eq(json.loads(new.ctl("import", f))["changed"]["shop"], [])
+    other.ctl("import", f); eq(json.loads(other.ctl("rules"))["rules"], json.loads(saved)["server_groups"]["shop"]["rules"]); r = cli("export", "--cluster-file", FDB, "--prefix", f"purge-{RUN}"); eq(set(json.loads(r.stdout)["server_groups"]), {"shop", "shop-2"}, r.stderr)
+    everything = lambda: cli("purge", "--everything", "--cluster-file", FDB, "--prefix", f"purge-{RUN}"); assert "in use" in everything().stderr
+    for p in (new.p, other.p): p.terminate(); p.wait()
+    assert "a cache node runs" in everything().stderr; n.p.terminate(); n.p.wait(); eq((everything().stdout, everything().stdout), ("removed\n", "there was nothing\n"))
+
+
 def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ""
     todo = [t for t in tests if re.search(pat, t[0].__name__) and (FDB or not any(n.startswith(("fdb", "victim", "tiny", "stall", "users", "rates", "load", "inv1", "inv3", "byw1", "auto", "one", "many", "roll")) for n in t[1]))]
