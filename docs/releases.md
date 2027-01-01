@@ -1,0 +1,53 @@
+# Release notes
+
+What changed in each release of FunCache, newest first, for people and for AI assistants. The number tells when a release was made: `27.1.5` is the fifth of January 2027.
+
+**To upgrade,** find your version with `funcache --version`, or `funcache status` for a running proxy, and read *Before you upgrade* of every release after it, up to the one you install.
+
+Each release has the same parts, and leaves out those with nothing to say:
+
+| Part | What is in it |
+|---|---|
+| Before you upgrade | always there: do proxies and cache nodes of both versions work together, do rules stay, do old settings still work, and what to do |
+| New | what you can do now, and how to turn it on |
+| Changed | what behaves differently without your doing |
+| Fixed | what went wrong, by what you would have seen |
+| Security | fixed weaknesses, and libraries with such fixes |
+| Known problems | what we know and have not solved |
+
+An assistant that is connected to FunCache reads the notes up to the version of its proxy as the MCP resource `funcache://docs/releases`. Those of later releases are in
+[this file on GitHub](https://github.com/Percona-Lab/FunCache/blob/main/docs/releases.md).
+
+A new version of FunCache ends the connections of the proxy that it replaces, and its local results are gone. So replace proxies one after another, at a time when the database can take the additional queries.
+
+## 27.1.1 (not released yet)
+
+The first release with a number. FunCache is experimental: do not put it in front of a production database yet.
+
+### Before you upgrade
+
+This is for those who have run a build from the source. Such builds say `0.1.0`, whatever their age.
+
+| | |
+|---|---|
+| Proxies and cache nodes of both versions together | not tested for builds from before. Replace all of them at once |
+| Rules and limits | stay, in FoundationDB or in the file `policy.file` |
+| Settings | FunCache does not start with settings that it does not know and names them. Compare yours with [`funcache.example.toml`](../funcache.example.toml) |
+
+Since December 31, 2026 shared results are in the memory of [cache nodes](shared-cache.md) and no longer in FoundationDB, which keeps only rules and the list of nodes. Who shared results before needs at least one cache node.
+
+### New
+
+Everything, as this is the first release. In short:
+
+* **Caching** by a comment in the query, by query pattern, user or table: [choosing what to cache](../README.md#choosing-what-to-cache).
+* **Results that end when their data changes:** `[invalidation]`, off by default: [following changes](invalidation.md).
+* **Several servers:** failover, reading from replicas, limits for groups and users: [server groups](server-groups.md).
+* **Shared results** on [cache nodes](shared-cache.md).
+* **Copies of the real load** for another server: `[mirror]`, off by default: [mirroring](mirroring.md).
+* **PostgreSQL**, experimental: `protocol = "postgresql"`: [what works](postgresql.md).
+* **To see whether it helps:** `funcache report`, [metrics and a dashboard](monitoring.md), an [MCP server and skills](mcp.md).
+
+### Known problems
+
+What is missing is in the [README](../README.md#not-there-yet).

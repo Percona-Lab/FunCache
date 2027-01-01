@@ -98,6 +98,12 @@ mcp = "full"           # or "read", "off"
 
 It speaks plain HTTP. Across untrusted networks, use a tunnel or a proxy with TLS in front. Do not put tokens into the repository of an application; use an environment variable.
 
+## Upgrade
+
+1. `funcache status` shows the version: year, month, and release in that month.
+2. Read *Before you upgrade* of **every** later release in https://github.com/Percona-Lab/FunCache/blob/main/docs/releases.md, and tell the user what has to be done.
+3. Replace proxies and cache nodes one after another, unless the notes say all at once. Each restart ends connections and empties the local cache of that proxy, so the database gets more queries for a while.
+
 ## Watch it
 
 - Prometheus: `GET /metrics`, dashboard in `contrib/grafana/funcache.json`. Its second row counts what is broken now.

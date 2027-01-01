@@ -242,7 +242,10 @@ Possible later, if measurements of real applications show that it is worth it:
 A version is the year, the month, and the number of the release in that month: `27.1.5` is the fifth release of January 2027, and `27.2.1` the first of February. So it tells how old a proxy is.
 `funcache --version` prints it, and `funcache status`, the log at the start and the metric `funcache_info` have it for a running proxy. A build between two releases has the version of the last one.
 
-For a release, change it in `Cargo.toml` and `.claude-plugin/plugin.json`; `cargo build` then updates `Cargo.lock`.
+**What changed**, and what to do before an upgrade, is in the [release notes](docs/releases.md).
+
+With a change that users notice, add to the newest section of `docs/releases.md`, called *Next release* until its number is known. Say first what the reader notices, then the setting or command, word for word, with its default and a link; for a fix, what went
+wrong and when. *Before you upgrade* answers its three questions in every release. For a release, give that section the version and the date, and change the version in `Cargo.toml` and `.claude-plugin/plugin.json`; `cargo build` then updates `Cargo.lock`.
 
 ## Tests
 
@@ -265,6 +268,6 @@ The [test suites of MySQL and MariaDB](tests/suites/README.md) also run through 
 
 The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` and `pynacl`.
 
-More: [where to run it](docs/deployment.md), [the shared cache](docs/shared-cache.md), [what it adds to a query](docs/latency.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [all settings](funcache.example.toml).
+More: [where to run it](docs/deployment.md), [the shared cache](docs/shared-cache.md), [what it adds to a query](docs/latency.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [release notes](docs/releases.md), [all settings](funcache.example.toml).
 
 Licensed under [Apache 2.0](LICENSE).

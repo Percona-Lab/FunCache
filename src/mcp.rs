@@ -368,6 +368,7 @@ const DOCS: &[(&str, &str, &str)] = &[
         "Copies of SELECTs for another server, to test it with real load",
         include_str!("../docs/mirroring.md"),
     ),
+    ("releases", "What changed in each version, what to do before an upgrade", include_str!("../docs/releases.md")),
     ("configuration", "All settings with their defaults", include_str!("../funcache.example.toml")),
 ];
 
@@ -971,4 +972,28 @@ mod tests {
 fn plugin_has_the_version() {
     let plugin: Value = serde_json::from_str(include_str!("../.claude-plugin/plugin.json")).unwrap();
     assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
+}
+
+/// People and assistants find the same parts in the notes of each release.
+#[test]
+fn release_notes() {
+    const PARTS: [&str; 6] = ["Before you upgrade", "New", "Changed", "Fixed", "Security", "Known problems"];
+    let text = DOCS.iter().find(|d| d.0 == "releases").unwrap().2;
+    let releases: Vec<_> = text.split("\n## ").skip(1).collect();
+    for (i, r) in releases.iter().enumerate() {
+        let name = r.lines().next().unwrap();
+        let open = name == "Next release" || name.ends_with("(not released yet)");
+        assert!(open && i == 0 || name.contains(" (20"), "{name}: a date is missing");
+        let at = r.split("\n### ").skip(1).map(|p| {
+            let p = p.lines().next().unwrap();
+            PARTS.iter().position(|x| *x == p).unwrap_or_else(|| panic!("{name}: unknown part {p}"))
+        });
+        let at: Vec<_> = at.collect();
+        assert!(
+            at.first() == Some(&0) && at.is_sorted_by(|a, b| a < b),
+            "{name}: parts are missing or in another order"
+        );
+    }
+    let own = concat!(env!("CARGO_PKG_VERSION"), " (");
+    assert!(releases.iter().any(|r| r.starts_with(own)), "no notes for this version");
 }
