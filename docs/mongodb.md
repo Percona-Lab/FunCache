@@ -35,7 +35,7 @@ funcache set query 5f2c... --ttl 30s
 funcache set table shop.items --ttl 1m              # `table` is a collection
 ```
 
-Rules, limits, reports, refreshes and the MCP server work as [for SQL](query-rules.md).
+Rules, limits, reports, refreshes, [cache nodes](shared-cache.md) and the MCP server work as [for SQL](query-rules.md). Results with several parts (`getMore`) are kept when a client has fetched all of them.
 
 **Never cached:** anything in a transaction, tailable cursors, `$changeStream`, read concern `linearizable` and `snapshot`. With `$rand`, `$sample`, `$$NOW`, `$where` or `$function` only if a comment or a rule for that pattern says so.
 
@@ -119,7 +119,7 @@ Always all of them, whatever the TTL. A driver may send the next command over an
 
 ## What is missing
 
-- Shared results on cache nodes for results with more than one part (over 101 documents), and refreshes with an account of its own.
+- Refreshes with an account of its own (`prefetch.user`). They run in connections of clients that are idle.
 - Results that `mongos` has read from secondaries, while changes are followed.
 - Mirroring, limits per user from `users` in the configuration, X.509 certificates of clients, and compression between client and proxy.
 - Tests with drivers for other languages, other versions, and Percona Server for MongoDB.

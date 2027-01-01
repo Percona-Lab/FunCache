@@ -82,7 +82,7 @@ class Proxy:
         self.port, self.admin, self.reads = port(), port(), port(); f = f"{TMP}/{name}"; self.log = f + ".log"
         follow = f'[invalidation]\nenabled = true\nuser = "follower"\npassword = "{PW}"\n' if follow else ""
         open(f + ".toml", "w").write(f'protocol = "mongodb"\nlisten = "127.0.0.1:{self.port}"\nbackend.address = {json.dumps([f"127.0.0.1:{p}" for p in to])}\nadmin.listen = "127.0.0.1:{self.admin}"\npolicy.file = "{f}.rules"\nreads.listen = "127.0.0.1:{self.reads}"\n{extra}\n{follow}')
-        self.p = subprocess.Popen([os.environ.get("FUNCACHE", "target/debug/funcache"), "serve", "-c", f + ".toml"], stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=os.environ | {"RUST_LOG": "funcache=debug"}); procs.append(self.p)
+        self.p = subprocess.Popen([os.environ.get("FUNCACHE", "target/debug/funcache"), "serve", "-c", f + ".toml"], stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=os.environ | {"FUNCACHE_LOG": "funcache=debug"}); procs.append(self.p)
         wait(lambda: self.http("/v1/servers"), lambda: "FunCache does not start: " + open(self.log).read())
         if follow: wait(lambda: self.http("/v1/changes")[0]["working"], lambda: str(self.http("/v1/changes")) + open(self.log).read()[-1500:], 20); time.sleep(1.3)
     def http(self, path): return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{self.admin}{path}", timeout=10).read())

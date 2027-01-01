@@ -13,6 +13,7 @@ from pymongo.write_concern import WriteConcern
 
 args = sys.argv[1:]
 KIND = args.pop(0) if args and args[0] in ("one", "rs", "sharded") else "rs"
+FDB = os.environ.get("FDB_CLUSTER_FILE")
 IMAGE = args.pop(0) if args and ":" in args[0] else "mongo:8"
 TMP, PW, NAME = tempfile.mkdtemp(), "pw" + secrets.token_hex(8), f"fcmongo{os.getpid()}"
 procs, names = [], []
@@ -78,6 +79,8 @@ def many(n, f):
 
 if os.environ.get("MONGO"):
     DB = int(os.environ["MONGO"].rsplit(":", 1)[1]); ROOT = os.environ["MONGO_ROOT"].split(":", 1)
+    if KIND == "rs":  # Any member will do.
+        with pymongo.MongoClient("127.0.0.1", DB, directConnection=True) as c: DB = int(c.admin.command("hello")["primary"].rsplit(":", 1)[1])
 else: ROOT = ["root", PW]; DB = start()
 
 
@@ -114,7 +117,7 @@ class Proxy:
         open(f + ".rules", "w").write(rules)
         open(f + ".toml", "w").write(f'protocol = "mongodb"\nlisten = "127.0.0.1:{self.port}"\nbackend.address = "127.0.0.1:{to or DB}"\nadmin.listen = "127.0.0.1:{self.admin}"\npolicy.file = "{f}.rules"\n{extra}')
         self.log = f + ".log"
-        self.p = subprocess.Popen([os.environ.get("FUNCACHE", "target/debug/funcache"), "serve", "-c", f + ".toml"], stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=os.environ | {"RUST_LOG": "funcache=debug"})
+        self.p = subprocess.Popen([os.environ.get("FUNCACHE", "target/debug/funcache"), "serve", "-c", f + ".toml"], stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=os.environ | {"FUNCACHE_LOG": "funcache=debug"})
         procs.append(self.p)
         for _ in range(200):
             try: socket.create_connection(("127.0.0.1", self.admin), 1).close(); return
@@ -497,13 +500,33 @@ def streams_break(_):
     """What was written while nobody followed is found, too."""
     if KIND == "one": return
     p = follower("breaks", user="follower2"); c = items(20); q = through(c, p.connect()); time.sleep(1)
+    broken = lambda: open(p.log).read().count("following changes of")
     for i in range(3):
         fs = [lambda k=k: q.find_one({"_id": k}, comment=L)["n"] for k in range(20)]; [f() for f in fs]
         ops = lambda: list(root.admin.aggregate([{"$currentOp": {"allUsers": True, **({"localOps": True} if KIND == "sharded" else {})}}, {"$match": {"effectiveUsers.user": "follower2", "command.getMore": {"$exists": True}}}]))
-        for x in wait(ops, "no streams"): root.admin.command("killOp", op=x["opid"])
+        # Each waits for 0.3 s only, and may be over when we want to end it.
+        n = broken(); wait(lambda: [root.admin.command("killOp", op=x["opid"]) for x in ops()] and broken() > n, "nothing was broken")
         c.update_many({}, {"$set": {"n": -i}})
         wait(lambda: {f() for f in fs} == {-i}, lambda: f"old results after a break: {p.changes()}", 15); wait(lambda: p.changes()["working"], p.changes, 15)
-    assert "following changes of" in open(p.log).read(), "nothing was broken"
+
+
+@test
+def shared(_):
+    """Two proxies with a cache node: what one has, the other finds, also in several parts; and both know what changes."""
+    if not FDB: return print("     not run without FDB_CLUSTER_FILE: shared", flush=True)
+    c = f'[shared]\nshare = "always"\n[fdb]\ncluster_file = "{FDB}"\nprefix = "{BASE}{KIND}"\n'; conf = f"{TMP}/node.toml"
+    open(conf, "w").write(c[c.index("[fdb]"):] + f'[node]\nlisten = "127.0.0.1:{port()}"\nsize = "64MB"\nleave_time = "0s"\n')
+    procs.append(subprocess.Popen([os.environ.get("FUNCACHE", "target/debug/funcache"), "node", "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    follow = KIND != "one"; make = lambda i: follower(f"shared{i}", extra=c) if follow else Proxy(f"shared{i}", c)
+    x = items(600); (a, b) = many(2, make); q, r = (through(x, k.connect()) for k in (a, b)); backend = lambda k: sum(d["backend_calls"] for d in k.patterns().values() if x.name + ".find(" in d["text"])
+    wait(lambda: all(any(m["available"] for m in k.http("GET", "/v1/status")["shared_cache"]["nodes"]) for k in (a, b)), lambda: a.http("GET", "/v1/status"), 20)
+    f = lambda q, **o: [(d["_id"], d["n"]) for d in q.find({}, comment=L, **o).sort("_id", 1)]; one = lambda q: q.find_one({"_id": 3}, comment=L)["n"]
+    for name, g in {"one document": one, "parts": f, "small parts": lambda q: f(q, batch_size=150)}.items():
+        v = g(q); time.sleep(0.5); n = backend(b); eq(g(r), v, name); eq(backend(b), n, f"{name}: asked the server")
+    if follow:
+        for k, (g, h) in enumerate(((q, r), (r, q))):
+            x.update_one({"_id": 3}, {"$set": {"n": 100 + k}}); [wait(lambda: one(z) == 100 + k and f(z)[3][1] == 100 + k, "old result", 5) for z in (g, h)]
+        eq(a.changes()["read_by_proxy"], b.changes()["read_by_proxy"], "one follows for both")
 
 
 p = Proxy("main")

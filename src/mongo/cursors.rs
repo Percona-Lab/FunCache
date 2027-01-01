@@ -4,7 +4,7 @@
 //! from us instead of those of the server: some of these results come from memory, and for the others nobody can fetch a
 //! part past this proxy, which then would be missing in what is stored.
 
-use crate::app::App;
+use crate::app::{Acquired, App};
 use crate::cache::{Cmd, Entry, Key, Spec, Stored, Times};
 use crate::stats::{Digest, now_ms};
 use crate::topology::Server;
@@ -119,7 +119,7 @@ impl Cursors {
 }
 
 /// All parts are there.
-pub fn store(app: &App, p: Parts) {
+pub fn store(app: &Arc<App>, p: Parts) {
     let Some(plan) = p.plan else { return };
     let times = Times {
         created: plan.created,
@@ -130,5 +130,16 @@ pub fn store(app: &App, p: Parts) {
     };
     plan.spec.digest.not_cacheable.store(0, Relaxed);
     let s = Stored { times, status_at: vec![], load: p.load, wire: p.docs.into() };
-    crate::prefetch::insert(app, Entry::new(plan.key, &s, plan.spec, &plan.cmd), plan.prefetch);
+    crate::prefetch::insert(app, Entry::new(plan.key, &s, plan.spec.clone(), &plan.cmd), plan.prefetch);
+    if app.shared.is_none() {
+        return;
+    }
+    // For the others. While the client was fetching the parts, nobody was made to wait for it.
+    let app = app.clone();
+    tokio::spawn(async move {
+        let newer = |x: &Stored| x.created >= plan.created;
+        if let Acquired::Run(Some(l)) = app.acquire(plan.key, &plan.spec.digest, newer, plan.ttl_ms, None).await {
+            l.store(s, plan.spec.clone());
+        }
+    });
 }
