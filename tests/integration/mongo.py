@@ -11,6 +11,7 @@ import bson, pymongo
 from pymongo import errors, monitoring
 from pymongo.write_concern import WriteConcern
 from ports import free_port as port
+from balancer import replaced
 
 args = sys.argv[1:]
 KIND = args.pop(0) if args and args[0] in ("one", "rs", "sharded") else "rs"
@@ -565,6 +566,27 @@ def shared(_):
         for k, (g, h) in enumerate(((q, r), (r, q))):
             x.update_one({"_id": 3}, {"$set": {"n": 100 + k}}); [wait(lambda: one(z) == 100 + k and f(z)[3][1] == 100 + k, "old result", 5) for z in (g, h)]
         eq(a.changes()["read_by_proxy"], b.changes()["read_by_proxy"], "one follows for both")
+
+
+@test
+def replaced_under_load(_):
+    """Another proxy takes over: writes are repeated by the driver, and no transaction fails."""
+    x = items(5); y = app[BASE][f"c{next(made)}"]; trx = KIND != "one"; y.insert_one({"_id": "first"})
+    def make(i):
+        h = port(); q = Proxy(f"repl{i}", f'[health]\nlisten = "127.0.0.1:{h}"\n[shutdown]\ndelay = "1500ms"\ndrain = "6s"\n'); q.health = h; return q
+    made_ = []
+    def session(at):
+        c = connect(at, maxPoolSize=1, retryWrites=trx); a, b = through(x, c), through(y, c); made_.append(c)
+        def go():
+            if trx:
+                with c.start_session() as s, s.start_transaction(): eq(a.find_one({"_id": 1}, session=s)["t"], "row 1"); b.insert_one({"w": 1}, session=s)
+                b.insert_one({"w": 1})
+            eq(a.find_one({"_id": 1}, comment=T)["t"], "row 1")
+        return go
+    # The driver connects again by itself, so nobody has to.
+    n = replaced(make, session, clients=20, again=False)
+    if trx: eq(y.count_documents({"w": 1}), 2 * n["done"])
+    print("    ", n, flush=True); [c.close() for c in made_]
 
 
 p = Proxy("main")

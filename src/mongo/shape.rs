@@ -549,6 +549,7 @@ pub fn shape(m: &Msg) -> Shape {
         functions: vec![],
         nondeterministic: l.nondeterministic,
         pinned: kind == Kind::Select && !documents(&m.body).is_empty(),
+        keeps: false,
     }
 }
 

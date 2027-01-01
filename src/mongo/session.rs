@@ -45,6 +45,8 @@ struct Session {
     jobs: mpsc::Receiver<Job>,
     reads: bool,
     leaving: bool,
+    /// The last command was in a transaction that goes on.
+    inside: bool,
     _member: Member,
     _at: Placed,
     _open: Opened,
@@ -62,7 +64,12 @@ pub async fn serve(port: Arc<Port>, sock: Sock, mut peer: Peer) {
         Ok(Err(e)) => return tracing::debug!("{peer}: login: {e:#}"),
         Err(_) => return tracing::debug!("{peer}: login timed out"),
     }
-    let mut s = match begin(&app, port.reads, &mut client, peer, id).await {
+    // Drivers also have connections that only ask now and then how the server is.
+    let begun = tokio::select! {
+        b = begin(&app, port.reads, &mut client, peer, id) => b,
+        _ = app.common.too_late() => Ok(None),
+    };
+    let mut s = match begun {
         Ok(Some(b)) => b(client),
         Ok(None) => return crate::pgsql::login::close(&mut client).await,
         Err(e) => return tracing::debug!("{peer}: login: {e:#}"),
@@ -74,6 +81,7 @@ pub async fn serve(port: Arc<Port>, sock: Sock, mut peer: Peer) {
         user: s.q.user.clone().into(),
         reads: port.reads,
         to: s.q.handle.jobs.clone(),
+        handle: s.q.handle.clone(),
         wrong_since: AtomicU64::new(0),
         told: AtomicBool::new(false),
         cut: cut.clone(),
@@ -183,7 +191,7 @@ async fn begin(
             client.rbuf.extend_from_slice(&rest);
         }
         let (tx, jobs) = mpsc::channel(1);
-        let handle = Handle { idle_since: AtomicU64::new(0), jobs: tx };
+        let handle = Handle { idle_since: AtomicU64::new(0), keeps: AtomicBool::new(false), jobs: tx };
         let mut q = Core::new(app.clone(), server, user.name.clone(), String::new(), seat, id, handle);
         q.mongodb = true;
         let mut s = Session {
@@ -202,6 +210,7 @@ async fn begin(
             jobs,
             reads,
             leaving: false,
+            inside: false,
             _member: member,
             _at: at,
             _open: open,
@@ -209,6 +218,15 @@ async fn begin(
         s.rekey();
         s
     }))
+}
+
+/// What a server says that is shutting down. The label lets drivers repeat writes, too.
+fn stopping() -> Vec<u8> {
+    let label = Build::default().str("0", "RetryableWriteError").end();
+    let text = "FunCache is stopping";
+    let b =
+        Build::default().double("ok", 0.0).str("errmsg", text).int("code", 91).str("codeName", "ShutdownInProgress");
+    b.raw(&[b"\x04errorLabels\0", &label[..]].concat()).end()
 }
 
 fn hash(parts: &[&[u8]]) -> u64 {
@@ -219,7 +237,8 @@ impl Session {
     async fn talk(&mut self) -> Result<()> {
         loop {
             self.doing.now(Doing::Idle);
-            if self.leaving && self.client.rbuf.is_empty() {
+            let ending = self.leaving && self.q.app.common.ending.stopping();
+            if self.leaving && !ending && self.client.rbuf.is_empty() {
                 // Drivers open another one.
                 return Ok(());
             }
@@ -229,8 +248,16 @@ impl Session {
                 }
                 let idle = self.q.registered && self.client.rbuf.is_empty();
                 self.q.handle.idle_since.store(if idle { now_ms() } else { 0 }, Relaxed);
+                self.q.handle.keeps.store(self.q.keeps(), Relaxed);
+                // A command on its way to a connection that closes may have run or not, and the driver can't know. So the
+                // next one is refused instead. Who sends none for a while has no use for the connection.
+                let bye = Duration::from_secs(if self.inside { 86_400 } else { 3 });
                 tokio::select! {
                     biased;
+                    _ = tokio::time::sleep(bye), if ending => {
+                        self.q.app.common.ending.left(self.q.finishing);
+                        return Ok(());
+                    }
                     n = self.client.fill() => if n? == 0 { return Ok(()) },
                     n = self.back.fill() => {
                         if n? == 0 {
@@ -239,8 +266,9 @@ impl Session {
                         bail!("the server sent something that nobody has asked for");
                     }
                     Some(msg) = self.jobs.recv() => match msg {
-                        Job::Leave => {
+                        Job::Leave(at) => {
                             self.leaving = true;
+                            self.q.asked(at);
                             break 0;
                         }
                         Job::Refresh(job) => {
@@ -280,11 +308,26 @@ impl Session {
                     bail!("{why}");
                 }
             };
+            self.inside = match self.now.command().key {
+                b"commitTransaction" | b"abortTransaction" => false,
+                _ => self.now.get("autocommit").is_some_and(|a| !a.yes()),
+            };
+            if ending && self.goes_elsewhere() {
+                self.client.send(&self.now.answer(&stopping())).await?;
+                self.q.app.common.ending.left(self.q.finishing);
+                return Ok(());
+            }
             self.command(raw).await?;
             if let (Some(source), Some(start)) = (self.q.source.take(), start) {
                 self.q.app.reg.t().times.of(source).record(start.elapsed().as_micros() as u64);
             }
         }
+    }
+
+    /// FunCache is stopping: can this command run through another connection, with nothing lost?
+    fn goes_elsewhere(&self) -> bool {
+        let here: [&[u8]; 4] = [b"getMore", b"killCursors", b"commitTransaction", b"abortTransaction"];
+        !self.inside && self.now.wants_answer() && !here.contains(&self.now.command().key)
     }
 
     fn rekey(&mut self) {

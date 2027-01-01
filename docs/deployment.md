@@ -41,7 +41,7 @@ One run, everything on one machine; `tests/deployment/app_servers.py` repeats it
 
 **1. Cache nodes and FoundationDB**, on three machines of their own or on some of the application servers: [how to](shared-cache.md#set-it-up). The nodes hold the results, FoundationDB the rules and the list of nodes. With three machines, all goes on without any one of them.
 
-**2. On each application server**: the FoundationDB client library, `/etc/foundationdb/fdb.cluster` (writable for the service, since FoundationDB updates it), and FunCache. Ready to copy:
+**2. On each application server**: the FoundationDB client library, `/etc/foundationdb/fdb.cluster` (writable for the service, since FoundationDB updates it, or with [`state_dir`](running.md#the-cluster-file-of-foundationdb)), and FunCache. Ready to copy:
 [funcache.toml](../contrib/app-server/funcache.toml) and [funcache.service](../contrib/app-server/funcache.service) for systemd.
 
 ```sh
@@ -82,8 +82,8 @@ For the server, the connection comes from the address of the application server,
 |---|---|
 | A cache node is lost | Its part of the shared results has to be made again; the others go on. A query that asks it at that moment waits for `shared.timeout` (0.2 s) at most. If it was the only node, each FunCache goes on alone until there is one again. In the test above no query failed |
 | FoundationDB does not answer | Queries, local caches and cache nodes go on with the rules they know. [What has to wait](shared-cache.md#when-foundationdb-is-away). In the test above no query failed, and none took longer |
-| FunCache is started while FoundationDB is away | It passes everything on and caches nothing, because the rules may forbid it. Once they can be read, caching starts |
-| FunCache stops | Connections of this application server end. systemd starts it again within a second. The other servers notice nothing |
+| FunCache is started while FoundationDB is away | A cache node waits for it. A proxy passes everything on and caches nothing, because the rules may forbid it. Once they can be read, caching starts |
+| FunCache stops | Connections of this application server end, [after their transactions](running.md#stopping-without-failed-transactions) if you want. systemd starts it again within a second. The other servers notice nothing |
 | An application server is added | Its local cache is empty, but expensive queries are in the shared one already |
 
 ### Good to know

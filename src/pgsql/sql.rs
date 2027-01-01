@@ -402,7 +402,8 @@ pub fn shape(sql: &[u8], sc: &Scan) -> Shape {
     functions.sort();
     functions.dedup();
     let pinned = kind == Kind::Select && crate::keys::pinned(sql, sc, false);
-    Shape { kind, tables, tables_unknown: unknown || sc.broken, block, functions, nondeterministic, pinned }
+    let keeps = crate::sql::keeps(sql, toks);
+    Shape { kind, tables, tables_unknown: unknown || sc.broken, block, functions, nondeterministic, pinned, keeps }
 }
 
 /// The name that starts at a token: its parts with dots between them, and the position of its last token.

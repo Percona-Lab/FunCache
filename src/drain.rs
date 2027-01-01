@@ -1,0 +1,107 @@
+//! An orderly end: first the load balancers learn of it, then sessions end when they have finished what they do.
+
+use crate::app::{App, Common, Msg};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// How far the end has come, and how many sessions ended in which way.
+pub struct Ending {
+    /// The process has been told to stop.
+    pub stopping: watch::Sender<bool>,
+    pub idle: AtomicU64,
+    pub finished: AtomicU64,
+    pub cut: AtomicU64,
+}
+impl Default for Ending {
+    fn default() -> Self {
+        let n = || AtomicU64::new(0);
+        Ending { stopping: watch::Sender::new(false), idle: n(), finished: n(), cut: n() }
+    }
+}
+impl Ending {
+    pub fn stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+    /// A session has ended because it was asked to. Had it something to finish first?
+    pub fn left(&self, finished: bool) {
+        if self.stopping() {
+            if finished { &self.finished } else { &self.idle }.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Sessions with something that the server forgets with them, such as a temporary table, are asked last.
+const LAST: f64 = 0.8;
+/// The others are asked during this part of the time, so that not all clients log in again in the same moment.
+const SPREAD: f64 = 1.0 / 3.0;
+/// A session that hears of it only after this time had something to do.
+pub const BUSY: Duration = Duration::from_millis(20);
+
+/// When to ask a session, as part of the time there is.
+fn turn(id: u32, keeps: bool) -> f64 {
+    if keeps { LAST } else { (id.wrapping_mul(0x9e37_79b9) as f64 / u32::MAX as f64) * SPREAD }
+}
+
+/// Everything that `accepting` still accepts, and all sessions, within `shutdown.delay` and `shutdown.drain`.
+pub async fn drain(common: &Arc<Common>, groups: &[Arc<App>], accepting: Vec<JoinHandle<()>>) {
+    let c = &common.cfg.shutdown;
+    tokio::time::sleep(c.delay.get()).await;
+    let drain = c.drain.get();
+    if drain.is_zero() {
+        return;
+    }
+    // The ports close here.
+    accepting.iter().for_each(|a| a.abort());
+    let n = common.open.load(Relaxed);
+    tracing::info!("no new connections any more; {n} may finish what they do, for at most {drain:?}");
+    let start = Instant::now();
+    while start.elapsed() < drain && common.open.load(Relaxed) > 0 {
+        let part = start.elapsed().as_secs_f64() / drain.as_secs_f64();
+        for c in groups.iter().flat_map(|g| &g.conn_ids) {
+            if !c.told.load(Relaxed) && turn(*c.key(), c.handle.keeps.load(Relaxed)) <= part {
+                // Its queue may be full for a moment.
+                c.told.store(c.to.try_send(Msg::Leave(Instant::now())).is_ok(), Relaxed);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut whose: BTreeMap<String, u64> = Default::default();
+    for g in groups {
+        for c in &g.conn_ids {
+            *whose.entry(format!("{} in {}", c.user.lock(), g.cfg.cluster)).or_default() += 1;
+            common.ending.cut.fetch_add(1, Relaxed);
+            c.cut.notify_one();
+        }
+    }
+    if !whose.is_empty() {
+        let text: Vec<_> = whose.iter().map(|(u, n)| format!("{n} of {u}")).collect();
+        tracing::warn!("connections that did not finish in time are cut: {}", text.join(", "));
+        // So that they can say goodbye.
+        let end = Instant::now() + Duration::from_secs(1);
+        while common.open.load(Relaxed) > 0 && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let n = |x: &AtomicU64| x.load(Relaxed);
+    let e = &common.ending;
+    tracing::info!("connections ended: {} idle, {} after finishing, {} cut", n(&e.idle), n(&e.finished), n(&e.cut));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn turns() {
+        let mut n = [0; 10];
+        for id in 0..10_000u32 {
+            let t = super::turn(0x8000_0000 | id, false);
+            assert!((0.0..=0.3334).contains(&t));
+            n[((t * 30.0) as usize).min(9)] += 1;
+        }
+        assert!(n.iter().all(|n| (900..1100).contains(n)), "{n:?}");
+        assert!(super::turn(1, true) > 0.7);
+    }
+}

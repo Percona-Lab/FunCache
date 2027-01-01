@@ -6,10 +6,12 @@ use super::{Cluster, Peer, QUIET, Record};
 use crate::cache::Key;
 use crate::cache::fdb::Fdb;
 use crate::config::Config;
+use crate::health::{Health, Patience};
 use crate::stats::now_ms;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use futures_util::StreamExt;
+use parking_lot::Mutex;
 use rustls::pki_types::PrivateKeyDer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -18,24 +20,38 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-pub struct Node {
-    pub store: Arc<Store>,
+/// What a node needs once it is in the list.
+struct Joined {
     state: Arc<Fdb>,
     record: Record,
-    leave_time: Duration,
     beat: AbortHandle,
     mover: Arc<Mover>,
     moving: AbortHandle,
 }
 
-/// Start the node of this process, if one is configured.
-pub async fn start(cfg: &Config, state: &Arc<Fdb>) -> Result<Option<Node>> {
+pub struct Node {
+    pub store: Arc<Store>,
+    leave_time: Duration,
+    joined: Arc<Mutex<Option<Joined>>>,
+    joining: AbortHandle,
+}
+
+/// What does not change while the node tries to join.
+struct Plan {
+    listener: TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+    record: Record,
+    store: Arc<Store>,
+}
+
+/// Start the node of this process, if one is configured. It joins the others as soon as FoundationDB answers.
+pub async fn start(cfg: &Config, state: &Arc<Fdb>, health: &Arc<Health>) -> Result<Option<Node>> {
     let Some(listen) = &cfg.node.listen else { return Ok(None) };
     let store = Arc::new(Store::new(cfg.node.size.0, cfg.cache.max_result.0));
-    let l = TcpListener::bind(listen).await.with_context(|| format!("node.listen {listen}"))?;
+    let listener = TcpListener::bind(listen).await.with_context(|| format!("node.listen {listen}"))?;
     let address = match &cfg.node.address {
         Some(a) => a.clone(),
-        None => l.local_addr()?.to_string(),
+        None => listener.local_addr()?.to_string(),
     };
     let k = rcgen::generate_simple_self_signed(vec!["funcache".to_string()])?;
     let cert = k.cert.der().to_vec();
@@ -48,7 +64,36 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>) -> Result<Option<Node>> {
     // Connections last, so nobody comes back with a ticket.
     tls.send_tls13_tickets = 0;
     let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    let secret = state.node_secret().await.context("reading the secret of the cache nodes")?;
+    let s = store.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // May take a while if very many expire together.
+            let s = s.clone();
+            let _ = tokio::task::spawn_blocking(move || s.sweep()).await;
+        }
+    });
+    let record = Record { address, size: cfg.node.size.0, joined: now_ms(), seen: now_ms(), leaving: false, cert };
+    let plan = Plan { listener, tls, record, store: store.clone() };
+    let joined = Arc::new(Mutex::new(None));
+    let (state, health, place) = (state.clone(), health.clone(), joined.clone());
+    let joining = tokio::spawn(async move {
+        let j = join(plan, &state).await;
+        *place.lock() = Some(j);
+        health.done("joining");
+    });
+    Ok(Some(Node { store, leave_time: cfg.node.leave_time.get(), joined, joining: joining.abort_handle() }))
+}
+
+async fn join(plan: Plan, state: &Arc<Fdb>) -> Joined {
+    let Plan { listener: l, tls, mut record, store } = plan;
+    let mut p = Patience::default();
+    let secret = loop {
+        match state.node_secret().await {
+            Ok(s) => break s,
+            Err(e) => p.wait("cache node: cannot join, FoundationDB does not answer", &e).await,
+        }
+    };
     let s = store.clone();
     tokio::spawn(async move {
         let ids = AtomicU64::new(1);
@@ -63,7 +108,9 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>) -> Result<Option<Node>> {
             };
             let (tls, s, id) = (tls.clone(), s.clone(), ids.fetch_add(1, Relaxed));
             tokio::spawn(async move {
+                s.meters.connected.fetch_add(1, Relaxed);
                 let r = serve(sock, tls, &s, id, secret).await;
+                s.meters.connected.fetch_sub(1, Relaxed);
                 s.release_all(id);
                 if let Err(e) = r {
                     tracing::debug!("cache node: connection from {from}: {e:#}");
@@ -71,25 +118,24 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>) -> Result<Option<Node>> {
             });
         }
     });
-    let s = store.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            // May take a while if very many expire together.
-            let s = s.clone();
-            let _ = tokio::task::spawn_blocking(move || s.sweep()).await;
+    loop {
+        (record.joined, record.seen) = (now_ms(), now_ms());
+        match state.set_node(&record, true).await {
+            Ok(()) => break,
+            Err(e) => p.wait("cache node: cannot join the list", &e).await,
         }
-    });
-    let record = Record { address, size: cfg.node.size.0, joined: now_ms(), seen: now_ms(), leaving: false, cert };
-    state.set_node(&record, true).await.context("joining the list of cache nodes")?;
+    }
     let version = crate::version::FULL;
     tracing::info!("cache node {}: FunCache {version}, {} MB for results", record.address, record.size >> 20);
-    let (s, mut r) = (state.clone(), record.clone());
+    store.meters.state_answers.store(1, Relaxed);
+    let (s, mut r, meters) = (state.clone(), record.clone(), store.clone());
     let beat = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             r.seen = now_ms();
-            if let Err(e) = s.set_node(&r, false).await {
+            let r = s.set_node(&r, false).await;
+            meters.meters.state_answers.store(r.is_ok() as u64, Relaxed);
+            if let Err(e) = r {
                 tracing::debug!("cache node: {e:#}");
             }
         }
@@ -97,10 +143,9 @@ pub async fn start(cfg: &Config, state: &Arc<Fdb>) -> Result<Option<Node>> {
     // Large results of many at once take longer than an answer normally does.
     let others = Cluster::new(state.clone(), Duration::from_secs(2));
     others.start().await;
-    let mover = Arc::new(Mover { me: record.address.clone(), store: store.clone(), others });
+    let mover = Arc::new(Mover { me: record.address.clone(), store, others });
     let moving = tokio::spawn(mover.clone().run()).abort_handle();
-    let (state, leave_time, beat) = (state.clone(), cfg.node.leave_time.get(), beat.abort_handle());
-    Ok(Some(Node { store, state, record, leave_time, beat, mover, moving }))
+    Joined { state: state.clone(), record, beat: beat.abort_handle(), mover, moving }
 }
 
 /// Hands over results that belong to other nodes, because one has come, or this one is leaving.
@@ -159,6 +204,7 @@ impl Mover {
             if all > 0 {
                 tracing::info!("cache node: {} of {all} results handed over to other nodes", done.len());
             }
+            self.store.meters.handed_over.fetch_add(done.len() as u64, Relaxed);
             moved.extend(done);
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -168,8 +214,17 @@ impl Mover {
 
 impl Node {
     /// Take no new results, hand over what is here to the nodes that stay, and answer until that is done.
-    pub async fn leave(mut self) {
+    pub async fn leave(self) {
+        self.joining.abort();
+        let Some(j) = self.joined.lock().take() else { return };
+        j.leave(self.leave_time).await;
+    }
+}
+
+impl Joined {
+    async fn leave(mut self, time: Duration) {
         self.beat.abort();
+        self.mover.store.meters.leaving.store(1, Relaxed);
         self.record.leaving = true;
         self.record.seen = now_ms();
         if let Err(e) = self.state.set_node(&self.record, true).await {
@@ -179,19 +234,15 @@ impl Node {
         self.moving.abort();
         let all = async {
             // It has to know that it is leaving.
-            while self
-                .mover
-                .others
-                .all()
-                .iter()
-                .any(|p| p.record.address == self.record.address && !p.leaving.load(Relaxed))
-            {
+            let others = &self.mover.others;
+            let me = |p: &Arc<Peer>| p.record.address == self.record.address && !p.leaving.load(Relaxed);
+            while others.all().iter().any(me) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             self.mover.settle().await
         };
-        if tokio::time::timeout(self.leave_time, all).await.is_err() {
-            tracing::warn!("cache node: not everything could be handed over within {:?}", self.leave_time);
+        if tokio::time::timeout(time, all).await.is_err() {
+            tracing::warn!("cache node: not everything could be handed over within {time:?}");
         }
         let _ = self.state.remove_node(&self.record).await;
         // Until the proxies have seen that.

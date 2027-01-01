@@ -12,7 +12,9 @@ use crate::app::App;
 use crate::binlog::Changed;
 use crate::invalidate::{ALL, Abort, Announcer, Catalog, LATE, USER};
 use crate::keys::Keys;
+use crate::log_in;
 use crate::mysql::wire::Conn;
+use crate::secrets::Login;
 use crate::topology::Server;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -175,9 +177,9 @@ pub async fn read(me: &mut Announcer) -> Result<Infallible> {
 }
 
 async fn from(me: &mut Announcer, app: &Arc<App>, server: &Arc<Server>) -> Result<Infallible> {
-    let (user, pw) = app.cfg.invalidation_account(&server.address);
+    let account = app.cfg.invalidation_account(&server.address);
     me.beat.server = server.address.clone();
-    let mut side = login(&app.backend, server, &user, &pw).await?;
+    let mut side = log_in!(account, |u, p| login(&app.backend, server, u, p).await)?;
     let first = side.hello.clone();
     let side = &mut side.c;
     let sharded = text(&first, "msg") == "isdbgrid";
@@ -238,7 +240,7 @@ async fn from(me: &mut Announcer, app: &Arc<App>, server: &Arc<Server>) -> Resul
             all.retain(|s, _| found.contains(s));
             everything |= all.len() != before;
             for s in found {
-                all.entry(s.clone()).or_insert_with(|| follow(app, server, &user, &pw, s, &wake));
+                all.entry(s.clone()).or_insert_with(|| follow(app, server, &account, s, &wake));
             }
         }
 
@@ -342,15 +344,15 @@ async fn shard_primaries(c: &mut Conn) -> Result<String> {
     Ok(all.join(" "))
 }
 
-fn follow(app: &Arc<App>, server: &Arc<Server>, user: &str, pw: &str, shard: String, wake: &Arc<Notify>) -> Followed {
+fn follow(app: &Arc<App>, server: &Arc<Server>, account: &Login, shard: String, wake: &Arc<Notify>) -> Followed {
     let feed = Arc::new(Feed::default());
     feed.state.lock().why = "connecting".into();
     let (app, server, f, wake) = (app.clone(), server.clone(), feed.clone(), wake.clone());
-    let (user, pw) = (user.to_string(), pw.to_string());
+    let account = account.clone();
     let task = Abort(tokio::spawn(async move {
         let mut pause = 1;
         loop {
-            let Err(e) = one(&app, &server, &user, &pw, &shard, &f, &wake).await;
+            let Err(e) = one(&app, &server, &account, &shard, &f, &wake).await;
             let was = {
                 let mut s = f.state.lock();
                 (s.why, s.good) = (format!("{e:#}"), None);
@@ -383,13 +385,12 @@ fn start(shard: &str, series: bool) -> Vec<u8> {
 async fn one(
     app: &Arc<App>,
     server: &Arc<Server>,
-    user: &str,
-    pw: &str,
+    account: &Login,
     shard: &str,
     feed: &Feed,
     wake: &Notify,
 ) -> Result<Infallible> {
-    let mut c = login(&app.backend, server, user, pw).await?.c;
+    let mut c = log_in!(account, |u, p| login(&app.backend, server, u, p).await)?.c;
     // Neither of both options is documented. Without them, it still works, but less well.
     let (mut r, mut series, mut ordered) = (Err(anyhow::anyhow!("")), false, false);
     for (one, with) in [(shard, true), (shard, false), ("", true), ("", false)] {

@@ -54,6 +54,7 @@ nav:
   - Run it:
       - Deployment: deployment.md
       - Shared cache: shared-cache.md
+      - Starting, stopping, containers: running.md
       - Monitoring: monitoring.md
       - MCP server and skills: mcp.md
       - Many connections: connections.md

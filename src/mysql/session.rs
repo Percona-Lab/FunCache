@@ -162,6 +162,7 @@ pub async fn serve(port: Arc<Port>, sock: Sock, peer: Peer) {
                 user: s.login.user.clone().into(),
                 reads,
                 to: s.q.handle.jobs.clone(),
+                handle: s.q.handle.clone(),
                 wrong_since: AtomicU64::new(0),
                 told: AtomicBool::new(false),
                 cut: cut.clone(),
@@ -374,7 +375,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
         client.compress(Method::Zstd(login.zstd.into()));
     }
     let (tx, jobs) = mpsc::channel(1);
-    let handle = Handle { idle_since: AtomicU64::new(0), jobs: tx };
+    let handle = Handle { idle_since: AtomicU64::new(0), keeps: AtomicBool::new(false), jobs: tx };
     let mut s = Session {
         q: Core::new(app.clone(), back.server.clone(), login.user.clone(), login.db.clone(), seat, id, handle),
         port: port.clone(),
@@ -429,15 +430,32 @@ fn ok_status(p: &[u8]) -> u16 {
 }
 
 impl Session {
+    /// Since 8.0.24, MySQL tells clients why it closes a connection that was idle, and its clients look for that.
+    fn hears_goodbye(&self) -> bool {
+        let info = self.back.server.info.load();
+        let Some(v) = info.as_ref().map(|i| i.version.as_str()).filter(|v| !v.contains("MariaDB")) else {
+            return false;
+        };
+        let mut n = v.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
+        (n.next(), n.next(), n.next()) >= (Some(8), Some(0), Some(24))
+    }
+
     async fn serve(&mut self) -> Result<()> {
         loop {
             let open = self.q.open || self.q.locked;
             self.doing.now(if open { Doing::InTransaction } else { Doing::Idle });
             if self.leaving && !self.q.open && !self.q.locked && self.client.rbuf.is_empty() {
-                return Err(anyhow::anyhow!("the servers have changed"));
+                let ending = &self.q.app.common.ending;
+                ending.left(self.q.finishing);
+                if ending.stopping() && self.hears_goodbye() {
+                    const WHY: &str = "The client was disconnected by the server because FunCache is stopping";
+                    self.client.send(&error(0, 4031, "HY000", WHY)).await?;
+                }
+                return Err(anyhow::anyhow!("the servers have changed, or FunCache is stopping"));
             }
             let idle = self.q.registered && !self.q.open && !self.q.locked && !self.noted;
             self.q.handle.idle_since.store(if idle { now_ms() } else { 0 }, Relaxed);
+            self.q.handle.keeps.store(self.q.keeps(), Relaxed);
             let f = tokio::select! {
                 biased;
                 f = self.client.frame() => f?,
@@ -449,9 +467,13 @@ impl Session {
                     bail!("server closed the connection");
                 }
                 Some(msg) = self.jobs.recv() => {
-                    let Msg::Refresh(job) = msg else {
-                        self.leaving = true;
-                        continue;
+                    let job = match msg {
+                        Msg::Refresh(j) => j,
+                        Msg::Leave(at) => {
+                            self.leaving = true;
+                            self.q.asked(at);
+                            continue;
+                        }
                     };
                     self.q.handle.idle_since.store(0, Relaxed);
                     if self.lost_rights() {

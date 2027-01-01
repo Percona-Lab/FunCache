@@ -285,6 +285,7 @@ tests/integration/pgchanges.py    # PostgreSQL: following changes
 tests/integration/pgtopology.py   # PostgreSQL: three servers, failover, reading from replicas
 tests/integration/mongo.py one    # MongoDB: a single server; rs = replica set, sharded = sharded cluster
 tests/suites/mongo/run.sh URI DIRECT 1 # drivers for Node.js, Go and Java, through FunCache and past it
+tests/integration/image.sh IMAGE  # the container image: see docs/running.md
 tests/integration/mongotopology.py # failover, secondaries, several mongos
 tests/integration/logins.py mysql      # or percona, mariadb: every login method, with and without TLS on each side
 # Caching hints in frameworks, in Docker; the variables are explained in the file
@@ -297,6 +298,6 @@ The integration tests need `pymysql`, `mysql-connector-python`, `cryptography` a
 
 The [website](https://percona-lab.github.io/FunCache/) is made from `docs/`: `pip install -r site/requirements.txt && mkdocs serve`. [`site/compare.py`](site/compare.py) fills in the tables and charts of the comparison pages.
 
-More: [where to run it](docs/deployment.md), [the shared cache](docs/shared-cache.md), [what it adds to a query](docs/latency.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [release notes](docs/releases.md), [all settings](funcache.example.toml).
+More: [where to run it](docs/deployment.md), [the shared cache](docs/shared-cache.md), [starting, stopping and containers](docs/running.md), [what it adds to a query](docs/latency.md), [reports and monitoring](docs/monitoring.md), [many connections](docs/connections.md), [MCP server and skills](docs/mcp.md), [several servers and server groups](docs/server-groups.md), [design](docs/design.md), [release notes](docs/releases.md), [all settings](funcache.example.toml).
 
 Licensed under [Apache 2.0](LICENSE).

@@ -48,6 +48,10 @@ compression_level = 3
 #                     MongoDB: needs none
 # user = "funcache_mon"
 # password = "..."
+# Here and wherever else there is an account: the same from files, which are read again for each login. So a password can
+# change without a restart. While the new one does not work yet, the one before is used.
+# user_file = "/run/secrets/monitor/user"
+# password_file = "/run/secrets/monitor/password"
 interval = "1s"
 # Find the servers that are not in backend.address.
 discover = true
@@ -195,6 +199,9 @@ idle_timeout = "1m"
 [fdb]
 # Not set by default: rules live in the policy file and results only in local memory.
 # cluster_file = "/etc/foundationdb/fdb.cluster"
+# The client library of FoundationDB writes into this file when the coordinators change. Where that is not possible: use a copy
+# in this directory, which must be writable. Each process needs its own.
+# state_dir = "/var/lib/funcache"
 prefix = "funcache"
 # How often the proxies tell each other how many connections and running queries their users have, for the limits.
 exchange_interval = "2500ms"
@@ -262,8 +269,25 @@ listen = "127.0.0.1:3380"
 # token = "..."
 # Allows looking, but no changes. For dashboards, and AI assistants that should not change anything.
 # read_token = "..."
+# The same from files. Each line is a token, so that the old one works until everybody has the new one. Changes need no restart.
+# token_file = "/run/secrets/funcache/token"
+# read_token_file = "/run/secrets/funcache/read_token"
 # Tools for AI assistants at /mcp: full, read (no changes, whatever the token), off.
 mcp = "full"
+
+# For those who start and stop FunCache, such as Kubernetes: /livez and /readyz on a port of their own, without a token.
+# See docs/running.md.
+[health]
+# listen = "0.0.0.0:3381"
+# Also /metrics, without a token: it has names of users and texts of queries, without values.
+metrics = false
+
+# What happens after the signal to stop (SIGTERM). By default, all connections are cut at once.
+[shutdown]
+# Go on as before for this long, while /readyz says 503 and load balancers learn of it.
+delay = "0s"
+# Then take no new connections, and close each one when it is idle and not in a transaction. Cut the rest after this time.
+drain = "0s"
 
 [stats]
 # Counting is always on. These parts cost a little more and can be switched off.

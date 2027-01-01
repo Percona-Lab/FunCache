@@ -126,3 +126,26 @@ jobs:
       - run: tests/integration/pgchanges.py postgres:${{ matrix.version }}
       - run: tests/integration/pgtopology.py postgres:${{ matrix.version }}
       - run: tests/integration/pgmirror.py postgres:${{ matrix.version }}
+  # The container image, built and run on both kinds of processors. Nothing is published.
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      FDB: "7.4.8"
+    steps:
+      - uses: actions/checkout@v4
+      - run: sysctl net.ipv4.ip_local_port_range && sudo sysctl -w net.ipv4.ip_local_reserved_ports=12000-31999
+      - name: FoundationDB
+        run: |
+          base=https://github.com/apple/foundationdb/releases/download/$FDB
+          deb=$([ "$(uname -m)" = x86_64 ] && echo amd64 || echo aarch64)
+          curl -fsSLO $base/foundationdb-clients_$FDB-1_$deb.deb -O $base/foundationdb-server_$FDB-1_$deb.deb
+          sudo dpkg -i foundationdb-clients_*.deb foundationdb-server_*.deb
+          sudo chmod a+r /etc/foundationdb/fdb.cluster
+          fdbcli --exec "status minimal" --timeout 30
+      - run: pip install --break-system-packages pymysql cryptography
+      - run: docker build -q -t funcache:ci --build-arg TREE=$(git rev-parse 'HEAD^{tree}') .
+      - run: tests/integration/image.sh funcache:ci
