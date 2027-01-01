@@ -504,10 +504,10 @@ fn tables(sql: &[u8], toks: &[Tok]) -> (Vec<String>, bool) {
         }
         i += 1;
     }
-    let ctes = ctes(sql, toks);
+    let ctes = ctes(sql, toks, true);
     let mut out: Vec<String> = found
         .into_iter()
-        .filter(|(n, pos)| !ctes.iter().any(|(c, end, recursive)| c == n && (*recursive || pos > end)))
+        .filter(|(n, pos)| !ctes.iter().any(|(c, valid)| c == n && valid.contains(pos)))
         .map(|(n, _)| n)
         .collect();
     out.extend(written);
@@ -854,6 +854,9 @@ mod tests {
                 "with recursive x as (select 1 from a union all select 1 from x), y(i) as materialized (select 1 from x) select * from x, y, z",
                 "a z",
             ),
+            // Outside of the query with the WITH, it is the table. With RECURSIVE, the order does not matter.
+            ("select * from (with t as (select 1) select * from t) x join t on true", "t"),
+            ("with recursive w as (select * from t), t as (select 1) select * from w", ""),
             ("with t as (select 1) insert into t select * from t", "t"),
             ("with t as (select 1 i) delete from only t using u where u.i = t.i", "t u"),
             ("with t as (select 1 i) update t set a = 2", "t"),
