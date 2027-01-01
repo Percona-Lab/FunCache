@@ -2723,7 +2723,7 @@ def database_timeout(P):
 @test("load1", "load2")
 def rules_for_bad_queries(P, Q):
     """Without a change in the application: refuse a pattern, limit how many of it run, give it more or less time."""
-    L = Load(P, Q); v = table("slowb", rows=3, slow=0.4); table("dbb")
+    L = Load(P, Q); v = table("slowb", rows=3, slow=1); table("dbb")
     c, e = L.at(), L.at(Q)
     def pid(P, sql):
         return json.loads(P.ctl("explain", "--user", L.u, "--database", DB, sql))["id"]
@@ -2752,7 +2752,7 @@ def rules_for_bad_queries(P, Q):
     # At most one at a time, over both proxies; others of the same user do not wait.
     h = f"select u from {v} where id=%d"; n = rule(h % 1, "--database-running", "1", "--database-wait", "5s")
     cs = [L.at(p) for p in (P, P, P)]
-    t = time.time(); parallel(3, lambda k: one(cs[k], h % (k + 1))); assert time.time() - t > 1.1, time.time() - t
+    t = time.time(); parallel(3, lambda k: one(cs[k], h % (k + 1))); assert time.time() - t > 2.9, time.time() - t
     with cf.ThreadPoolExecutor(2) as ex:
         a = ex.submit(one, cs[0], h % 1); time.sleep(0.1)
         t = time.time(); one(cs[1], "select count(*) from dbb"); assert time.time() - t < 0.2, "another query waited"

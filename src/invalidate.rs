@@ -347,7 +347,9 @@ impl Changes {
         let now = now_ms();
         match table {
             Some(t) if self.tables.len() < MAX_TABLES || self.tables.contains_key(t) => {
-                self.tables.entry(t.into()).or_default().written = now;
+                let mut m = self.tables.entry(t.into()).or_default();
+                // Another writer may have been faster since `now`.
+                m.written = m.written.max(now);
             }
             _ => drop(self.written_all.fetch_max(now, Relaxed)),
         }
@@ -1283,6 +1285,25 @@ mod tests {
             Err(Old::Changed(_, None))
         ));
         assert_eq!((c.list(9).len(), c.list(9)[0].changes), (2, 1));
+    }
+
+    /// A writer that was held up must not put back the time of a later write.
+    #[test]
+    fn many_write_to_one_table() {
+        let c = Changes { writes: true, ..changes() };
+        let (t, m) = (["d.a".to_string()], mins(&[0], false));
+        let end = Instant::now() + std::time::Duration::from_millis(500);
+        std::thread::scope(|s| {
+            for _ in 0..32 {
+                s.spawn(|| {
+                    while Instant::now() < end {
+                        let old = stored(now_ms(), 0);
+                        c.stamp(Some("d.a"));
+                        assert!(c.check(&old, "u", &t, &m, None).is_err(), "a result from before the write");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

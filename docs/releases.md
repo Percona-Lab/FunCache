@@ -30,6 +30,10 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 
 - **[One caching tier for many tenants](tenants.md)**: how applications, teams or customers share a cache, which limits each can have, and what is not separated. Assistants read it as `funcache://docs/tenants`.
 
+### Fixed
+
+- **With `invalidation.writes`, an outdated result after a write:** if several clients wrote to the same table within about a millisecond on a busy machine, a result from just before one of these writes could be used again, until the next write to the table or the end of its time to live. 27.1.1 has this fault. Following the log of the server (`invalidation.enabled`) is not affected.
+
 ## 27.1.1 (2027-01-01)
 
 The first release with a number, and with programs to [download](https://github.com/Percona-Lab/FunCache/releases). FunCache is experimental: do not put it in front of a production database yet.
