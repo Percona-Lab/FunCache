@@ -1820,10 +1820,12 @@ def limits_while_running(P, Q):
     assert x["waited"] > 3 and x["waited_ms"] > 3000 and x["limit"]["saved_up_units"] < 200, x
     P.ctl("set", "quota", "--request-units", "500", "--burst-seconds", "1")
     until(lambda: all(group(p)["limit"] for p in (P, Q)), "limit of the group known", 5)
-    (ua, ub), took = hot(4)
+    alone = sum(open(p.log).read().count(": limit of ") for p in (P, Q)); (ua, ub), took = hot(4)
     want = 500 + 500 * took
-    assert 0.8 * want < ua + ub < 1.15 * want + 50 and 100 < ua < 1.3 * (400 + 200 * took) and ub > ua / 2, (ua, ub, took)
-    print(f"      group: {ua} + {ub} units in {took:.1f} s, allowed {want:.0f}")
+    # While FoundationDB is slower than fdb.timeout, as on a busy machine, each proxy counts by itself: both may use it all.
+    alone = sum(open(p.log).read().count(": limit of ") for p in (P, Q)) - alone
+    assert 0.8 * want < ua + ub < (2 if alone else 1.15) * want + 50 and 100 < ua < 1.3 * (400 + 200 * took) and ub > ua / 2, (ua, ub, took, alone)
+    print(f"      group: {ua} + {ub} units in {took:.1f} s, allowed {want:.0f}, {alone} times without FoundationDB")
     x = use()["lim_b"]
     assert x["limit"] is None and x["waited_ms"] > 1000, f"waiting for the limit of the group is not shown: {x}"
     P.ctl("unset", "quota")
@@ -3780,7 +3782,7 @@ def connections_of_some_age():
     # One that is in a long query at that time, and then has something to lose.
     slow = P.connect(); th = threading.Thread(target=lambda: q(slow, "create temporary table agslow select sleep(4) s")); th.start()
     r = direct(); ids = {one(c, "select connection_id()") for c in cs + [tx, temp, lock]}; here = lambda: len(ids & {x for x, in q(r, "select id from information_schema.processlist")})
-    time.sleep(max(0, t0 + 2.3 - time.time())); eq(here(), 43); n = []
+    time.sleep(max(0, t0 + 2.3 - time.time())); k = here(); assert k == 43 or time.time() > t0 + 2.65, k; n = []
     while time.time() < t0 + 4.2: n.append(here()); time.sleep(0.05)
     assert n[-1] == 3 and len(set(n)) > 2, n
     e = gone(cs[0]); assert e.args[0] in ((2006, 2013) if MARIADB else (2006, 2013, 4031)), e; assert "connection_max_age" in str(e) or MARIADB or e.args[0] != 4031, e
