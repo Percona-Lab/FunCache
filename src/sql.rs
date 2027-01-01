@@ -344,6 +344,10 @@ impl Scan {
             if i == last {
                 s = s.trim_ascii_end();
             }
+            // A comment separates what is around it: a/**/b is not ab.
+            if i > 0 {
+                h.update(b" ");
+            }
             h.update(s);
         }
     }
@@ -1387,6 +1391,19 @@ mod tests {
         assert_eq!((s.directive.unwrap().ttl_ms, s.cut.len()), (Some(2000), 0));
         let d = scan(b"/* sqlcache: ttl=10m, min_ttl=5s */ select 1", false).directive.unwrap();
         assert_eq!((d.ttl_ms, d.min_ttl_ms), (Some(600_000), Some(5_000)));
+    }
+
+    #[test]
+    fn a_comment_separates() {
+        let key = |q: &str| {
+            let mut h = blake3::Hasher::new();
+            scan(q.as_bytes(), false).canon(&mut h, q.as_bytes());
+            h.finalize()
+        };
+        assert_ne!(key("select a/**/b from t"), key("select ab from t"));
+        assert_ne!(key("select 'a'/**/'b'"), key("select 'a''b'"));
+        assert_eq!(key("select a/* 1 */from t"), key("select a/* 2 */from t"));
+        assert_eq!(key("/* 1 */ select a from t /* 1 */"), key("select a from t"));
     }
 
     #[test]

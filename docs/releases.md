@@ -44,6 +44,7 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 
 ### Fixed
 
+- **The result of another query,** if two queries only differed in a comment that separated two words, such as `SELECT a/**/b` and `SELECT ab`: they had the same key in the cache. 27.1.1 has this fault.
 - **A cache node, and a proxy with a `[node]` section, ended when FoundationDB was away at the start.** They wait now, and the proxy serves its clients meanwhile.
 - **`SHOW WARNINGS` and `@@warning_count` after a result from the cache** could give the warnings of an older statement of the same connection. This also holds for a query of a client whose idle connection was used for a refresh in between.
 - **PostgreSQL: outdated results after `WITH t AS (...) INSERT INTO t ...`,** also `UPDATE` and `DELETE`, if the table has the same name as a part of the `WITH`. With `invalidation.writes`, the write did not end results of that table. 27.1.1 has this fault.
