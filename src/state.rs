@@ -176,7 +176,10 @@ fn look_at(cfg: &Config) -> Files {
             f.unreadable.push((name, format!("{path}: {e}")));
         }
     }
-    for path in crate::reload::files_of(cfg).into_iter().filter(|p| Some(p) != cfg.tls.key.as_ref()) {
+    let keys: Vec<_> = crate::reload::keys(cfg).into_iter().flatten().collect();
+    // The library of FoundationDB looks there.
+    let of_fdb = cfg.fdb.cluster_file.as_ref().and_then(|_| std::env::var("FDB_TLS_CERTIFICATE_FILE").ok());
+    for path in crate::reload::files_of(cfg).into_iter().chain(of_fdb).filter(|p| !keys.contains(&p)) {
         if let Ok((from, to)) = validity(&path) {
             let left = to - (now_ms() / 1000) as i64;
             // Who renews certificates does it after two thirds of their time.

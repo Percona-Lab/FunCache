@@ -12,6 +12,10 @@ How to run FunCache where something else starts and stops it: Kubernetes, Docker
 | a cluster file of FoundationDB that cannot be written to | [`fdb.state_dir`](#the-cluster-file-of-foundationdb) |
 | a container | [the image](#the-container-image) |
 
+| logs for a program, or more of them for a while | [`FUNCACHE_LOG_FORMAT`](#logs) |
+| TLS for the admin interface, metrics and FoundationDB | [`[admin.tls]`](#tls-for-the-admin-interface-and-foundationdb) |
+| connection pools to use proxies that were added | [`connection_max_age`](connections.md#proxies-that-were-added) |
+
 For Kubernetes, an [operator](https://github.com/Percona-Lab/FunCache-Operator) is being designed.
 
 ## Health checks
@@ -122,7 +126,7 @@ Results in the cache stay, except when `[invalidation]` changes in what it follo
 
 `name`, `threads`, `socket_mode`, `cache.max_result`, `policy.file`, `protocol`, `admin.listen`; in `[fdb]` `cluster_file`, `state_dir`, `prefix` and `timeout`; and all of `[health]` and `[node]`. So nothing of a process that is only a cache node changes while it runs: it only says what would.
 
-**Certificates need no signal:** `tls.cert`, `tls.key`, `backend.ca` and `mirror.ca` are read again within about 2 seconds after they have changed, and count for new connections. If a new one cannot be used, such as a certificate without its key yet, the old one stays in use. [Passwords and tokens](#passwords-and-tokens-from-files) need none either.
+**Certificates need no signal:** `tls.cert`, `tls.key`, those in `[admin.tls]` and `[health.tls]`, `backend.ca` and `mirror.ca` are read again within about 2 seconds after they have changed, and count for new connections. If a new one cannot be used, such as a certificate without its key yet, the old one stays in use. [Passwords and tokens](#passwords-and-tokens-from-files) need none either.
 
 `config` in `funcache status` and in `GET /v1/state` has the SHA-256 of the file in use (`applied`) and of the last one that was read (`seen`). Compare them with `sha256sum` of yours.
 
@@ -179,6 +183,61 @@ A process that is only a cache node has it on the port of `[health]`, if `metric
 `/metrics` has `funcache_problems` with a line for each code, also at 0, and `funcache_certificate_expires_seconds` for each file.
 
 `load`, and the metric `funcache_load`, say how full the process is, from 0 to 1: the larger of its processor time as a part of what the container may use, over 5 seconds, and its connections as a part of `max_connections`. It is meant for adding and removing proxies automatically. Memory is not in it: a cache that is full does its work.
+
+## Logs
+
+The log goes to the standard error output, as text for people. With the environment variable `FUNCACHE_LOG_FORMAT=json`, each line is an object:
+
+```json
+{"connection":2147483702,"level":"warn","message":"db1:3306: connecting: Connection refused (os error 111)","module":"funcache::mysql::session","server":"db1:3306","server_group":"shop","time":"2027-01-01T22:10:05.125Z","user":"web"}
+```
+
+`time`, `level` (`error`, `warn`, `info`, `debug`, `trace`), `message` and `module` are always there. `server_group`, `user`, `server` (of the database), `cache_node` and `connection` are there where they apply. `connection` is the number that the client sees, in MySQL as `CONNECTION_ID()` of its handshake. Programs should not read `message`: its text may change with each release. For what is wrong now, ask for the [state](#state-for-programs) instead.
+
+**More or less of it:** `FUNCACHE_LOG=warn`, or for example `info,funcache::topology=debug` to see more of one part; `info` by default. While FunCache runs, until the next restart:
+
+```sh
+funcache log                       # what it is now
+funcache log info,funcache=debug   # or: PATCH /v1/log {"filter": "info,funcache=debug"}
+```
+
+**From `info` up, no values of queries are in the log.** With `debug` and `trace` they can be.
+
+## TLS for the admin interface and FoundationDB
+
+**Admin interface.** Without TLS, tokens cross the network as they are. Give it a certificate:
+
+```toml
+[admin]
+listen = "0.0.0.0:3380"
+token_file = "/run/secrets/funcache/token"
+
+[admin.tls]
+cert = "/etc/funcache/tls/tls.crt"
+key = "/etc/funcache/tls/tls.key"
+```
+
+```sh
+funcache --admin https://funcache-0.example.com:3380 --ca /etc/funcache/tls/ca.crt status
+```
+
+Everything on this port has TLS then: `/v1`, `/metrics` and `/mcp`. The commands always check the certificate, against `--ca` (`FUNCACHE_CA`) or, without it, against the authorities that the system trusts. The name in the address must be in the certificate. `FUNCACHE_ADMIN` and `FUNCACHE_TOKEN` are the same as `--admin` and `--token`.
+
+**Health checks and their metrics:** `[health.tls]` has the same two settings. The checks have TLS then as well. In Kubernetes, say `scheme: HTTPS` in the probes; it does not check the certificate.
+
+Changed certificates are used within about 2 seconds. They can be the same files as in `[tls]`, which is for the clients of the database.
+
+**FoundationDB.** Whoever can read it can read all shared results and change the rules, so this is the connection that matters most. Its client library does TLS by itself, in FunCache and in cache nodes, with environment variables:
+
+| | |
+|---|---|
+| `FDB_TLS_CERTIFICATE_FILE`, `FDB_TLS_KEY_FILE` | certificate and key of FunCache; FoundationDB wants one from each client |
+| `FDB_TLS_CA_FILE` | who must have signed the certificate of the servers |
+| `FDB_TLS_VERIFY_PEERS` | what else must be true for it, such as `Check.Valid=1,S.CN=fdb.example.com`. [The form](https://apple.github.io/foundationdb/tls.html#peer-verification) |
+
+The addresses in the cluster file end with `:tls`, as in `name:id@10.0.0.5:4500:tls`. Without that, the library connects without TLS, whatever the variables say. FoundationDB checks no host names, only who signed: use an authority that signs for this cluster only, or `FDB_TLS_VERIFY_PEERS`.
+
+If something is wrong with the certificates, it looks as if FoundationDB were away: `foundationdb.available` in `funcache status` is `false`. The library says more in its own log, if the environment variable `FDB_NETWORK_OPTION_TRACE_ENABLE` has a directory. It looks for changed certificates only now and then, by default every 12 hours. So renew them days before they end; `funcache_certificate_expires_seconds` has this certificate as well. Tested with FoundationDB 7.4.8 and 8.0.1.
 
 ## Memory in a container
 

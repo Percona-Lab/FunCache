@@ -57,7 +57,7 @@ class Proxy:
                                   env=os.environ | {"RUST_LOG": "funcache=debug"})
         procs.append(self.p)
         for _ in range(200):
-            try: socket.create_connection(("127.0.0.1", self.admin), 1).close(); return
+            try: [socket.create_connection(("127.0.0.1", p), 1).close() for p in (self.admin, self.port)]; return
             except OSError: time.sleep(0.05)
         sys.exit("FunCache does not start: " + open(self.log).read())
 
@@ -629,6 +629,20 @@ def cancelled_through_a_balancer(_):
     # One that nobody has does no harm.
     with socket.create_connection(("127.0.0.1", b.port), 5) as s: s.sendall(struct.pack(">IIII", 16, 80877102, 1, 2)); s.settimeout(5); eq(s.recv(9), b"")
     print(f"      cancelled after {max(times) - 0.5:.2f} s at most", flush=True); [c.close() for c in cs]; [p.p.terminate() for p in ps]
+
+
+@test
+def connections_of_some_age(_):
+    """Older ones end when nothing is lost with them."""
+    p = Proxy("aged", 'connection_max_age = "2s"\n'); cs = [connect(p.port) for _ in range(6)]; tx, listens, slow = (connect(p.port) for _ in range(3)); table("agd"); admin.execute("create table agw(a int)")
+    tx.execute("begin"); tx.execute("insert into agw values (1)"); listens.execute("listen aged"); t = threading.Thread(target=lambda: slow.execute("create temp table agt as select 7 a from pg_sleep(3)")); t.start(); time.sleep(3)
+    for c in cs:
+        try: c.execute("select 1"); raise AssertionError("still there")
+        except psycopg.OperationalError as e: assert e.sqlstate in ("57P01", None), e; assert e.sqlstate is None or "connection_max_age" in str(e), e
+    t.join(); eq(one(slow, "select a from agt"), 7); listens.execute("unlisten *"); tx.execute("insert into agw values (2)"); tx.execute("commit"); eq(one(admin, "select count(*) from agw"), 2); time.sleep(1.2)
+    try: tx.execute("select 1"); raise AssertionError("still there")
+    except psycopg.OperationalError: pass
+    p.p.terminate()
 
 
 @test

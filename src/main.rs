@@ -12,11 +12,13 @@ mod dbload;
 mod drain;
 mod elsewhere;
 mod health;
+mod https;
 mod invalidate;
 mod keys;
 mod limit;
 mod limiter;
 mod live;
+mod log;
 mod mcp;
 mod memory;
 mod mirror;
@@ -59,11 +61,14 @@ use tokio::net::TcpListener;
 #[derive(Parser)]
 #[command(version = version::FULL, about = "Caching proxy for MySQL, MariaDB, PostgreSQL and MongoDB")]
 struct Cli {
-    /// Admin address of a running proxy, for the commands that talk to one
+    /// Admin address of a running proxy, for the commands that talk to one; https://host:port if it has admin.tls
     #[arg(long, global = true, env = "FUNCACHE_ADMIN", default_value = "127.0.0.1:3380")]
     admin: String,
     #[arg(long, global = true, env = "FUNCACHE_TOKEN", hide_env_values = true)]
     token: Option<String>,
+    /// Who has signed the certificate of the proxy: a file. Without it, whom this system trusts
+    #[arg(long, global = true, env = "FUNCACHE_CA")]
+    ca: Option<String>,
     /// Which server group, if the proxy has several
     #[arg(short = 'g', long, global = true, env = "FUNCACHE_SERVER_GROUP")]
     server_group: Option<String>,
@@ -99,6 +104,8 @@ enum Cmd {
     },
     /// Read the configuration file again and apply what has changed, without ending connections
     Reload,
+    /// Show what the log has, or change it until the next restart, such as `funcache log info,funcache=debug`
+    Log { filter: Option<String> },
     /// Show the state of a proxy
     Status,
     /// The same for programs: a form that stays, and problems with codes
@@ -450,8 +457,7 @@ fn main() -> Result<()> {
         _ => None,
     };
     if let Some((config, only_node)) = run {
-        let filter = tracing_subscriber::EnvFilter::try_from_env("FUNCACHE_LOG").unwrap_or_else(|_| "info".into());
-        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+        log::start()?;
         let given = match &cli.cmd {
             Cmd::Serve { name, .. } => reload::Given { name: name.clone(), ..Default::default() },
             Cmd::Node { node_name, node_address, .. } => {
@@ -514,8 +520,8 @@ impl Stop {
 async fn node(cfg: config::Config, file: Option<reload::File>) -> Result<()> {
     let mut stop = Stop::new()?;
     let mut asked = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let reload = reload::Reloader::new(&cfg, file, true);
     let health = health::Health::start(&cfg)?;
+    let reload = reload::Reloader::new(&cfg, file, true, health.tls.clone());
     let begin = async {
         let common = app::Common::new(prepared(cfg).await?)?;
         let state = common.state.as_ref().context("fdb.cluster_file is needed: the proxies find the node there")?;
@@ -621,7 +627,7 @@ struct Proxy {
 }
 
 async fn start(cfg: config::Config, file: Option<reload::File>, health: &Arc<health::Health>) -> Result<Proxy> {
-    let reload = reload::Reloader::new(&cfg, file, false);
+    let reload = reload::Reloader::new(&cfg, file, false, health.tls.clone());
     let common = Arc::new(app::Common::new(prepared(cfg).await?)?);
     if let Some(c) = &common.cluster {
         c.start().await;
@@ -637,7 +643,9 @@ async fn start(cfg: config::Config, file: Option<reload::File>, health: &Arc<hea
     tracing::info!("FunCache {}, {} (node {}), admin on {admin}", version::FULL, common.name, common.node);
     let _ = common.reload.set(reload);
     let r = admin::router(&common);
+    let adm = https::Listener::new(adm, common.admin_tls.clone());
     tokio::spawn(async move { axum::serve(adm, r).await });
+    tokio::spawn(drain::aged(common.clone()));
     let node = match &common.state {
         Some(s) => shared::server::start(&common.cfg, s, health).await?,
         None => None,
@@ -661,7 +669,16 @@ fn direct<T>(file: &str, prefix: &str, f: impl AsyncFnOnce(Arc<cache::fdb::Fdb>)
     rt.block_on(f(Arc::new(s)))
 }
 
+/// A running proxy.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    admin: &'a str,
+    token: Option<&'a str>,
+    ca: Option<&'a str>,
+}
+
 fn ctl(cli: &Cli) -> Result<()> {
+    let at = At { admin: &cli.admin, token: cli.token.as_deref(), ca: cli.ca.as_deref() };
     let enc = mcp::encode;
     let call = |m: &str, p: &str, b: Option<Value>| {
         let g = cli
@@ -672,7 +689,7 @@ fn ctl(cli: &Cli) -> Result<()> {
         if matches!(&cli.cmd, Cmd::Set(Change { force: true, .. }) | Cmd::Unset(Change { force: true, .. })) {
             path += if path.contains('?') { "&force=true" } else { "?force=true" };
         }
-        http(&cli.admin, cli.token.as_deref(), m, &path, b)
+        http(at, m, &path, b)
     };
     let show = |v: Value| -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -686,6 +703,8 @@ fn ctl(cli: &Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Serve { .. } | Cmd::Node { .. } => unreachable!(),
         Cmd::Reload => show(call("POST", "/v1/reload", None)?),
+        Cmd::Log { filter: None } => show(call("GET", "/v1/log", None)?),
+        Cmd::Log { filter: Some(f) } => show(call("PATCH", "/v1/log", Some(json!({ "filter": f })))?),
         Cmd::Check { config } => {
             reload::check(config)?;
             println!("{config} is valid");
@@ -743,7 +762,7 @@ fn ctl(cli: &Cli) -> Result<()> {
         }
         Cmd::Capture { time, output, no_names } => {
             let g = cli.server_group.as_ref().map(|g| format!("?server_group={}", enc(g))).unwrap_or_default();
-            let data = || http_bytes(&cli.admin, cli.token.as_deref(), "GET", &format!("/v1/trace/data{g}"), None);
+            let data = || http_bytes(at, "GET", &format!("/v1/trace/data{g}"), None);
             capture(&call, &data, time, output, !no_names)
         }
         Cmd::Mirror { switch, percent, queries, transactions, json } => {
@@ -789,7 +808,7 @@ fn ctl(cli: &Cli) -> Result<()> {
                 Some(f) => direct(f, &db.prefix, async |s| s.purge(g).await)?,
                 None => {
                     let b = Some(json!({ "server_group": g }));
-                    http(&cli.admin, cli.token.as_deref(), "POST", "/v1/purge", b)?["removed"] == true
+                    http(at, "POST", "/v1/purge", b)?["removed"] == true
                 }
             };
             println!("{}", if there { "removed" } else { "there was nothing" });
@@ -876,7 +895,7 @@ fn ctl(cli: &Cli) -> Result<()> {
             let b = json!({ "sql": sql, "user": user.clone().unwrap_or_default(), "database": database.clone().unwrap_or_default(), "session": session.clone().unwrap_or_default() });
             show(call("POST", "/v1/explain", Some(b))?)
         }
-        Cmd::Mcp { read_only } => mcp::stdio(&cli.admin, cli.token.as_deref(), cli.server_group.as_deref(), *read_only),
+        Cmd::Mcp { read_only } => mcp::stdio(at, cli.server_group.as_deref(), *read_only),
         Cmd::Flush(f) => {
             done(call("POST", "/v1/flush", Some(json!({ "all": f.all, "table": f.table, "query": f.query }))))
         }
@@ -962,23 +981,43 @@ fn without_addresses(v: &mut Value) {
     }
 }
 
-fn http(addr: &str, token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-    let r = http_bytes(addr, token, method, path, body)?;
+fn http(at: At, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+    let r = http_bytes(at, method, path, body)?;
     let r = String::from_utf8_lossy(&r);
     Ok(serde_json::from_str(&r).unwrap_or(Value::String(r.into_owned())))
 }
-fn http_bytes(addr: &str, token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Result<Vec<u8>> {
-    let mut s = std::net::TcpStream::connect(addr).with_context(|| format!("connecting to the proxy at {addr}"))?;
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+fn http_bytes(at: At, method: &str, path: &str, body: Option<Value>) -> Result<Vec<u8>> {
+    let (tls, addr) = match at.admin.split_once("://") {
+        Some((how, a)) => (how == "https", a.trim_end_matches('/')),
+        None => (false, at.admin),
+    };
+    let mut s: Box<dyn Stream> = {
+        let s = std::net::TcpStream::connect(addr).with_context(|| format!("connecting to the proxy at {addr}"))?;
+        if tls {
+            let host = addr.rsplit_once(':').map_or(addr, |a| a.0).trim_matches(['[', ']']);
+            let name = rustls::pki_types::ServerName::try_from(host.to_string())?;
+            let c = rustls::ClientConnection::new(mysql::tls::client(at.ca)?, name)?;
+            Box::new(rustls::StreamOwned::new(c, s))
+        } else {
+            Box::new(s)
+        }
+    };
     let b = body.map(|b| b.to_string()).unwrap_or_default();
-    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    let auth = at.token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
     write!(
         s,
         "{method} {path} HTTP/1.0\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
         b.len()
     )?;
     let mut r = vec![];
-    s.read_to_end(&mut r)?;
-    let at = r.windows(4).position(|w| w == b"\r\n\r\n").context("bad answer")?;
+    let said = s.flush().and_then(|_| s.read_to_end(&mut r));
+    said.with_context(|| format!("the proxy at {addr}"))?;
+    let at = r
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("bad answer. Has the proxy admin.tls? Then the address needs https://")?;
     let body = r.split_off(at + 4);
     let head = String::from_utf8_lossy(&r);
     if !head.split(' ').nth(1).is_some_and(|c| c.starts_with('2')) {

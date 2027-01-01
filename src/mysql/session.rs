@@ -63,6 +63,8 @@ struct Session {
     reads: bool,
     /// To be closed as soon as the client can be expected to cope with it.
     leaving: bool,
+    /// It is older than `connection_max_age`.
+    aged: bool,
     _at: Placed,
     _member: Member,
 }
@@ -142,7 +144,7 @@ async fn place(app: &Arc<App>, reads: bool, tried: &mut Vec<Arc<Server>>) -> Res
         match app.backend.info(&s).await {
             Ok(i) => return Ok((Placed::new(s), i)),
             Err(e) if reads && tried.len() < 3 && app.backend.servers.monitored() => {
-                tracing::warn!("{e:#}");
+                tracing::warn!(server = s.address, "{e:#}");
                 tried.push(s);
             }
             Err(e) => return Err(e),
@@ -166,8 +168,11 @@ pub async fn serve(port: Arc<Port>, sock: Sock, peer: Peer) {
                 handle: s.q.handle.clone(),
                 wrong_since: AtomicU64::new(0),
                 told: AtomicBool::new(false),
+                since: Instant::now(),
+                aged: AtomicBool::new(false),
                 cut: cut.clone(),
             };
+            crate::log::session(&app.cfg.cluster, &s.login.user, id);
             app.conn_ids.insert(id, open);
             // The servers may have changed during the login.
             s.leaving = app.conn_ids.get(&id).is_some_and(|o| !app.right_server(&o));
@@ -397,6 +402,7 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
         jobs,
         reads,
         leaving: false,
+        aged: false,
         _at: at,
         _member: member,
     };
@@ -445,14 +451,20 @@ impl Session {
         loop {
             let open = self.q.open || self.q.locked;
             self.doing.now(if open { Doing::InTransaction } else { Doing::Idle });
-            if self.leaving && !self.q.open && !self.q.locked && self.client.rbuf.is_empty() {
+            let leaving = self.leaving || self.aged && !self.q.keeps();
+            if leaving && !self.q.open && !self.q.locked && self.client.rbuf.is_empty() {
                 let ending = &self.q.app.common.ending;
                 ending.left(self.q.finishing);
-                if ending.stopping() && self.hears_goodbye() {
-                    const WHY: &str = "The client was disconnected by the server because FunCache is stopping";
-                    self.client.send(&error(0, 4031, "HY000", WHY)).await?;
+                let why = match (ending.stopping(), self.leaving) {
+                    (true, _) => "FunCache is stopping",
+                    (_, true) => "the servers have changed",
+                    _ => "of its age (connection_max_age of FunCache)",
+                };
+                if (ending.stopping() || !self.leaving) && self.hears_goodbye() {
+                    let why = format!("The client was disconnected by the server because {why}");
+                    self.client.send(&error(0, 4031, "HY000", &why)).await?;
                 }
-                return Err(anyhow::anyhow!("the servers have changed, or FunCache is stopping"));
+                return Err(anyhow::anyhow!("{why}"));
             }
             let idle = self.q.registered && !self.q.open && !self.q.locked && !self.noted;
             self.q.handle.idle_since.store(if idle { now_ms() } else { 0 }, Relaxed);
@@ -470,6 +482,10 @@ impl Session {
                 Some(msg) = self.jobs.recv() => {
                     let job = match msg {
                         Msg::Refresh(j) => j,
+                        Msg::Aged => {
+                            self.aged = true;
+                            continue;
+                        }
                         Msg::Leave(at) => {
                             self.leaving = true;
                             self.q.asked(at);

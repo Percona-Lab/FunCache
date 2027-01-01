@@ -408,7 +408,7 @@ impl Topology {
     fn find(self: &Arc<Self>, b: &Arc<Backend>) {
         let (me, b) = (self.clone(), b.clone());
         let task = names::any(&self.cfg.addresses).then(|| {
-            tokio::spawn(async move {
+            crate::log::spawn(async move {
                 loop {
                     let all: Vec<_> = me.cfg.addresses.0.iter().filter(|a| names::is_name(a)).cloned().collect();
                     for name in all {
@@ -562,7 +562,7 @@ impl Topology {
         }
         let (me, b) = (self.clone(), b.clone());
         let server = s.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::log::spawn(async move {
             let account = me.cfg.monitor.login(s.named());
             let mut conn: Option<Look> = None;
             let mut failed = 0;
@@ -618,7 +618,7 @@ impl Topology {
                         }
                         let old = s.seen.load();
                         if old.error.is_none() {
-                            tracing::warn!("{}: {e:#}", s.address);
+                            tracing::warn!(server = s.address, "{}: {e:#}", s.address);
                         }
                         let no_login = new && s.connects.load(Relaxed) > before;
                         let down_since = if old.down_since > 0 { old.down_since } else { at };
@@ -708,7 +708,7 @@ impl Topology {
                 let twin = self.twins.lock().contains(&a.to_lowercase());
                 let new = !twin && !known.contains(&a.to_lowercase()) && id.is_none_or(|i| !ids.contains(&i));
                 if new && servers.len() < MAX_SERVERS && !servers.iter().any(|x| x.address == a) {
-                    tracing::info!("found server {a} through {}", s.address);
+                    tracing::info!(server = a, "found server {a} through {}", s.address);
                     let n = server(&a, false, None);
                     servers.push(n.clone());
                     self.watch(b, n);
@@ -783,7 +783,7 @@ impl Topology {
         match (&new.primary, &new.problem) {
             (Some(p), _) if a(&old.primary) != a(&new.primary) => {
                 let by = if by == writer::SERVERS { String::new() } else { format!(", chosen by {by}") };
-                tracing::info!("primary is {} ({}{by})", p.address, new.kind)
+                tracing::info!(server = p.address, "primary is {} ({}{by})", p.address, new.kind)
             }
             (_, Some(e)) if !starting && old.problem != new.problem => tracing::warn!("{e}"),
             _ => {}

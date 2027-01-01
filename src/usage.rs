@@ -70,6 +70,10 @@ pub fn rfc3339(ms: u64) -> String {
     let (y, m, d) = date((s / 86_400) as i64);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60)
 }
+/// "2026-12-30T10:00:00.250Z"
+pub fn rfc3339_ms(ms: u64) -> String {
+    format!("{}.{:03}Z", rfc3339(ms).trim_end_matches('Z'), ms % 1000)
+}
 /// Days since 1970 of a date: the opposite of `date`.
 pub fn days(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };

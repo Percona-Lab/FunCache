@@ -59,6 +59,9 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 - **A promise about versions:** which ones work together, and that you can go back. [Above](#release-notes). `funcache --version --json` has the versions of the protocol and the data for programs.
 - **Ctrl-C and query timeouts work behind a load balancer:** a proxy that gets a `KILL` or a cancel request for a connection of another proxy passes it on; for MySQL and MariaDB with FoundationDB. [More](connections.md#ending-queries-with-several-proxies).
 - **MongoDB: `loadBalanced=true`** in the connection string, which clients need if several proxies are behind one address. [More](mongodb.md#several-proxies-behind-one-address).
+- **Logs as JSON,** with the server group, user, server and connection in fields of their own: `FUNCACHE_LOG_FORMAT=json`. And `funcache log` changes how much is in the log without a restart. [More](running.md#logs).
+- **TLS for the admin interface, metrics and health checks:** `[admin.tls]`, `[health.tls]`. The commands take `--admin https://…` and `--ca`. TLS to FoundationDB is now tested and described. [More](running.md#tls-for-the-admin-interface-and-foundationdb).
+- **Connections can have a maximum age,** so that connection pools also use proxies that were added: `connection_max_age`. [More](connections.md#proxies-that-were-added).
 - **Proxies can have a name:** `name` or `--name`, by default that of the host.
 - **`funcache status` shows the versions of FoundationDB,** of the library and of the servers.
 - **A cluster file of FoundationDB that is read-only:** FunCache uses a copy in `fdb.state_dir`. [More](running.md#the-cluster-file-of-foundationdb).

@@ -187,26 +187,26 @@ impl Cluster {
             let known = old.iter().find(|p| p.record.is(&r));
             if r.forgotten() && !known.is_some_and(|p| p.up()) {
                 if known.is_some() {
-                    tracing::warn!("cache node {} is forgotten", r.label());
+                    tracing::warn!(cache_node = r.label(), "cache node {} is forgotten", r.label());
                 }
                 continue;
             }
             new.push(match known {
                 Some(p) => {
                     if r.leaving && !p.leaving.swap(true, Relaxed) {
-                        tracing::info!("cache node {} is leaving", r.label());
+                        tracing::info!(cache_node = r.label(), "cache node {} is leaving", r.label());
                     }
                     p.clone()
                 }
                 None => {
                     // One with the same name is the same after a restart, so its connections are of no use any more.
-                    tracing::info!("cache node {}: {} MB", r.label(), r.size >> 20);
+                    tracing::info!(cache_node = r.label(), "cache node {}: {} MB", r.label(), r.size >> 20);
                     Peer::connect(r, secret, self.timeout.clone())
                 }
             });
         }
         for p in old.iter().filter(|p| !new.iter().any(|n| n.record.name() == p.record.name())) {
-            tracing::info!("cache node {} is gone", p.record.label());
+            tracing::info!(cache_node = p.record.label(), "cache node {} is gone", p.record.label());
         }
         self.peers.store(Arc::new(new));
         Ok(changed)

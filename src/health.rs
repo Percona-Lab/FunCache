@@ -5,8 +5,10 @@
 //! to do.
 
 use crate::config::Config;
+use crate::mysql::tls::https;
 use crate::stats::now_ms;
 use anyhow::{Context, Result};
+use arc_swap::ArcSwapOption;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, extract::State, routing::get};
@@ -33,6 +35,8 @@ pub struct Health {
     pub metrics: OnceLock<Metrics>,
     /// Only of a cache node: a proxy shows it on its admin port.
     pub state: OnceLock<Show>,
+    /// Of this port.
+    pub tls: crate::https::Current,
 }
 
 impl Health {
@@ -44,6 +48,7 @@ impl Health {
             not_yet: Mutex::new(["starting"].into()),
             metrics: OnceLock::new(),
             state: OnceLock::new(),
+            tls: Arc::new(ArcSwapOption::new(https(&cfg.health.tls).context("health.tls")?)),
         });
         let Some(listen) = cfg.health.listen.clone() else { return Ok(h) };
         let l = std::net::TcpListener::bind(&listen).with_context(|| format!("health.listen {listen}"))?;
@@ -60,11 +65,12 @@ impl Health {
             r = r.route("/metrics", get(metrics)).route("/v1/state", get(state));
         }
         let r = r.with_state(h.clone());
+        let tls = h.tls.clone();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         std::thread::Builder::new().name("health".into()).spawn(move || {
             rt.block_on(async move {
                 let Ok(l) = tokio::net::TcpListener::from_std(l) else { return };
-                let _ = axum::serve(l, r).await;
+                let _ = axum::serve(crate::https::Listener::new(l, tls), r).await;
             })
         })?;
         tracing::info!("health checks on {listen}");

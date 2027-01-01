@@ -45,6 +45,8 @@ struct Session {
     jobs: mpsc::Receiver<Job>,
     reads: bool,
     leaving: bool,
+    /// It is older than `connection_max_age`.
+    aged: bool,
     /// The last command was in a transaction that goes on.
     inside: bool,
     _member: Member,
@@ -84,8 +86,11 @@ pub async fn serve(port: Arc<Port>, sock: Sock, mut peer: Peer) {
         handle: s.q.handle.clone(),
         wrong_since: AtomicU64::new(0),
         told: AtomicBool::new(false),
+        since: Instant::now(),
+        aged: AtomicBool::new(false),
         cut: cut.clone(),
     };
+    crate::log::session(&app.cfg.cluster, &s.q.user, id);
     app.conn_ids.insert(id, open);
     // The servers may have changed during the login.
     s.leaving = app.conn_ids.get(&id).is_some_and(|o| !app.right_server(&o));
@@ -127,7 +132,7 @@ async fn begin(
             Ok(c) => break (s, c),
             // Another replica may work.
             Err(e) if reads && tried.len() < 3 && !tried.iter().any(|t| Arc::ptr_eq(t, &s)) => {
-                tracing::warn!("{}: {e:#}", app.cfg.cluster);
+                tracing::warn!(server = s.address, "{}: {e:#}", app.cfg.cluster);
                 tried.push(s);
             }
             // Drivers take a closed connection for a server that is gone, which is right.
@@ -210,6 +215,7 @@ async fn begin(
             jobs,
             reads,
             leaving: false,
+            aged: false,
             inside: false,
             _member: member,
             _at: at,
@@ -221,9 +227,8 @@ async fn begin(
 }
 
 /// What a server says that is shutting down. The label lets drivers repeat writes, too.
-fn stopping() -> Vec<u8> {
+fn stopping(text: &str) -> Vec<u8> {
     let label = Build::default().str("0", "RetryableWriteError").end();
-    let text = "FunCache is stopping";
     let b =
         Build::default().double("ok", 0.0).str("errmsg", text).int("code", 91).str("codeName", "ShutdownInProgress");
     b.raw(&[b"\x04errorLabels\0", &label[..]].concat()).end()
@@ -237,8 +242,9 @@ impl Session {
     async fn talk(&mut self) -> Result<()> {
         loop {
             self.doing.now(Doing::Idle);
-            let ending = self.leaving && self.q.app.common.ending.stopping();
-            if self.leaving && !ending && self.client.rbuf.is_empty() {
+            let stops = self.leaving && self.q.app.common.ending.stopping();
+            let ending = stops || self.aged;
+            if self.leaving && !stops && self.client.rbuf.is_empty() {
                 // Drivers open another one.
                 return Ok(());
             }
@@ -251,7 +257,12 @@ impl Session {
                 self.q.handle.keeps.store(self.q.keeps(), Relaxed);
                 // A command on its way to a connection that closes may have run or not, and the driver can't know. So the
                 // next one is refused instead. Who sends none for a while has no use for the connection.
-                let bye = Duration::from_secs(if self.inside { 86_400 } else { 3 });
+                let bye = Duration::from_secs(match self.inside {
+                    true => 86_400,
+                    // The rest of a result may be asked for here, as long as the server has it.
+                    false if !stops && self.may_go_on() => 600,
+                    false => 3,
+                });
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep(bye), if ending => {
@@ -266,6 +277,10 @@ impl Session {
                         bail!("the server sent something that nobody has asked for");
                     }
                     Some(msg) = self.jobs.recv() => match msg {
+                        Job::Aged => {
+                            self.aged = true;
+                            break 0;
+                        }
                         Job::Leave(at) => {
                             self.leaving = true;
                             self.q.asked(at);
@@ -313,7 +328,12 @@ impl Session {
                 _ => self.now.get("autocommit").is_some_and(|a| !a.yes()),
             };
             if ending && self.goes_elsewhere() {
-                self.client.send(&self.now.answer(&stopping())).await?;
+                let why = if stops {
+                    "FunCache is stopping"
+                } else {
+                    "this connection is older than connection_max_age (FunCache)"
+                };
+                self.client.send(&self.now.answer(&stopping(why))).await?;
                 self.q.app.common.ending.left(self.q.finishing);
                 return Ok(());
             }
@@ -328,6 +348,11 @@ impl Session {
     fn goes_elsewhere(&self) -> bool {
         let here: [&[u8]; 4] = [b"getMore", b"killCursors", b"commitTransaction", b"abortTransaction"];
         !self.inside && self.now.wants_answer() && !here.contains(&self.now.command().key)
+    }
+
+    /// The last command may have left a cursor that can only be used here: with `loadBalanced=true`.
+    fn may_go_on(&self) -> bool {
+        matches!(self.now.command().key, b"find" | b"aggregate" | b"getMore")
     }
 
     fn rekey(&mut self) {

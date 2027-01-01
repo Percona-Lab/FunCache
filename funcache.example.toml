@@ -23,6 +23,9 @@ compression_level = 3
 # Worker threads; 0 = one per CPU.
 threads = 0
 max_connections = 10000
+# Close connections that are older, when they are idle and not in a transaction, so that connection pools also use proxies
+# that were added. 0s = never. See docs/connections.md.
+connection_max_age = "0s"
 
 [backend]
 # One server, or a list of the servers of a replication group: ["db1:3306", "db2:3306"]. The list needs [monitor].
@@ -297,12 +300,20 @@ mcp = "full"
 # emergencies: to suspend a user, or block a query. Can be set per group.
 live_rules = "allow"
 
+# TLS for this port, also for /metrics and /mcp: docs/running.md.
+[admin.tls]
+# cert = "/etc/funcache/tls.crt"
+# key = "/etc/funcache/tls.key"
+
 # For those who start and stop FunCache, such as Kubernetes: /livez and /readyz on a port of their own, without a token.
 # See docs/running.md.
 [health]
 # listen = "0.0.0.0:3381"
 # Also /metrics, without a token: it has names of users and texts of queries, without values.
 metrics = false
+# TLS, also for the checks.
+# tls.cert = "/etc/funcache/tls.crt"
+# tls.key = "/etc/funcache/tls.key"
 
 # What happens after the signal to stop (SIGTERM). By default, all connections are cut at once.
 [shutdown]

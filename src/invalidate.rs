@@ -799,7 +799,12 @@ impl Announcer {
         let mut again: VecDeque<(Instant, Vec<String>, Position)> = VecDeque::new();
         let place = |pos: &Position| Some(Place { server: kind.id.clone(), pos: pos.clone(), resets: kind.resets });
         if reset {
-            tracing::info!("{}: following the binary log of {} from now on", app.cfg.cluster, server.address);
+            tracing::info!(
+                server = server.address,
+                "{}: following the binary log of {} from now on",
+                app.cfg.cluster,
+                server.address
+            );
             let b = Batch { end, ..Default::default() };
             kind.wait_visible(&mut side, &b).await?;
             again.extend(kind.margins.iter().map(|m| (Instant::now() + *m, vec![ALL.to_string()], start.clone())));

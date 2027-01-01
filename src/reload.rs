@@ -3,10 +3,11 @@
 
 use crate::app::{App, Common, Made};
 use crate::config::{Config, Protocol};
+use crate::https;
 use crate::mirror::Mirror;
 use crate::mysql::backend::Backend;
 use crate::mysql::session::Port;
-use crate::mysql::tls::{Acceptor, acceptor};
+use crate::mysql::tls::{self, Acceptor, acceptor};
 use crate::net::Listener;
 use crate::stats::now_ms;
 use crate::{app, memory, mongo, mysql, pgsql, stats};
@@ -59,6 +60,8 @@ impl File {
 pub fn check(path: &str) -> Result<()> {
     let cfg = File::read(path, &Default::default())?.parse()?;
     acceptor(&cfg.tls, None).context("tls")?;
+    tls::https(&cfg.admin.tls).context("admin.tls")?;
+    tls::https(&cfg.health.tls).context("health.tls")?;
     for g in cfg.groups() {
         let in_group = || format!("group {}", g.cluster);
         Backend::check(&g.backend).with_context(in_group)?;
@@ -108,6 +111,8 @@ pub struct Reloader {
     status: Mutex<Status>,
     /// Files with certificates, and a hash of what was in them.
     files: Mutex<HashMap<String, Option<blake3::Hash>>>,
+    /// Of the port for health checks.
+    health: https::Current,
     /// One change after another.
     ports: tokio::sync::Mutex<BTreeMap<String, Open>>,
 }
@@ -126,7 +131,11 @@ fn hash_of(path: &str) -> Option<blake3::Hash> {
 pub fn files_of(c: &Config) -> Vec<String> {
     let groups = c.groups();
     let cas = groups.iter().flat_map(|g| [&g.backend.ca, &g.mirror.ca]);
-    [&c.tls.cert, &c.tls.key].into_iter().chain(cas).flatten().cloned().collect()
+    let https = [&c.admin.tls.cert, &c.health.tls.cert];
+    [&c.tls.cert].into_iter().chain(https).chain(keys(c)).chain(cas).flatten().cloned().collect()
+}
+pub fn keys(c: &Config) -> [&Option<String>; 3] {
+    [&c.tls.key, &c.admin.tls.key, &c.health.tls.key]
 }
 
 /// Which groups can be reached where.
@@ -157,7 +166,7 @@ impl New {
 
 impl Reloader {
     /// Before the files are used for the first time, so that no change is missed.
-    pub fn new(cfg: &Config, file: Option<File>, node: bool) -> Arc<Self> {
+    pub fn new(cfg: &Config, file: Option<File>, node: bool, health: https::Current) -> Arc<Self> {
         let hash = file.as_ref().map(|f| f.hash.clone());
         let given = file.as_ref().map(|f| f.given.clone()).unwrap_or_default();
         let status = Status {
@@ -171,6 +180,7 @@ impl Reloader {
             cluster_file: cfg.fdb.cluster_file.clone(),
             given,
             node,
+            health,
             status: Mutex::new(status),
             files: Mutex::new(files_of(cfg).into_iter().map(|f| (f.clone(), hash_of(&f))).collect()),
             ports: Default::default(),
@@ -296,6 +306,7 @@ impl Reloader {
             |f: &Option<String>| f.as_ref().is_some_and(|f| files.get(f).map(Some) != Some(self.files.lock().get(f)));
         let tls = text(&cfg.tls) != text(&common.cfg.tls) || changed(&cfg.tls.cert) || changed(&cfg.tls.key);
         let tls = tls.then(|| acceptors(&cfg)).transpose().context("tls")?;
+        let admin = tls::https(&cfg.admin.tls).context("admin.tls")?;
         let mut new = New::default();
         let all = self.prepare(common, &old, &cfgs, &mut new, ports).await;
         let (made, bound) = match all {
@@ -311,6 +322,7 @@ impl Reloader {
             common.tls.store(my);
             common.pg_tls.store(pg);
         }
+        common.admin_tls.store(admin);
         *self.files.lock() = files;
         if let Some(c) = &common.cluster {
             c.timeout.set(cfg.shared.timeout.get());
@@ -323,7 +335,7 @@ impl Reloader {
             match (of(&g.cluster), made) {
                 (Some(a), Some(made)) => {
                     tracing::info!("server group {}: other settings", g.cluster);
-                    a.apply(g.clone(), made).await;
+                    crate::log::of_group(&g.cluster, a.apply(g.clone(), made)).await;
                     groups.push(a.clone());
                 }
                 (Some(a), None) => groups.push(a.clone()),
@@ -418,10 +430,8 @@ impl Reloader {
                     let _ = self.reload(&common).await;
                 }
             }
-            if !self.node {
-                let _one = self.ports.lock().await;
-                self.certificates(&common);
-            }
+            let _one = self.ports.lock().await;
+            self.certificates(&common);
         }
     }
     fn certificates(&self, common: &Arc<Common>) {
@@ -446,6 +456,13 @@ impl Reloader {
                     common.pg_tls.store(pg);
                 }),
             );
+        }
+        for (what, t, now) in
+            [("admin.tls", &c.admin.tls, &common.admin_tls), ("health.tls", &c.health.tls, &self.health)]
+        {
+            if has(&t.cert) || has(&t.key) {
+                told(what, tls::https(t).map(|a| now.store(a)));
+            }
         }
         for a in common.groups.load().iter() {
             if has(&a.cfg.backend.ca) {
@@ -509,7 +526,9 @@ async fn accept(l: Listener, port: Arc<ArcSwap<Port>>) {
                 let port = port.load_full();
                 let common = port.groups[0].common.clone();
                 stats::inc(&common.open);
-                tokio::spawn(async move {
+                // With several groups, the login tells which.
+                let group = if let [one] = &port.groups[..] { one.cfg.cluster.clone() } else { String::new() };
+                let session = async move {
                     // Counts down even if the session panics.
                     struct Open(Arc<Common>);
                     impl Drop for Open {
@@ -523,7 +542,8 @@ async fn accept(l: Listener, port: Arc<ArcSwap<Port>>) {
                         Protocol::Postgresql => pgsql::session::serve(port, s, peer).await,
                         Protocol::Mongodb => mongo::session::serve(port, s, peer).await,
                     }
-                });
+                };
+                tokio::spawn(crate::log::of_group(&group, session));
             }
             Err(e) => {
                 // Typically out of file descriptors.

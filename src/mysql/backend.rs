@@ -231,7 +231,13 @@ impl Backend {
         }
         let (info, id) = parse_greeting(&p).context("unsupported server greeting")?;
         if s.info.load().as_deref() != Some(&info) {
-            tracing::info!("{} is {} (default authentication {})", s.address, info.version, info.plugin);
+            tracing::info!(
+                server = s.address,
+                "{} is {} (default authentication {})",
+                s.address,
+                info.version,
+                info.plugin
+            );
             s.info.store(Some(Arc::new(info)));
         }
         Ok((c, id, seq))
@@ -429,6 +435,7 @@ impl BackConn {
             static TOLD: AtomicBool = AtomicBool::new(false);
             if !TOLD.swap(true, Relaxed) {
                 tracing::warn!(
+                    server = self.server.address,
                     "{} does not accept a limit for the run time of queries (error {e})",
                     self.server.address
                 );

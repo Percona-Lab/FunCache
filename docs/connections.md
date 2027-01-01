@@ -52,6 +52,20 @@ addresses and 100,000 connections. The accounts on the server must allow all add
 **Connection tracking.** If a firewall tracks connections, its table must have room: `net.netfilter.nf_conntrack_max`, two
 entries per client. When it is full, connections are lost or time out, and the kernel log says `table full, dropping packet`.
 
+## Proxies that were added
+
+Connection pools keep their connections for hours. So a proxy that was added behind a load balancer gets no work from them, and the others stay as busy as they were. Let connections end after a while:
+
+```toml
+connection_max_age = "30m"
+```
+
+An older connection is closed when it is idle and not in a transaction, as if the server had closed it, and the pool opens another one. Up to a tenth of the time earlier, so that connections which came together do not go together. Those with something that would be lost stay: `LOCK TABLES` until `UNLOCK TABLES`; and once they have used a temporary table, a lock by name, `LISTEN` or a cursor `WITH HOLD`, until the client resets the session (`COM_RESET_CONNECTION`, `DISCARD ALL`), as many pools do, or ends it. Off by default (`0s`), and it can be changed [without a restart](running.md#changing-the-configuration).
+
+**What clients see** is what they see when [a proxy stops](running.md#stopping-without-failed-transactions). Pools that check a connection before they use it do not notice. For others, set their own maximum age, if they have one, such as `maxLifetime` of HikariCP, to less than this. That is the better choice where you can: only the pool knows when nobody is about to use a connection.
+
+**MongoDB:** drivers open all connections of a pool anew when one ends in this way, and repeat the operation. In our test with writes, reads and transactions all the time, no operation failed.
+
 ## Unix sockets
 
 `listen` can be a list, and an address that starts with `/` is the path of a socket:

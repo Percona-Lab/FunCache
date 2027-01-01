@@ -701,12 +701,14 @@ impl Mirror {
         let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer during the login")));
         let mut error = t.error.lock();
         match &r {
-            Ok(_) if error.take().is_some() => tracing::info!("mirror: {} answers again", t.server.address),
+            Ok(_) if error.take().is_some() => {
+                tracing::info!(server = t.server.address, "mirror: {} answers again", t.server.address)
+            }
             Ok(_) => {}
             Err(e) => {
                 let text = format!("{e:#}");
                 if error.as_ref().is_none_or(|o| o.0 != text) {
-                    tracing::warn!("mirror: {}: {text}", t.server.address);
+                    tracing::warn!(server = t.server.address, "mirror: {}: {text}", t.server.address);
                 }
                 let since = error.as_ref().map_or(now_ms(), |o| o.1);
                 *error = Some((text, since));

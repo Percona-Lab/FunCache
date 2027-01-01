@@ -202,7 +202,7 @@ These measurements and their description were made by an AI assistant and only s
 
 ## Good to know
 
-- **Security.** Results travel with TLS 1.3. The certificate of a node and a secret that every proxy must present are in FoundationDB, so there is nothing to set up, but **who can read FoundationDB can read the results**. Allow its port and that of the nodes only between these machines.
+- **Security.** Results travel with TLS 1.3. The certificate of a node and a secret that every proxy must present are in FoundationDB, so there is nothing to set up, but **who can read FoundationDB can read the results**. Allow its port and that of the nodes only between these machines, and [use TLS](running.md#tls-for-the-admin-interface-and-foundationdb) where others share the network.
 - **Memory only.** If all nodes stop at the same time, the shared results are gone. Restart them one after the other, and none are lost.
 - **`node.leave_time`** has to be enough to send the whole memory: 8 GB in 10 s takes a network of 10 Gbit/s. systemd must wait at least as long (`TimeoutStopSec`), see [stopping](running.md#stopping-without-failed-transactions).
 - **Clocks** of the machines must be synchronized. A difference changes the age of results by the same amount.

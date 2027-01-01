@@ -60,7 +60,7 @@ class Proxy:
         self.p = subprocess.Popen([os.environ.get("FUNCACHE", "target/debug/funcache"), "serve", "-c", f + ".toml"], stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
         procs.append(self.p)
         def up():
-            try: socket.create_connection(("127.0.0.1", self.admin), 1).close(); return True
+            try: [socket.create_connection(("127.0.0.1", p), 1).close() for p in (self.admin, self.port)]; return True
             except OSError: pass
         wait(up, 10, lambda: "FunCache does not start: " + open(self.log).read())
         if ready: self.ready(); time.sleep(1.3)  # What was announced again at the start is over.

@@ -92,7 +92,7 @@ For the server, the connection comes from the address of the application server,
 - **Limits** of connections, request units and database load count over all servers.
 - **Refreshes** of popular results: expensive ones are refreshed by one server for all, cheap ones by each server that uses them.
 - **Each FunCache looks after the database servers itself**: with `[monitor]`, that is one connection per application server and database server, and a few cheap queries per second.
-- **Everybody who can reach FoundationDB can also read all shared results**: it has no users, and the secret of the cache nodes is in it. Allow its port and that of the nodes only between these machines. FoundationDB also has TLS with certificates; we have not tested it with FunCache.
+- **Everybody who can reach FoundationDB can also read all shared results**: it has no users, and the secret of the cache nodes is in it. Allow its port and that of the nodes only between these machines. Or [use TLS](running.md#tls-for-the-admin-interface-and-foundationdb), with certificates for both sides.
 - **Many different applications?** Give each a server group of its own, so that rules and results do not mix, and [limits](tenants.md). With a `fdb.prefix` of its own, it also needs cache nodes of its own.
 
 ## One application server

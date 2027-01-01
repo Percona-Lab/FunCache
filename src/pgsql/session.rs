@@ -125,6 +125,8 @@ struct Session {
     jobs: mpsc::Receiver<Msg>,
     reads: bool,
     leaving: bool,
+    /// It is older than `connection_max_age`.
+    aged: bool,
     _key: Option<Key>,
     _member: Member,
     _at: Placed,
@@ -166,8 +168,11 @@ pub async fn serve(port: Arc<Port>, sock: Sock, mut peer: Peer) {
         handle: s.q.handle.clone(),
         wrong_since: AtomicU64::new(0),
         told: AtomicBool::new(false),
+        since: Instant::now(),
+        aged: AtomicBool::new(false),
         cut: cut.clone(),
     };
+    crate::log::session(&app.cfg.cluster, &s.q.user, id);
     app.conn_ids.insert(id, open);
     // The servers may have changed during the login.
     s.leaving = app.conn_ids.get(&id).is_some_and(|o| !app.right_server(&o));
@@ -225,7 +230,7 @@ async fn begin(
             Ok((s, Ok(c))) => break (s, c),
             // Another replica may work.
             Ok((s, Err(e))) if port.reads && tried.len() < 3 && !tried.iter().any(|t| Arc::ptr_eq(t, &s)) => {
-                tracing::warn!("{}: {e:#}", app.cfg.cluster);
+                tracing::warn!(server = s.address, "{}: {e:#}", app.cfg.cluster);
                 tried.push(s);
                 continue;
             }
@@ -312,6 +317,7 @@ async fn begin(
             jobs,
             reads,
             leaving: false,
+            aged: false,
             _key: key,
             _member: member,
             _at: at,
@@ -333,7 +339,7 @@ pub fn note(s: &Server, parameters: &[(String, String)]) {
     if let Some((_, v)) = parameters.iter().find(|p| p.0 == "server_version") {
         let version = format!("PostgreSQL {v}");
         if s.info.load().as_ref().is_none_or(|i| i.version != version) {
-            tracing::info!("{} is {version}", s.address);
+            tracing::info!(server = s.address, "{} is {version}", s.address);
             s.info.store(Some(Arc::new(ServerInfo { version, caps: 0, charset: 0, plugin: String::new() })));
         }
     }
@@ -407,11 +413,15 @@ impl Session {
         loop {
             self.doing.now(if self.q.open { Doing::InTransaction } else { Doing::Idle });
             self.calm = true;
-            if self.leaving && !self.q.open && self.client.rbuf.is_empty() {
+            let leaving = self.leaving || self.aged && !self.q.keeps();
+            if leaving && !self.q.open && self.client.rbuf.is_empty() {
                 let ending = &self.q.app.common.ending;
                 ending.left(self.q.finishing);
-                let why =
-                    if ending.stopping() { "FunCache is stopping" } else { "the servers have changed (FunCache)" };
+                let why = match (ending.stopping(), self.leaving) {
+                    (true, _) => "FunCache is stopping",
+                    (_, true) => "the servers have changed (FunCache)",
+                    _ => "it is older than connection_max_age (FunCache)",
+                };
                 self.client.send(&fatal(GONE, &format!("terminating connection: {why}"))).await?;
                 return Ok(());
             }
@@ -450,6 +460,10 @@ impl Session {
                         self.news().await?;
                     }
                     Some(msg) = self.jobs.recv() => match msg {
+                        Msg::Aged => {
+                            self.aged = true;
+                            break 0;
+                        }
                         Msg::Leave(at) => {
                             self.leaving = true;
                             self.q.asked(at);

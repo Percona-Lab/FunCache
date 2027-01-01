@@ -248,11 +248,15 @@ impl Link {
         if self.up() {
             if self.away.swap(false, Relaxed) {
                 self.back.store(now_ms(), Relaxed);
-                tracing::info!("cache node {} is back", self.label);
+                tracing::info!(cache_node = self.label, "cache node {} is back", self.label);
             }
             self.was_up.store(true, Relaxed);
         } else if self.was_up.load(Relaxed) && !self.away.swap(true, Relaxed) {
-            tracing::warn!("cache node {} does not answer, the others take over: {e:#}", self.label);
+            tracing::warn!(
+                cache_node = self.label,
+                "cache node {} does not answer, the others take over: {e:#}",
+                self.label
+            );
         } else {
             tracing::debug!("cache node {}: {e:#}", self.label);
         }

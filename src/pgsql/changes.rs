@@ -539,7 +539,10 @@ impl Tx {
                     }
                     None => {
                         if !cut {
-                            tracing::warn!("not understood: {:.200}", String::from_utf8_lossy(b));
+                            tracing::warn!(
+                                "a change in the database was not understood: everything of it is taken as changed"
+                            );
+                            tracing::debug!("not understood: {:.200}", String::from_utf8_lossy(b));
                         }
                         self.all = true;
                         return None;

@@ -362,7 +362,12 @@ fn follow(app: &Arc<App>, server: &Arc<Server>, account: &Login, shard: String, 
             };
             wake.notify_one();
             pause = if was { 1 } else { (pause * 2).min(30) };
-            tracing::warn!("{}: following changes of {} {shard}: {e:#}", app.cfg.cluster, server.address);
+            tracing::warn!(
+                server = server.address,
+                "{}: following changes of {} {shard}: {e:#}",
+                app.cfg.cluster,
+                server.address
+            );
             tokio::time::sleep(Duration::from_secs(pause)).await;
         }
     }));

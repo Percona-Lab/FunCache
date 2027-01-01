@@ -133,6 +133,8 @@ section!(Config {
     compression_level: u8 = 3,
     threads: usize = 0,
     max_connections: usize = 10_000,
+    /// Older ones end when they are idle and not in a transaction. 0 = never.
+    connection_max_age: Ms = Ms(0),
     backend: Backend = Backend::default(),
     tls: Tls = Tls::default(),
     memory: Memory = Memory::default(),
@@ -595,6 +597,12 @@ section!(Policy {
     file: Option<String> = None,
 });
 
+// For a port that speaks HTTP. Without a certificate it has no TLS.
+section!(HttpTls {
+    cert: Option<String> = None,
+    key: Option<String> = None,
+});
+
 section!(Admin {
     listen: String = "127.0.0.1:3380".into(),
     token: Option<String> = None,
@@ -603,6 +611,7 @@ section!(Admin {
     /// Allows looking, but no changes.
     read_token: Option<String> = None,
     read_token_file: Option<String> = None,
+    tls: HttpTls = HttpTls::default(),
     mcp: Mcp = Mcp::Full,
     live_rules: LiveRules = LiveRules::Allow,
 });
@@ -621,6 +630,8 @@ section!(Health {
     listen: Option<String> = None,
     /// Also /metrics, which has names of users and texts of queries.
     metrics: bool = false,
+    /// Also for the checks.
+    tls: HttpTls = HttpTls::default(),
 });
 
 section!(Shutdown {
@@ -782,6 +793,7 @@ impl Config {
             admin.listen,
             health.listen,
             health.metrics,
+            health.tls,
         );
         differ
     }
@@ -873,6 +885,10 @@ impl Config {
         ensure!(part(self.cache.compress_when_full), "cache.compress_when_full: between 0 and 1");
         ensure!(self.stats.sample < 1 << 32, "stats.sample is too large");
         ensure!(self.tls.cert.is_some() == self.tls.key.is_some(), "tls: set both cert and key");
+        for (name, t) in [("admin.tls", &self.admin.tls), ("health.tls", &self.health.tls)] {
+            ensure!(t.cert.is_some() == t.key.is_some(), "{name}: set both cert and key");
+        }
+        ensure!(self.connection_max_age.0 == 0 || self.connection_max_age.0 >= 1000, "connection_max_age: at least 1s");
         ensure!(self.cache.max_result.0 <= 8 << 20, "cache.max_result: at most 8MB (largest message to a cache node)");
         ensure!(!self.fdb.prefix.is_empty() && !self.fdb.prefix.contains('/'), "fdb.prefix: not empty, no '/'");
         let n = &self.node;

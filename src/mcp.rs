@@ -745,6 +745,8 @@ async fn request(
             if t.changes.is_some() {
                 let by = who(meta("clientInfo")).unwrap_or("a client".into());
                 let how = r.as_ref().err().map(|e| format!(": {e:#}")).unwrap_or_default();
+                // Values in the text of queries stay out of the log.
+                let args: serde_json::Map<_, _> = args.into_iter().filter(|(k, _)| k != "sql").collect();
                 let args = Value::from(args);
                 tracing::info!("mcp: {by} called {name} {args}{how}");
             }
@@ -844,8 +846,7 @@ pub async fn serve(
 
 /// A proxy elsewhere.
 struct Remote<'a> {
-    addr: &'a str,
-    token: Option<&'a str>,
+    at: crate::At<'a>,
     group: Option<&'a str>,
 }
 impl Api for Remote<'_> {
@@ -854,14 +855,14 @@ impl Api for Remote<'_> {
             Some(g) => format!("{}server_group={}", if path.contains('?') { '&' } else { '?' }, encode(g)),
             None => String::new(),
         };
-        crate::http(self.addr, self.token, method, &format!("{path}{group}"), body)
+        crate::http(self.at, method, &format!("{path}{group}"), body)
     }
 }
 
 /// `funcache mcp`: one message per line, answered in order.
-pub fn stdio(addr: &str, token: Option<&str>, group: Option<&str>, read_only: bool) -> Result<()> {
+pub fn stdio(at: crate::At, group: Option<&str>, read_only: bool) -> Result<()> {
     use std::io::{BufRead, Write};
-    let api = Remote { addr, token, group };
+    let api = Remote { at, group };
     let access = if read_only { Access::Read } else { Access::Full };
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     for line in std::io::stdin().lock().lines() {

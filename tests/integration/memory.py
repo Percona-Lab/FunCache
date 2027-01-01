@@ -35,14 +35,14 @@ class Client:
         self.c = connect(port, 20, **({} if self.tls else {"ssl_disabled": True})); assert hasattr(self.c._sock, "pending") == self.tls; self.s = self.c._sock; self.s.setblocking(False); self.slow, self.next, self.out = slow, 0.0, None
 
     def ask(self, n):
-        sql = f"/* sqlcache: ttl=5s */ select b from m.t where id = {n}".encode(); self.out = n; self.head, self.left, self.ends, self.bytes = b"", 0, 0, 0
+        sql = f"/* sqlcache: ttl=5s */ select b from m.t where id = {n}".encode(); self.out = n; self.asked = time.time(); self.head, self.left, self.ends, self.bytes = b"", 0, 0, 0
         self.s.send((len(sql) + 1).to_bytes(3, "little") + b"\0\x03" + sql)
 
     def read(self):
         """True at the end."""
         try: data = self.s.recv(8192 if self.slow else 1 << 20)
         except (BlockingIOError, ssl.SSLWantReadError): return False
-        if not data: raise Exception("the connection was closed")
+        if not data: raise Exception(f"connection {self.c.thread_id()} was closed ({'slow' if self.slow else 'fast'}, {self.bytes:,} bytes of result {self.out}, asked {time.time() - self.asked:.1f} s ago)")
         self.bytes += len(data); at = 0
         while at < len(data):
             if self.left:
@@ -60,7 +60,7 @@ class Client:
 def main(t):
     with open(f"{t}/env", "w") as f: f.write(f"MYSQL_ROOT_PASSWORD={pw}\nMYSQL_ROOT_HOST=%\n")
     run("docker", "run", "-d", "--name", f"{id_}-db", "--network", "host", "--env-file", f"{t}/env", "mysql:8.4", f"--port={db}", "--bind-address=127.0.0.1",
-        "--mysqlx=OFF", f"--max-connections={CONNECTIONS + 100}", "--innodb-buffer-pool-size=1G", "--max-allowed-packet=64M", "--skip-log-bin", "--performance-schema=OFF")
+        "--mysqlx=OFF", f"--max-connections={CONNECTIONS + 100}", "--innodb-buffer-pool-size=1G", "--max-allowed-packet=64M", "--skip-log-bin", "--performance-schema=OFF", "--log-error-verbosity=3")
     with open(f"{t}/c.toml", "w") as f:
         f.write(f'listen = "127.0.0.1:{port}"\n[backend]\naddress = "127.0.0.1:{db}"\n[admin]\nlisten = "127.0.0.1:{admin}"\n'
                 f'[cache]\nlocal_size = "{SIZE}"\n' + (f"[memory]\nlimit = {LIMIT}\n" if LIMIT else ""))
@@ -71,7 +71,7 @@ def main(t):
     rows = [(i, k, i, min(1024, n // 32 - k * 1024)) for i, n in enumerate(sizes) for k in range(-(-n // (32 << 10)))]
     for k in range(0, len(rows), 200): c.executemany("insert into m.t values (%s, %s, repeat(md5(%s), %s))", rows[k:k + 200])
     print(f"{ROWS} results, {sum(sizes) >> 20} MB, the largest {max(sizes) >> 20} MB", flush=True)
-    run("docker", "run", "-d", "--name", f"{id_}-proxy", "--network", "host", "--read-only", "--memory", memory, "--memory-swap", memory, "--ulimit", "nofile=30000:30000", "-e", f"FUNCACHE_LOG={os.environ.get('FUNCACHE_LOG', 'info')}",
+    run("docker", "run", "-d", "--name", f"{id_}-proxy", "--network", "host", "--read-only", "--memory", memory, "--memory-swap", memory, "--ulimit", "nofile=30000:30000", "-e", f"FUNCACHE_LOG={os.environ.get('FUNCACHE_LOG', 'info,funcache::mysql::session=debug')}",
         "-v", f"{t}/c.toml:/etc/funcache.toml:ro", image, "serve", "-c", "/etc/funcache.toml")
     try: connect(port, 20).close()
     except pymysql.err.OperationalError as e: sys.exit(f"{e}\n" + subprocess.run(["docker", "logs", f"{id_}-proxy"], capture_output=True, text=True).stderr)
@@ -100,7 +100,8 @@ def main(t):
     except Exception as e:
         print(f"after {time.time() - begin:.0f} s: {type(e).__name__}: {e}")
         print("killed for memory:", run("docker", "inspect", "-f", "{{.State.OOMKilled}} {{.State.Status}}", f"{id_}-proxy"))
-        print(subprocess.run(["docker", "logs", "--tail", "15", f"{id_}-proxy"], capture_output=True, text=True).stderr); sys.exit(1)
+        print(subprocess.run(["docker", "logs", "--tail", "15", f"{id_}-proxy"], capture_output=True, text=True).stderr)
+        print("database:", subprocess.run(["docker", "logs", "--tail", "15", f"{id_}-db"], capture_output=True, text=True).stderr); sys.exit(1)
     state = run("docker", "inspect", "-f", "{{.State.OOMKilled}} {{.State.Running}} {{.RestartCount}}", f"{id_}-proxy"); assert state == "false true 0", state
     s = http("/v1/state"); assert s["connections"]["open"] >= CONNECTIONS, s["connections"]; assert 0 < s["load"] <= 1, s["load"]
     if LIMIT: assert m["limit"] >> 20 == 512 or memory != "512m", m

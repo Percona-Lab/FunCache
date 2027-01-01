@@ -147,7 +147,12 @@ async fn join(plan: Plan, state: &Arc<Fdb>) -> Joined {
         }
     }
     let version = crate::version::FULL;
-    tracing::info!("cache node {}: FunCache {version}, {} MB for results", record.label(), record.size >> 20);
+    tracing::info!(
+        cache_node = record.label(),
+        "cache node {}: FunCache {version}, {} MB for results",
+        record.label(),
+        record.size >> 20
+    );
     store.meters.state_answers.store(1, Relaxed);
     let (s, mut r, meters) = (state.clone(), record.clone(), store.clone());
     let beat = tokio::spawn(async move {
@@ -163,6 +168,7 @@ async fn join(plan: Plan, state: &Arc<Fdb>) -> Joined {
                     if replaced {
                         let n = r.label();
                         tracing::warn!(
+                            cache_node = n,
                             "cache node {n}: another process has this name now and takes the place of this one"
                         );
                     }
@@ -308,7 +314,7 @@ impl Joined {
             Ok(x) => x,
             Err(e) => return tracing::warn!("cache node: cannot say that it is leaving: {e:#}"),
         };
-        tracing::info!("cache node {label}: leaving");
+        tracing::info!(cache_node = label, "cache node {label}: leaving");
         self.moving.abort();
         let (start, meters) = (Instant::now(), &self.mover.store.meters);
         let before = meters.handed_over.load(Relaxed);
@@ -325,11 +331,15 @@ impl Joined {
         let n = meters.handed_over.load(Relaxed) - before;
         let (left, s) = (meters.to_hand_over.load(Relaxed), start.elapsed().as_secs_f64());
         if self.mover.others.present().is_empty() {
-            tracing::info!("cache node {label}: no other node stays, {n} results handed over before");
+            tracing::info!(
+                cache_node = label,
+                "cache node {label}: no other node stays, {n} results handed over before"
+            );
         } else if in_time && left == 0 {
-            tracing::info!("cache node {label}: all {n} results handed over in {s:.1} s");
+            tracing::info!(cache_node = label, "cache node {label}: all {n} results handed over in {s:.1} s");
         } else {
             tracing::warn!(
+                cache_node = label,
                 "cache node {label}: {n} results handed over in {s:.1} s, {left} lost (node.leave_time = {time:?})"
             );
         }

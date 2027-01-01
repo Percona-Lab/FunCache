@@ -98,6 +98,30 @@ async fn ask(groups: &[Arc<App>], drain: Duration, open: impl Fn() -> bool) {
     }
 }
 
+/// When this one is too old. Some earlier than others, by up to a tenth, so that those that came together go one by one.
+fn due(id: u32, age: Duration) -> Duration {
+    age - age.mul_f64(turn(id, false) / SPREAD / 10.0)
+}
+
+/// Sessions that are older than `connection_max_age` end when nothing is lost with them. Connection pools open others,
+/// which also reach proxies that are new.
+pub async fn aged(common: Arc<Common>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let age = common.cfg.connection_max_age.get();
+        if age.is_zero() || common.ending.stopping() {
+            continue;
+        }
+        for g in common.groups.load().iter() {
+            for c in &g.conn_ids {
+                if c.since.elapsed() > due(*c.key(), age) && !c.aged.load(Relaxed) {
+                    c.aged.store(c.to.try_send(Msg::Aged).is_ok(), Relaxed);
+                }
+            }
+        }
+    }
+}
+
 /// End those that are left. Returns how many.
 fn cut(groups: &[Arc<App>]) -> u64 {
     let mut whose: BTreeMap<String, u64> = Default::default();
@@ -126,5 +150,9 @@ mod tests {
         }
         assert!(n.iter().all(|n| (900..1100).contains(n)), "{n:?}");
         assert!(super::turn(1, true) > 0.7);
+        let age = std::time::Duration::from_secs(100);
+        let all: Vec<_> = (0..1000).map(|id| super::due(id, age).as_secs_f64()).collect();
+        assert!(all.iter().all(|t| (89.9..=100.0).contains(t)));
+        assert!(all.iter().any(|t| *t < 91.0) && all.iter().any(|t| *t > 99.0));
     }
 }

@@ -122,6 +122,7 @@ pub fn router(common: &Arc<Common>) -> Router {
         .route("/v1/trace", get(trace_status).post(trace_start).delete(trace_stop))
         .route("/v1/trace/data", get(trace_data))
         .route("/v1/reload", post(reload))
+        .route("/v1/log", get(log).patch(patch_log))
         .route("/v1/mirror", get(mirror).patch(patch_mirror))
         .with_state(app.clone());
     let mcp = Router::new().route("/mcp", post(mcp::serve)).with_state(mcp::Inside(api.clone()));
@@ -131,6 +132,20 @@ pub fn router(common: &Arc<Common>) -> Router {
 /// For programs: see `crate::state`.
 async fn show_state(State(p): State<Process>) -> Json<Value> {
     Json(crate::state::show(&p.0, None))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogChange {
+    filter: String,
+}
+/// What gets into the log.
+async fn log() -> Json<Value> {
+    Json(json!({ "filter": crate::log::filter() }))
+}
+async fn patch_log(Json(c): Json<LogChange>) -> Out {
+    crate::log::set_filter(&c.filter).map_err(|e| Fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(log().await)
 }
 
 /// Read the configuration file again.

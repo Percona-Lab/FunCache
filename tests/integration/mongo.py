@@ -114,7 +114,7 @@ class Proxy:
         self.p = subprocess.Popen([os.environ.get("FUNCACHE", "target/debug/funcache"), "serve", "-c", f + ".toml"], stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=os.environ | {"FUNCACHE_LOG": "funcache=debug"})
         procs.append(self.p)
         for _ in range(200):
-            try: socket.create_connection(("127.0.0.1", self.admin), 1).close(); return
+            try: [socket.create_connection(("127.0.0.1", p), 1).close() for p in (self.admin, self.port)]; return
             except OSError: time.sleep(0.05)
         sys.exit("FunCache does not start: " + open(self.log).read())
 
@@ -596,6 +596,24 @@ def shared(_):
         for k, (g, h) in enumerate(((q, r), (r, q))):
             x.update_one({"_id": 3}, {"$set": {"n": 100 + k}}); [wait(lambda: one(z) == 100 + k and f(z)[3][1] == 100 + k, "old result", 5) for z in (g, h)]
         eq(a.changes()["read_by_proxy"], b.changes()["read_by_proxy"], "one follows for both")
+
+
+@test
+def connections_of_some_age(_):
+    """Busy ones, too: drivers repeat what they asked for on another connection, and nobody sees an error."""
+    x = items(300); y = app[BASE][f"c{next(made)}"]; trx = KIND != "one"; y.insert_one({"_id": "first"}); P = Proxy("aged", 'connection_max_age = "2s"\n'); end = time.time() + 7; n = []; logins = lambda: P.http("GET", "/v1/status")["totals"]["sessions"]
+    def busy(i):
+        c = connect(P.port, maxPoolSize=2, retryWrites=trx); a, b = through(x, c), through(y, c); k = 0
+        while time.time() < end:
+            eq(a.find_one({"_id": 1})["t"], "row 1"); k += 1
+            if trx: b.insert_one({"w": 1})
+            if trx and k % 10 == 0:
+                with c.start_session() as s, s.start_transaction(): b.insert_one({"w": 1}, session=s); time.sleep(0.02); b.insert_one({"w": 1}, session=s)
+        n.append(k); c.close(); return k + 2 * (k // 10) if trx else 0
+    with ThreadPoolExecutor(8) as z: done = list(z.map(busy, range(8)))
+    if trx: eq(y.count_documents({"w": 1}), sum(done))
+    # A result that is read slowly.
+    c = connect(P.port, maxPoolSize=1); a = through(x, c); k = a.find({}, batch_size=100); [next(k) for _ in range(100)]; time.sleep(6); eq(len(list(k)), 200); c.close(); P.p.terminate(); print(f"      {sum(n)} rounds", flush=True)
 
 
 @test

@@ -9,8 +9,8 @@
 Every execution on the server is visible to the tests: they read views that contain UUID(), so two answers
 with the same id came from one execution.
 """
-import base64, concurrent.futures as cf, hashlib, json, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
-import faulthandler; faulthandler.register(signal.SIGUSR1)
+import base64, concurrent.futures as cf, hashlib, json, os, random, re, shutil, signal, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, gzip, secrets
+import http.client as http_client, faulthandler; faulthandler.register(signal.SIGUSR1)
 import pymysql, mysql.connector
 from ports import free_port
 from balancer import health, ready, replaced
@@ -30,8 +30,9 @@ procs = {}
 
 
 class Proxy:
-    def __init__(self, name, extra="", rules="", server=None, socket=None, exe=None):
-        self.exe = exe or BIN; self.name, self.port, self.admin = name, free_port(), free_port()
+    exe, env = BIN, {}
+    def __init__(self, name, extra="", rules="", server=None, socket=None, exe=None, env={}):
+        self.env = env; self.exe = exe or BIN; self.name, self.port, self.admin = name, free_port(), free_port()
         self.log = f"{TMP}/{name}.log"
         with open(f"{TMP}/{name}.rules.toml", "w") as f:
             f.write(rules)
@@ -53,7 +54,7 @@ class Proxy:
     def start(self):
         # With few files allowed at first, as login shells often have it: the proxy has to raise the limit itself.
         at = os.path.getsize(self.log) if os.path.exists(self.log) else 0
-        self.p = subprocess.Popen(["sh", "-c", 'ulimit -Sn 256; exec "$0" "$@"', self.exe, "serve", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug"})
+        self.p = subprocess.Popen(["sh", "-c", 'ulimit -Sn 256; exec "$0" "$@"', self.exe, "serve", "-c", self.conf], stderr=open(self.log, "a"), env={**os.environ, "FUNCACHE_LOG": "debug", **self.env})
         procs[self.name] = self
         for _ in range(200):
             # Something else can listen on the port: another test run at the same time.
@@ -3402,7 +3403,7 @@ def ends(c):
 def certificate(name, ca=None, days=90):
     """A key and a certificate for 127.0.0.1, signed by itself or by another one."""
     f = f"{TMP}/{name}"; run = lambda *a: subprocess.run(["openssl", *a], check=True, capture_output=True)
-    open(f + ".ext", "w").write("subjectAltName=IP:127.0.0.1\n" if ca else "basicConstraints=critical,CA:true\n")
+    open(f + ".ext", "w").write("subjectAltName=IP:127.0.0.1\n" if ca else "basicConstraints=critical,CA:true\nkeyUsage=critical,keyCertSign,cRLSign,digitalSignature\n")
     run("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", f + ".key", "-out", f + ".csr", "-subj", f"/CN={name}")
     run("x509", "-req", "-in", f + ".csr", "-days", str(days), "-extfile", f + ".ext", "-out", f + ".crt", *(["-CA", ca + ".crt", "-CAkey", ca + ".key", "-CAcreateserial"] if ca else ["-signkey", f + ".key"]))
     return f
@@ -3716,6 +3717,94 @@ def no_live_rules():
     for a in (("user", "app", "--ttl", "1s"), ("--force", "table", f"{DB}.nolive", "--ttl", "1s"), ("quota", "--max-connections", "5"), ("query", "--sql", sql, "--ttl", "1s")): code, err = set_(*a); assert code and "live_rules" in err, err
     P.ctl("set", "query", "--sql", sql, "--blocked", "true"); assert raises_any(lambda: q(c, sql)); P.ctl("set", "query", "--sql", sql, "--blocked", "false"); q(c, sql)
     P.ctl("suspend", "app"); assert raises_any(P.connect); P.ctl("resume", "app"); owned_rules(P, "git", {"users": {"app": {"ttl": "9s"}}}); c = P.connect(); P.ctl("flush", "--all"); one(c, "select uuid() from nolive where id = 1")
+
+
+@test()
+def log_for_programs():
+    P = Proxy("logjson", '[admin]\ntoken = "t"\nread_token = "r"\n', env={"FUNCACHE_LOG_FORMAT": "json", "FUNCACHE_LOG": "info"})
+    lines = lambda: [json.loads(l) for l in open(P.log)]; table("logj")
+    for l in lines(): assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", l["time"]) and l["level"] in ("info", "warn", "error") and l["message"], l
+    first = lines(); assert any(l.get("server") == f"{HOST}:{PORT}" and l["server_group"] == "default" for l in first), first
+    c = P.connect(); q(c, "select a from logj where id = 1"); assert not any(l["level"] == "debug" for l in lines())
+    eq(http(P, "GET", "/v1/log", token="r"), (200, {"filter": "info"})); eq(http(P, "PATCH", "/v1/log", {"filter": "debug"}, "r")[0], 403)
+    eq(http(P, "PATCH", "/v1/log", {"filter": "a=b=c"}, "t")[0], 400); eq(http(P, "PATCH", "/v1/log", {"filter": "info,funcache=debug"}, "t"), (200, {"filter": "info,funcache=debug"}))
+    P.ctl("--token", "t", "suspend", "app")
+    want = lambda l: l.get("user") == "app" and l.get("connection") == c.thread_id() and l["server_group"] == "default"
+    until(lambda: any(want(l) for l in lines()), "a line about this session", 5)
+    eq(json.loads(P.ctl("--token", "t", "log", "warn")), {"filter": "warn"}); P.ctl("--token", "t", "resume", "app"); n = len(lines()); P.connect().close(); time.sleep(0.3); eq(len(lines()), n)
+    # Values in queries.
+    P.ctl("--token", "t", "log", "info"); tool(P, "set_query_rule", "t", True, id="0" * 16, sql="select a from logj where b = 'secret-4711'"); text = open(P.log).read(); assert "called set_query_rule" in text and "secret-4711" not in text, text[-600:]
+    # As text, what is only for programs is left out.
+    T = Proxy("logtext"); T.connect().close(); text = open(T.log).read(); assert "default authentication" in text and "server=" not in text and "server_group" not in text, text
+    code = subprocess.run([BIN, "serve", "-c", T.conf], env={**os.environ, "FUNCACHE_LOG_FORMAT": "xml"}, capture_output=True, text=True); assert code.returncode and "neither text nor json" in code.stderr, code.stderr
+
+
+@test()
+def admin_interface_with_tls():
+    ca, other = certificate("adm-ca"), certificate("adm-ca2"); a, b = certificate("adm-one", ca), certificate("adm-two", ca); d = f"{TMP}/adm"; os.mkdir(d); h = free_port()
+    def put(f):
+        for x in (".crt", ".key"): shutil.copy(f + x, d + "/new"); os.replace(d + "/new", f"{d}/tls{x}")
+    put(a); pair = f'cert = "{d}/tls.crt"\nkey = "{d}/tls.key"\n'
+    P = Proxy("admtls", f'[admin]\ntoken = "t"\n[admin.tls]\n{pair}[health]\nlisten = "127.0.0.1:{h}"\nmetrics = true\n[health.tls]\n{pair}')
+    def ctl(*args, at=None, ca_=ca): r = subprocess.run([BIN, "--admin", at or f"https://127.0.0.1:{P.admin}", "--token", "t", *(["--ca", ca_ + ".crt"] if ca_ else []), *args], capture_output=True, text=True); return r.returncode, r.stdout or r.stderr
+    code, t = ctl("status"); eq(code, 0, t); assert json.loads(t)["totals"]; files = [x[0] for x in re.findall(r'certificate_expires_seconds\{file="([^"]+)"\} (\d+)', get_(P.admin, "metrics", ca, "t"))]; eq(files, [d + "/tls.crt"])
+    for how in ({"at": f"127.0.0.1:{P.admin}"}, {"ca_": other}, {"ca_": None}, {"at": f"https://localhost:{P.admin}"}): code, t = ctl("status", **how); assert code and "totals" not in t, (how, t)
+    eq(get_(h, "livez", ca), '{"alive":true}'); assert "funcache_answers_total" in get_(h, "metrics", ca); eq(plain(f"http://127.0.0.1:{h}/livez"), None)
+    # Someone who connects and says nothing stops nobody.
+    idle = [socket.create_connection(("127.0.0.1", p)) for p in (P.admin, h) for _ in range(5)]; eq(ctl("status")[0], 0); [s.close() for s in idle]
+    cn = lambda p: ssl.get_server_certificate(("127.0.0.1", p)); one_ = open(a + ".crt").read(); two = open(b + ".crt").read(); eq([cn(P.admin).split(), cn(h).split()], [one_.split()] * 2)
+    put(b); until(lambda: [cn(P.admin).split(), cn(h).split()] == [two.split()] * 2, "the new certificate at both", 6); eq(ctl("status")[0], 0)
+    # An assistant that runs as a program.
+    m = subprocess.run([BIN, "--admin", f"https://127.0.0.1:{P.admin}", "--token", "t", "--ca", ca + ".crt", "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"overview","arguments":{}}}\n', capture_output=True, text=True); assert '"isError":false' in m.stdout, m
+    # Without, after a reload.
+    conf = open(P.conf).read(); open(P.conf, "w").write(conf.replace("[admin.tls]\n" + pair, "")); eq(ctl("reload")[0], 0); eq(ctl("status", at=f"127.0.0.1:{P.admin}")[0], 0)
+
+
+def plain(url):
+    try: return urllib.request.urlopen(url, timeout=3).read()
+    except (OSError, http_client.HTTPException): return None
+
+
+def get_(port, path, ca, token=None):
+    r = urllib.request.Request(f"https://127.0.0.1:{port}/{path}", headers={"Authorization": f"Bearer {token}"} if token else {})
+    with urllib.request.urlopen(r, timeout=5, context=ssl.create_default_context(cafile=ca + ".crt")) as f: return f.read().decode()
+
+
+@test()
+def connections_of_some_age():
+    P = Proxy("aged", "connection_max_age = \"3s\"\n"); q(direct(db=DB), "create table agd (id int primary key, b varchar(9))"); t0 = time.time(); cs = [P.connect() for _ in range(40)]; tx, temp, lock = P.connect(), P.connect(), P.connect()
+    q(tx, "begin"); q(tx, "insert into agd values (1, 'x')"); q(temp, "create temporary table agt (a int)"); q(lock, "select get_lock('aged', 1)")
+    def gone(c):
+        try: q(c, "select 1"); return None
+        except pymysql.err.MySQLError as e: return e
+    # One that is in a long query at that time, and then has something to lose.
+    slow = P.connect(); th = threading.Thread(target=lambda: q(slow, "create temporary table agslow select sleep(4) s")); th.start()
+    r = direct(); ids = {one(c, "select connection_id()") for c in cs + [tx, temp, lock]}; here = lambda: len(ids & {x for x, in q(r, "select id from information_schema.processlist")})
+    time.sleep(max(0, t0 + 2.3 - time.time())); eq(here(), 43); n = []
+    while time.time() < t0 + 4.2: n.append(here()); time.sleep(0.05)
+    assert n[-1] == 3 and len(set(n)) > 2, n
+    e = gone(cs[0]); assert e.args[0] in ((2006, 2013) if MARIADB else (2006, 2013, 4031)), e; assert "connection_max_age" in str(e) or MARIADB or e.args[0] != 4031, e
+    th.join(); eq(q(slow, "select count(*) from agslow"), ((1,),)); eq(q(temp, "select count(*) from agt"), ((0,),)); eq(one(lock, "select release_lock('aged')"), 1)
+    q(tx, "commit"); eq(one(direct(db=DB), "select b from agd where id = 1"), "x"); until(lambda: here() == 2, "the one with the transaction", 2); assert gone(tx)
+    temp._execute_command(0x1f, b""); temp._read_ok_packet(); until(lambda: here() == 1, "nothing to lose any more", 3); assert gone(temp)
+    # Off again, without a restart.
+    conf = open(P.conf).read(); open(P.conf, "w").write(conf.replace('"3s"', '"0s"')); P.ctl("reload"); c = P.connect(); time.sleep(3.8); eq(one(c, "select 1"), 1)
+
+
+@test()
+def foundationdb_with_tls():
+    if not (FDB and shutil.which("fdbserver")): return "no fdbserver here"
+    ca, other = certificate("fdb-ca"), certificate("fdb-ca2"); a = certificate("fdb-one", ca); x = certificate("fdb-x", other); d = f"{TMP}/fdbtls"; os.makedirs(d + "/data"); p = free_port(); f = d + "/fdb.cluster"
+    open(f, "w").write(f"tls:tls@127.0.0.1:{p}:tls\n"); tls = lambda c, by: {"FDB_TLS_CERTIFICATE_FILE": c + ".crt", "FDB_TLS_KEY_FILE": c + ".key", "FDB_TLS_CA_FILE": by + ".crt"}
+    server = subprocess.Popen(["fdbserver", "-p", f"127.0.0.1:{p}:tls", "-C", f, "-d", d + "/data", "-L", d, "-m", "2GiB", "--cache-memory", "128MiB"], env={**os.environ, **tls(a, ca)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        r = subprocess.run(["fdbcli", "-C", f, "--timeout", "30", "--exec", "configure new single memory"], env={**os.environ, **tls(a, ca)}, capture_output=True, text=True); assert "created" in r.stdout, r
+        conf = f'[fdb]\ncluster_file = "{f}"\nprefix = "tls"\n'; status = lambda P: json.loads(P.ctl("state"))["foundationdb"]["available"]
+        N = Proxy("fdbtls", conf + f'[node]\nlisten = "127.0.0.1:{free_port()}"\nsize = "32MB"\n', env={**tls(a, ca), "FDB_TLS_VERIFY_PEERS": "I.CN=fdb-ca"}); until(lambda: status(N), "FoundationDB", 15)
+        N.ctl("set", "user", "app", "--ttl", "7s"); assert '"app"' in N.ctl("rules"); assert 'certificate_expires_seconds{file="%s.crt"}' % a in urllib.request.urlopen(f"http://127.0.0.1:{N.admin}/metrics").read().decode()
+        # Somebody else's certificate, and none.
+        bad = [Proxy("fdbtls1", conf, env=tls(x, other)), Proxy("fdbtls2", conf, env={**tls(a, ca), "FDB_TLS_VERIFY_PEERS": "I.CN=another"})]; time.sleep(4); eq([status(b) for b in bad], [False, False]); eq(status(N), True)
+    finally: server.kill(); server.wait()
 
 
 @test("fdb1")

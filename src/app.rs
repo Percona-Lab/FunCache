@@ -46,6 +46,8 @@ pub enum Msg {
     Refresh(Job),
     /// Its server is no longer the right one, or FunCache stops. Since when it waits.
     Leave(Instant),
+    /// It is older than `connection_max_age`.
+    Aged,
 }
 
 /// A client session, for KILL and for changes of the servers.
@@ -62,6 +64,9 @@ pub struct Open {
     pub wrong_since: AtomicU64,
     /// `Leave` was sent.
     pub told: AtomicBool,
+    pub since: Instant,
+    /// `Aged` was sent.
+    pub aged: AtomicBool,
     /// End the session, whatever it is doing.
     pub cut: Arc<Notify>,
 }
@@ -97,6 +102,7 @@ pub struct Common {
     pub tls: ArcSwapOption<Acceptor>,
     /// The same for PostgreSQL.
     pub pg_tls: ArcSwapOption<Acceptor>,
+    pub admin_tls: crate::https::Current,
     /// For requests to cancel a query of PostgreSQL: which server has given out this key.
     pub cancel: DashMap<Bytes, (Arc<App>, Arc<Server>)>,
     /// Client connections of all groups.
@@ -133,6 +139,7 @@ impl Common {
             rsa: Rsa::generate()?,
             tls: ArcSwapOption::new(acceptor(&cfg.tls, None)?.map(Arc::new)),
             pg_tls: ArcSwapOption::new(acceptor(&cfg.tls, Some("postgresql"))?.map(Arc::new)),
+            admin_tls: Arc::new(ArcSwapOption::new(crate::mysql::tls::https(&cfg.admin.tls).context("admin.tls")?)),
             cancel: DashMap::new(),
             open: AtomicU64::new(0),
             ids: crate::elsewhere::Ids::new(cfg.fdb.cluster_file.is_some()),
@@ -328,6 +335,7 @@ impl App {
     pub fn spawn(&self, purpose: &'static str, f: impl Future<Output = ()> + Send + 'static) {
         let mut all = self.tasks.lock();
         all.retain(|t| !t.1.is_finished());
+        let f = crate::log::of_group(&self.cfg.cluster, f);
         all.push((purpose, tokio::spawn(f).abort_handle()));
     }
     pub fn end_tasks(&self, purpose: &str) {
@@ -1069,7 +1077,7 @@ pub fn start_tasks(app: &Arc<App>) {
         app.backend.servers.with_others();
         app.spawn("work", crate::writer::agree(app.backend.servers.clone(), s.clone()));
     }
-    app.backend.start_monitoring();
+    crate::log::in_group(&app.cfg.cluster, || app.backend.start_monitoring());
     crate::invalidate::start(app);
     app.spawn("servers", app.clone().follow_servers());
     let a = app.clone();
