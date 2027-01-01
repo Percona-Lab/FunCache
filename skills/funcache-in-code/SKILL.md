@@ -88,7 +88,7 @@ A longer time than needed gains little: a query that runs 10 times per second is
 - Do not select per-user data together with common data. Two queries, of which one can be cached, are better.
 
 Never cached, whatever the comment says: anything but a single `SELECT`; `FOR UPDATE` and `LOCK IN SHARE MODE`; `SELECT ... INTO`; `SQL_CALC_FOUND_ROWS`; queries
-with user or session variables, `LAST_INSERT_ID()`, `SLEEP()`, `GET_LOCK()`; results with warnings; connections with temporary tables of
+with user or session variables, `LAST_INSERT_ID()`, `SLEEP()`, `GET_LOCK()`; results with warnings that say more than that a value did not fit or syntax is deprecated; connections with temporary tables of
 the same name, locked tables, or after `CALL`.
 
 A stored function in a query is assumed to only read. Do not cache queries whose functions write.

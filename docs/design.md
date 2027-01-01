@@ -43,7 +43,7 @@ that `SET LOCAL`, a rollback and the options of a connection string behave as fo
 FunCache uses `/* sqlcache: ttl=30s */`: a neutral name, explicit units, and an ordinary comment rather than `/*+ */`, which
 MySQL parses as an optimizer hint. `/*+ sqlcache: ttl=30s */` is accepted too, because clients that strip comments keep that
 form, and so is the ProxySQL form, to ease moving. After `SELECT`, MySQL 8.4 answers both with warning 1064 "Optimizer hint
-syntax error", and results with warnings are not cached. The proxy therefore cuts these two out of the text it sends, also
+syntax error", which the client would see after every query. The proxy therefore cuts these two out of the text it sends, also
 when it prepares or refreshes a statement. An ordinary comment is sent unchanged.
 
 ## Life of a query
@@ -66,7 +66,7 @@ Every new result that is shared goes to its node at once, not only when it prove
 wait for the same result get it this way, and it survives a restart of the proxy. The price is sending every
 result, wasted for queries that never repeat. `funcache report` shows how much was stored and how often something was found.
 
-If the result cannot be shared (too large, or with warnings), the waiting clients run the query themselves, at most
+If the result cannot be shared (too large, or with [warnings](#warnings) that may be different next time), the waiting clients run the query themselves, at most
 `max_same_query` at a time, so that waiting does not turn into a stampede. After three such results in a row for a query
 pattern, clients no longer wait for each other but start at once, within the same limit, until a result of that pattern
 can be stored again.
@@ -74,6 +74,20 @@ can be stored again.
 If the leader fails, one of the waiting clients takes over. If a whole proxy fails, its leases end with its connections, or after 3 s of silence. A proxy that
 only stood still and finishes later does not replace a newer result with its older one. SQL
 errors are given to all waiting clients, but not stored.
+
+## Warnings
+
+MySQL and MariaDB can add warnings to a result, such as `Truncated incorrect INTEGER value: '12x'`, and a client can ask for them with `SHOW WARNINGS`. Such a result is cached, and its
+warnings with it:
+
+* After a query with warnings, FunCache asks the server what they are, on the same connection. Only a result that is going to be stored costs this, about 0.15 ms for one warning.
+* If they only depend on the data, the query and the settings of the session, the result is stored: values that do not fit, division by zero, a shortened `GROUP_CONCAT`, deprecated syntax, hints for the optimizer without effect. They would be the same next time.
+* With any other warning, the result is not stored, since it may not be complete. `LIMIT ROWS EXAMINED` of MariaDB ends a query early and only says so in a warning. The same if there are more warnings than the server lists (`max_error_count`: 1,024 in MySQL, 64 in MariaDB).
+* After a hit, `SHOW WARNINGS` is answered from memory. For other questions about the last statement, such as `@@warning_count`, `SHOW ERRORS` or `GET DIAGNOSTICS`, and if the list is not in memory, the server runs the query again first, so that its answer is right.
+* After a hit without warnings, the server first forgets those of an older statement.
+
+An application that depends on warnings which change from one run to the next, although the query and the data are the same, needs `with_warnings = false` in `[cache]`. Then no result with warnings
+is cached. Or do not cache just that query.
 
 ## When the shared cache is asked
 

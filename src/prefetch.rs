@@ -471,6 +471,7 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
         inc(&app.reg.t().refresh_failed);
         return Next::LetExpire;
     };
+    app.keep_told(e.key, &stored, x.told.clone());
     let new = Entry::refreshed(e.key, &stored, spec.clone(), &cmd, best);
     let (t, c, same) = (app.reg.t(), &spec.digest.c, (stored.wire[..] == e.plain()[..]) as u64);
     app.reg.backend(&spec.digest, x.us, x.bytes, false);
@@ -491,19 +492,23 @@ async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
     Next::Done
 }
 
-/// A response that may be given to others: one complete result set without warnings, which left the session as it was.
+/// A response that may be given to others: one complete result set, which left the session as it was,
+/// without warnings or with known ones.
 /// `from`: the time and the number of the changes that its data is from.
 pub fn storable(x: &Exec, (created, pos): (u64, u64), ttl_ms: u64, client_run: u64) -> Option<Stored> {
     let wire = x.wire.clone()?;
     let changed = x.status.is_some_and(|s| s & status::SESSION_CHANGED != 0);
-    (x.error.is_none() && x.result_sets == 1 && x.warnings == 0 && !changed && x.status_at.len() < 256).then(|| {
-        Stored {
+    (x.error.is_none()
+        && x.result_sets == 1
+        && (x.warnings == 0 || x.told.is_some())
+        && !changed
+        && x.status_at.len() < 256)
+        .then(|| Stored {
             times: Times { created, expires: created + ttl_ms, pos, runtime_us: x.us, client_run },
             status_at: x.status_at.clone(),
             load: x.load,
             wire,
-        }
-    })
+        })
 }
 
 /// Find a connection for the query: the prefetch account, an idle pooled connection of the same user, or an
@@ -533,7 +538,7 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, cmd: &Cmd, last_us: u64) -> R
                 replay(&mut b, spec).await?;
             }
             b.limit_time(limit).await?;
-            let x = rerun(&mut b, spec, cmd, max).await?;
+            let x = rerun(&mut b, spec, cmd, max, app.cfg.cache.with_warnings).await?;
             app.dedicated.put(spec.ctx.caps, b, spec.ctx.id);
             return Ok(Some(x));
         }
@@ -542,7 +547,7 @@ async fn execute(app: &Arc<App>, spec: &Arc<Spec>, cmd: &Cmd, last_us: u64) -> R
         if let Some(mut b) = app.backend.take_for(user, spec.ctx.caps, current) {
             replay(&mut b, spec).await?;
             b.limit_time(limit).await?;
-            let x = rerun(&mut b, spec, cmd, max).await?;
+            let x = rerun(&mut b, spec, cmd, max, app.cfg.cache.with_warnings).await?;
             app.backend.give_back(b).await;
             return Ok(Some(x));
         }

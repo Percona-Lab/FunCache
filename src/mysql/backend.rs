@@ -466,6 +466,8 @@ pub struct Want<'a> {
 pub struct Exec {
     pub status: Option<u16>,
     pub warnings: u16,
+    /// What they are, if the result may be cached with them.
+    pub told: Option<super::warnings::Told>,
     pub result_sets: u32,
     /// The number of MySQL, or the SQLSTATE of PostgreSQL read as a number to base 36.
     pub error: Option<u32>,
@@ -598,6 +600,7 @@ pub async fn exchange(
     Ok(Exec {
         status: sc.status,
         warnings: sc.warnings,
+        told: None,
         result_sets: sc.result_sets,
         error: sc.error.map(u32::from),
         stmt: sc.stmt,
@@ -620,7 +623,9 @@ pub async fn rows(b: &mut BackConn, sql: &str) -> Result<Vec<HashMap<String, Opt
     p.extend_from_slice(sql.as_bytes());
     let want = Want { keep: 4 << 20, ..Default::default() };
     let x = exchange(&mut b.c, None, &frame(0, &p), Expect::Result, b.caps, want).await?;
-    let wire = x.wire.context("answer too large")?;
+    parse_rows(&x.wire.context("answer too large")?)
+}
+pub fn parse_rows(wire: &[u8]) -> Result<Vec<HashMap<String, Option<String>>>> {
     let mut packets = vec![];
     let mut at = 0;
     while let Some(h) = wire.get(at..at + 4) {
@@ -665,8 +670,15 @@ pub async fn rows(b: &mut BackConn, sql: &str) -> Result<Vec<HashMap<String, Opt
     Ok(out)
 }
 
-/// Execute a cached query again on a connection whose session state already fits.
-pub async fn rerun(b: &mut BackConn, spec: &Spec, cmd: &Cmd, max: usize) -> Result<Exec> {
+/// Execute a cached query again on a connection whose session state already fits. `warnings`: may it have some?
+pub async fn rerun(b: &mut BackConn, spec: &Spec, cmd: &Cmd, max: usize, warnings: bool) -> Result<Exec> {
+    let mut x = rerun_only(b, spec, cmd, max).await?;
+    if warnings {
+        super::warnings::learn(b, &mut x).await?;
+    }
+    Ok(x)
+}
+async fn rerun_only(b: &mut BackConn, spec: &Spec, cmd: &Cmd, max: usize) -> Result<Exec> {
     let want = || Want { keep: max, hash: true, ..Default::default() };
     if spec.digest.unexplained.load(Relaxed) {
         b.only_changes().await?;

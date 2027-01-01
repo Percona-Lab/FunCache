@@ -400,12 +400,53 @@ def never_cached(P):
     for s in (f"select u, @x from {v}", f"select u from {v} for update", f"select u, connection_id() from {v}", f"select sql_calc_found_rows u from {v}"):
         s = "/* sqlcache: ttl=5s */ " + s
         ne(one(c, s), one(c, s), s)
-    # A result with warnings is not stored, so SHOW WARNINGS stays right.
-    s = f"/* sqlcache: ttl=5s */ select u, 1/0 from {v}"
-    for _ in range(2):
-        a = one(c, s)
-        eq(len(q(c, "show warnings")) > 0, True)
-        ne(one(c, s), a)
+
+
+@test("local")
+def results_with_warnings(P):
+    """A client sees the warnings that belong to its query, also if the result comes from the cache."""
+    c, c2 = P.connect(), P.connect()
+    code = lambda c: [int(x[1]) for x in q(c, "show warnings")]
+    hint = "/* sqlcache: ttl=60s, prefetch=off */ "
+    warn, clean = hint + "select uuid(), cast('1w' as signed)", hint + "select uuid(), 5"
+    a = one(c, warn); eq(code(c), [1292])
+    with c2.cursor() as k:
+        k.execute(warn); eq(k.fetchone()[0], a, "cached"); eq(k.warning_count, 1)
+    for _ in range(2): eq(code(c2), [1292], "asked again")
+    eq(one(c2, "select @@warning_count"), 1)
+    for ask in ("show count(*) warnings", "show warnings limit 1", "show errors"):
+        eq(one(c2, warn), a); eq([len(q(c2, ask)), ask], [len(q(c2, ask)), ask])
+        n = q(c2, ask); eq(n, () if "errors" in ask else n); assert "errors" in ask or "1292" in str(n) or n == ((1,),), n
+    eq(one(c2, warn), a); q(c2, "get diagnostics @n = number"); eq(one(c2, "select @n"), 1)
+    # In a prepared statement, and the question prepared, too.
+    p = P.connector(); k = p.cursor(prepared=True); p2 = P.connector(); w = p2.cursor(prepared=True)
+    ps = hint + "select uuid(), cast(? as signed)"
+    for x in (k, w): x.execute(ps, ("3w",)); b = x.fetchall()
+    k.execute(ps, ("3w",)); eq(k.fetchall(), b, "cached")
+    z = p.cursor(); z.execute("show warnings"); eq([x[1] for x in z.fetchall()], [1292])
+    k.execute(ps, ("3w",)); k.fetchall(); z.execute("select @@warning_count"); eq(z.fetchall()[0][0], 1)
+    # Those of an older query are gone after one from the cache without any.
+    a = one(c, clean); one(c, "select cast('2w' as signed)"); eq(one(c, clean), a); eq(code(c), [])
+    one(c, "select cast('2w' as signed)"); eq(one(c, clean), a); eq(one(c, "select @@warning_count"), 0)
+    # A ping changes nothing.
+    one(c2, warn); c2.ping(); eq(code(c2), [1292])
+    # More than the server lists: nobody knows what the others are.
+    table("warn_t", rows=40); s = hint + "select uuid(), sum(cast(concat(a.id, 'w') as signed)) from warn_t a, warn_t b where a.id+b.id > %d"
+    ne(one(c, s % 0), one(c, s % 0)); eq(one(c, s % 75), one(c2, s % 75)); n = code(c); assert len(n) > 5 and n == code(c2), n
+    if MARIADB:  # An incomplete result.
+        s = hint + "select uuid(), a.id from warn_t a, warn_t b limit rows examined 3"
+        x = [q(c, s) for _ in range(2)]; eq(code(c), [1931]); assert x[0] == () or x[0] != x[1], x
+    # Refreshed, the warnings are still there.
+    s = "/* sqlcache: ttl=400ms */ select uuid(), cast('4w' as signed)"; seen = set(); end = time.time() + 1.5
+    while time.time() < end: seen.add(one(c, s)); eq(code(c), [1292]); time.sleep(0.01)
+    assert 3 <= len(seen) <= 8, seen
+
+
+@test("local", "nowarn")
+def results_with_warnings_off(P, W):
+    c, d = W.connect(), P.connect(); s = "/* sqlcache: ttl=60s */ select uuid(), cast('5w' as signed)"
+    eq(one(d, s), one(d, s))
+    for _ in range(2): a = one(c, s); eq(len(q(c, "show warnings")), 1); ne(one(c, s), a)
 
 
 @test("local")
@@ -2433,7 +2474,8 @@ CONFIGS = {
     **{k: 'cluster = "byw12"\n' + PLAIN + FD + "[invalidation]\nwrites = true\n" for k in ("byw1", "byw2")},
     "tlsback": '[backend]\ntls = "required"\n',
     "pool": PLAIN + "[pool]\nenabled = true\n",
-    "limit3": PLAIN + '[cache]\nmax_same_query = 3\n',
+    "limit3": PLAIN + '[cache]\nmax_same_query = 3\nwith_warnings = false\n',
+    "nowarn": PLAIN + '[cache]\nwith_warnings = false\n',
     "untilwrite": PLAIN + '[cache]\nin_transaction = "until_write"\n',
     "prefetchuser": PLAIN + '[prefetch]\nuser = "prefetcher"\npassword = "prefetcher-pw"\n',
     "statsonly": PLAIN,

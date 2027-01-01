@@ -107,6 +107,7 @@ pub async fn exchange(
     let mut x = Exec {
         status: None,
         warnings: 0,
+        told: None,
         result_sets: 1,
         error: None,
         stmt: None,

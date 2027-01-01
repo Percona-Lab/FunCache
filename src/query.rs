@@ -962,7 +962,9 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         };
         let about = spec.ctx.clone();
         let pin = r.digest.shape.pinned.then_some(Pin { sql, exec, set: &about.set_log });
-        let good = |x: &Stored| young(x) && current(changes.check(x, &me, tables, mins, pin));
+        // Another proxy may have other settings.
+        let wanted = |x: &Stored| app.cfg.cache.with_warnings || !x.warned(about.caps);
+        let good = |x: &Stored| young(x) && wanted(x) && current(changes.check(x, &me, tables, mins, pin));
         let lease = match app.acquire(r.key, r.digest, good, grant.ttl_ms, Some(deadline)).await {
             Acquired::Hit(x) => {
                 let e = Entry::new(r.key, &x, spec, &r.cmd);
@@ -1025,7 +1027,9 @@ async fn cached<P: Protocol>(s: &mut P, r: Request<'_>) -> Result<()> {
         } else if let Some((flight, lease)) = hold {
             match (storable(&x, from, grant.ttl_ms, started), fault, x.wire) {
                 _ if !same_rights => flight.finish(Outcome::Abandoned),
-                (Some(x), ..) => {
+                (Some(s), ..) => {
+                    app.keep_told(r.key, &s, x.told);
+                    let x = s;
                     r.digest.not_cacheable.store(0, Relaxed);
                     let e = Entry::new(r.key, &x, spec, &r.cmd);
                     insert(&app, e.clone(), grant.prefetch);

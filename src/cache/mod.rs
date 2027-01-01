@@ -162,6 +162,12 @@ pub struct Stored {
     #[serde(skip)]
     pub wire: Bytes,
 }
+impl Stored {
+    /// Does it speak of warnings? Only MySQL has places for a status.
+    pub fn warned(&self, caps: u32) -> bool {
+        crate::mysql::warnings::count(&self.wire, self.status_at.last().copied(), caps) > 0
+    }
+}
 impl std::ops::Deref for Stored {
     type Target = Times;
     fn deref(&self) -> &Times {
@@ -209,6 +215,8 @@ const REFRESHED: u8 = 2;
 const KEPT: u8 = 4;
 /// Left the cache for a newer result, not to make room.
 const REPLACED: u8 = 8;
+/// The response speaks of warnings.
+const WARNED: u8 = 16;
 
 impl Keyed for Entry {
     fn key(&self) -> Key {
@@ -282,6 +290,13 @@ const STATUS_AUTOCOMMIT: u16 = 0x0002;
 const STATUS_IN_TRANS_RO: u16 = 0x2000;
 pub const STATUS_SESSION: u16 = STATUS_IN_TRANS | STATUS_AUTOCOMMIT | STATUS_IN_TRANS_RO;
 
+/// Put the transaction flags of a session into a response, at this place.
+pub fn set_status(wire: &mut [u8], at: usize, status: u16) {
+    let v = u16::from_le_bytes([wire[at], wire[at + 1]]);
+    let v = (v & !STATUS_SESSION) | (status & STATUS_SESSION);
+    wire[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+
 impl Entry {
     pub fn new(key: Key, s: &Stored, spec: Arc<Spec>, cmd: &Cmd) -> Arc<Self> {
         Self::make(key, s, spec, cmd, None)
@@ -294,6 +309,10 @@ impl Entry {
             Cmd::Query(q) => (q, None),
             Cmd::Stmt { sql, exec } => (sql, Some(exec)),
         };
+        let mut flags = if refreshed.is_some() { REFRESHED } else { 0 };
+        if s.warned(spec.ctx.caps) {
+            flags |= WARNED;
+        }
         let marks: Vec<u8> = s.status_at.iter().flat_map(|a| a.to_le_bytes()).collect();
         // A copy: what comes from the network is a part of a read buffer of 16 KB or more, and keeps all of it in memory.
         let data = [&marks[..], sql, exec.map_or(&[], |e| &e[..]), &s.wire].concat().into_boxed_slice();
@@ -314,14 +333,14 @@ impl Entry {
             exec: exec.map_or(NO_EXEC, |e| e.len() as u32),
             // One result set has one or two.
             marks: s.status_at.len().try_into().expect("a few"),
-            flags: AtomicU8::new(if refreshed.is_some() { REFRESHED } else { 0 }),
+            flags: AtomicU8::new(flags),
         })
     }
     /// The same result in another form, which takes its place.
     pub fn with(&self, wire: &[u8], raw: u32) -> Arc<Self> {
         let both = self.both.get_or_init(Default::default).clone();
         // Only one of them counts as refreshed.
-        let flags = self.flags.fetch_and(!REFRESHED, Relaxed) & (WANTED | REFRESHED);
+        let flags = self.flags.fetch_and(!REFRESHED, Relaxed) & (WANTED | REFRESHED | WARNED);
         Arc::new(Entry {
             data: [&self.data[..self.head()], wire].concat().into_boxed_slice(),
             raw,
@@ -344,6 +363,9 @@ impl Entry {
     }
     pub fn is_refresh(&self) -> bool {
         self.is(REFRESHED)
+    }
+    pub fn warned(&self) -> bool {
+        self.is(WARNED)
     }
     pub fn wanted(&self) -> bool {
         self.is(WANTED)
@@ -449,8 +471,7 @@ impl Entry {
             let at = u32::from_le_bytes(*at) as usize;
             let v = u16::from_le_bytes([wire[at], wire[at + 1]]);
             if v & STATUS_SESSION != want {
-                let v = (v & !STATUS_SESSION) | want;
-                wire.to_mut()[at..at + 2].copy_from_slice(&v.to_le_bytes());
+                set_status(wire.to_mut(), at, status);
             }
         }
         wire

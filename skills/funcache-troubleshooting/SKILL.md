@@ -37,7 +37,7 @@ no hits, look at `not_cached` in `list_queries` for that pattern, and check:
 - Do the values differ in every call, such as a time with milliseconds? Then every call is another result.
 - Do connections differ? Results are separate for each user, default schema, character set, time zone, SQL mode and other session settings, and for text and
   prepared statements.
-- Is the result larger than `cache.max_result`, or does the query give warnings? Neither is stored.
+- Is the result larger than `cache.max_result`, or does the query give warnings that may be different next time, or more than the server lists (`max_error_count`)? Neither is stored. With `with_warnings = false` in `[cache]`, no result with warnings is.
 - Is the setting of the session written in a way that FunCache can read? `SET @sqlcache = ?` or `CONCAT(...)` counts as none.
 - Is the TTL shorter than the time between two calls?
 

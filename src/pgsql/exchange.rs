@@ -219,6 +219,7 @@ pub async fn exchange(
     let x = Exec {
         status: f.other.then_some(status::SESSION_CHANGED),
         warnings: 0,
+        told: None,
         result_sets: f.seen.completed as u32,
         error: f.error,
         stmt: None,

@@ -24,14 +24,19 @@ A new version of FunCache ends the connections of the proxy that it replaces, an
 
 ### Before you upgrade
 
-Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together; rules and settings stay.
+Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together; rules and settings stay. While both run with a shared cache, a client of an old proxy can get a result with warnings, and `SHOW WARNINGS` there does not know them.
 
 ### New
 
 - **[One caching tier for many tenants](tenants.md)**: how applications, teams or customers share a cache, which limits each can have, and what is not separated. Assistants read it as `funcache://docs/tenants`.
 
+### Changed
+
+- **Results with warnings are cached** (MySQL, MariaDB), if the warnings only depend on the data and the query, such as a truncated value or a division by zero. Until now they never were, although you had asked for it. `SHOW WARNINGS` gives the right ones after a hit. To switch it off: `with_warnings = false` in `[cache]`. [Which ones, and how](design.md#warnings).
+
 ### Fixed
 
+- **`SHOW WARNINGS` and `@@warning_count` after a result from the cache** could give the warnings of an older statement of the same connection. This also holds for a query of a client whose idle connection was used for a refresh in between.
 - **With `invalidation.writes`, an outdated result after a write:** if several clients wrote to the same table within about a millisecond on a busy machine, a result from just before one of these writes could be used again, until the next write to the table or the end of its time to live. 27.1.1 has this fault. Following the log of the server (`invalidation.enabled`) is not affected.
 
 ## 27.1.1 (2027-01-01)

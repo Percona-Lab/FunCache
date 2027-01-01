@@ -183,6 +183,8 @@ pub struct App {
     /// What many results have in common.
     pub ctxs: Same<Ctx>,
     pub specs: Same<Spec>,
+    /// The warnings of results in the local cache.
+    pub told: crate::mysql::warnings::Lists,
     /// Sessions that can run refreshes, by session state.
     pub sessions: DashMap<u128, HashMap<u64, Arc<Handle>>>,
     /// By the connection ids given to clients.
@@ -250,6 +252,7 @@ impl App {
             refreshes: crate::prefetch::Queue::new(&cfg.prefetch),
             ctxs: Same::default(),
             specs: Same::default(),
+            told: crate::mysql::warnings::lists(cfg.cache.local_size.0),
             sessions: DashMap::new(),
             conn_ids: DashMap::new(),
             state_answers: AtomicBool::new(true),
@@ -258,6 +261,12 @@ impl App {
         };
         app.set_quota(quota);
         Ok(app)
+    }
+    /// Keep the warnings of a result that is stored.
+    pub fn keep_told(&self, key: Key, s: &crate::cache::Times, told: Option<crate::mysql::warnings::Told>) {
+        if let Some(t) = told {
+            self.told.insert(key, Arc::new(t.of(s.created)));
+        }
     }
 
     pub fn mongodb(&self) -> bool {

@@ -3,6 +3,7 @@
 use super::auth::{Login, Verdict, relay};
 use super::backend::{BackConn, Exec, ServerInfo, Want, can_replay, effective, exchange, rerun, rows};
 use super::packed::Method;
+use super::warnings::{self, Last};
 use super::wire::{self, Conn, Expect, Io, answer, cap, error, frame, len3, parse_error, payload, put_nul, status};
 use crate::app::{App, FIRST_CONN_ID, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, exact};
@@ -52,6 +53,10 @@ struct Session {
     last_stmt: u32,
     /// Description of this state; made when it is needed.
     about: Option<Arc<Ctx>>,
+    /// The last statement of the client.
+    last: Last,
+    /// The server has warnings or an error of it, which the client may ask for.
+    noted: bool,
     jobs: mpsc::Receiver<Msg>,
     /// Connected to read from replicas.
     reads: bool,
@@ -385,6 +390,8 @@ async fn accept(port: &Arc<Port>, mut client: Conn, mut peer: Peer, id: u32) -> 
         stmts: HashMap::new(),
         last_stmt: 0,
         about: None,
+        last: Last::Real,
+        noted: false,
         jobs,
         reads,
         leaving: false,
@@ -429,7 +436,7 @@ impl Session {
             if self.leaving && !self.q.open && !self.q.locked && self.client.rbuf.is_empty() {
                 return Err(anyhow::anyhow!("the servers have changed"));
             }
-            let idle = self.q.registered && !self.q.open && !self.q.locked;
+            let idle = self.q.registered && !self.q.open && !self.q.locked && !self.noted;
             self.q.handle.idle_since.store(if idle { now_ms() } else { 0 }, Relaxed);
             let f = tokio::select! {
                 biased;
@@ -453,7 +460,11 @@ impl Session {
                     if let Some(behind) = self.q.behind_ms().filter(|_| job.spec.ctx.id == self.q.ctx && idle) {
                         // On error the connection is in an unknown state, so the session ends.
                         self.back.limit_time(self.q.app.db_timeout(&self.q.seat.0, Some(&job.spec.digest))).await?;
-                        let mut x = rerun(&mut self.back, &job.spec, &job.cmd, self.q.app.cfg.cache.max_result.0 as usize).await?;
+                        let mut x = rerun(&mut self.back, &job.spec, &job.cmd, self.q.app.cfg.cache.max_result.0 as usize, self.q.app.cfg.cache.with_warnings).await?;
+                        if self.last.real() {
+                            // Nothing was noted, but now the server knows this query.
+                            self.last = Last::Clean;
+                        }
                         x.behind_ms = behind;
                         let _ = job.reply.send(x);
                     }
@@ -519,9 +530,55 @@ impl Session {
         self.pass_with(f, e, Want::default()).await
     }
     async fn pass_with(&mut self, f: &[u8], e: Expect, w: Want<'_>) -> Result<Exec> {
-        let x = exchange(&mut self.back.c, Some(&mut self.client), f, e, self.back.caps, w).await?;
+        let learn = w.keep > 0 && self.q.app.cfg.cache.with_warnings;
+        // COM_PING and COM_STATISTICS are no statements.
+        let counts = !matches!(f.get(4), Some(0x0e | 0x09));
+        if counts {
+            self.last = Last::Real;
+        }
+        let mut x = exchange(&mut self.back.c, Some(&mut self.client), f, e, self.back.caps, w).await?;
+        if counts {
+            self.noted = x.warnings > 0 || x.error.is_some();
+        }
+        if learn {
+            warnings::learn(&mut self.back, &mut x).await?;
+        }
         self.after(&x);
         Ok(x)
+    }
+
+    /// Before a statement that asks about the one before, which the server does not know if it was answered from the
+    /// cache. True: answered.
+    async fn recall(&mut self, d: &Digest, text: bool) -> Result<bool> {
+        if self.last.real() || !warnings::asks(&d.text) {
+            return Ok(false);
+        }
+        let app = self.q.app.clone();
+        let w = match std::mem::take(&mut self.last) {
+            Last::Warned(w) => w,
+            _ => {
+                // MariaDB forgets its warnings only for a statement that reads from something.
+                let none = frame(0, b"\x03DO EXISTS(SELECT 1 FROM (SELECT 1) a)");
+                exchange(&mut self.back.c, None, &none, Expect::Result, self.back.caps, Want::default()).await?;
+                return Ok(false);
+            }
+        };
+        let known = app.told.get(&w.key).filter(|t| t.created == w.created);
+        if let Some(t) = known.filter(|_| text && warnings::plain(&d.text)) {
+            self.q.count(d, Err(No::Block(Block::NotSelect)));
+            self.client.send(&t.wire_for(self.status)).await?;
+            self.last = Last::Warned(w);
+            return Ok(true);
+        }
+        // Run it again, so that the server knows.
+        let x = rerun(&mut self.back, &w.spec, &w.cmd, app.cfg.cache.max_result.0 as usize, true).await?;
+        app.reg.backend(&w.spec.digest, x.us, x.bytes, x.error.is_some());
+        self.after(&x);
+        self.noted = true;
+        if let Some(t) = x.told {
+            app.told.insert(w.key, Arc::new(t.of(w.created)));
+        }
+        Ok(false)
     }
 
     /// Follow the transaction state after a response.
@@ -749,6 +806,9 @@ impl Session {
             f = frame(0, &s);
             p = s.into();
         }
+        if (d.shape.kind != Kind::Select || d.shape.block.is_some()) && self.recall(&d, true).await? {
+            return Ok(());
+        }
         if d.shape.kind == Kind::Select && d.shape.block != Some(Block::MultiStatement) {
             let mut h = self.q.keyer.clone();
             h.update(b"Q");
@@ -840,6 +900,10 @@ impl Session {
         let sql = p.slice(1..);
         let sc = sql::scan(&sql, self.status & status::NO_BACKSLASH_ESCAPES != 0);
         let sent = sc.without_hints(&p).map(Bytes::from);
+        if !self.last.real() {
+            let d = self.q.app.reg.digest(&sql, &sc);
+            self.recall(&d, false).await?;
+        }
         let x = match &sent {
             Some(s) => self.pass(&frame(0, s), Expect::Prepare).await?,
             None => self.pass(f, Expect::Prepare).await?,
@@ -894,16 +958,19 @@ impl Session {
         }
         // Flags other than 0 ask for a cursor.
         let exec = exec.filter(|e| e[0] == 0);
-        let (d, dir) = (st.digest.clone(), st.directive);
+        let (d, dir, fx) = (st.digest.clone(), st.directive, st.effects.clone());
         if let (Kind::Select, Some(exec)) = (d.shape.kind, exec) {
             let mut h = self.q.keyer.clone();
             h.update(b"S");
             h.update(&st.canon);
             h.update(&exec);
             let sql = st.sql.clone();
+            if d.shape.block.is_some() {
+                self.recall(&d, false).await?;
+            }
             return query::select(self, &f, first16(h), &d, dir, Cmd::Stmt { sql, exec }).await;
         }
-        let fx = st.effects.clone();
+        self.recall(&d, false).await?;
         if query::blocked(self, &f, &d).await? {
             return Ok(());
         }
@@ -958,12 +1025,16 @@ impl Protocol for Session {
         self.pass_with(f, Expect::Result, w).await
     }
     async fn send(&mut self, b: &Bytes) -> Result<()> {
+        // The server does not know of this error. Better no warnings than those of another statement.
+        self.last = Last::Clean;
         Ok(self.client.send(b).await?)
     }
     async fn send_entry(&mut self, e: &Entry) -> Result<()> {
+        (self.last, self.noted) = (Last::of(e), false);
         Ok(self.client.send(&e.wire_for(self.status)).await?)
     }
     async fn refuse(&mut self, f: &Bytes, no: Refusal, why: &str) -> Result<()> {
+        self.last = Last::Clean;
         let code = if let Refusal::Blocked = no { 1148 } else { 1226 };
         Ok(self.client.send(&error(f[3].wrapping_add(1), code, "42000", why)).await?)
     }

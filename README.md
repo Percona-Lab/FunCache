@@ -88,8 +88,8 @@ all servers. Nodes can be added, removed and lost [while everything runs](docs/s
 - `--ttl 0` means never. `--hard` makes a table's limit apply to query rules and comments too.
 - User and table rules and settings of a session skip queries with `NOW()`, `RAND()` and similar, queries without tables, and system
   tables. A comment or query rule can still cache those.
-- Never cached: locking reads, anything using session or user variables, `LAST_INSERT_ID()` and similar, results
-  with warnings, and queries that the proxy cannot analyse.
+- Never cached: locking reads, anything using session or user variables, `LAST_INSERT_ID()` and similar, and queries that
+  the proxy cannot analyse. Results with [warnings](docs/design.md#warnings) are cached if these only depend on the data and the query.
 
 `-- sqlcache: ttl=30s` at the start of a line works as well. How to add such a comment with SQLAlchemy, Django, Rails, Laravel, TypeORM, GORM, Hibernate,
 Entity Framework and others is [here](skills/funcache-in-code/references/frameworks.md).
@@ -185,7 +185,7 @@ on `admin.listen`.
 - With `autocommit=0`, the server starts a transaction, and its consistent snapshot, with the first statement that it gets. An answer from the
   cache does not start one. Inside a transaction, nothing comes from the cache by default.
 - A stored function called in a query is assumed to only read. Do not cache queries whose functions write.
-- After a hit, `FOUND_ROWS()` and `SHOW WARNINGS` still describe the last query the server ran.
+- After a hit, `FOUND_ROWS()` still describes the last query the server ran. `SHOW WARNINGS` and the like are right.
 
 ## Users and passwords
 
