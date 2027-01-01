@@ -52,15 +52,15 @@ Measured on January 1, 2027, with FunCache 27.1.1 (a development build), Pgpool-
 |  | median | 0.65 ms | 🟢 0.5 ms | 🔻 1.8 ms | 1.4 ms |
 |  | slowest 1% | 🟢 1.6 ms | 1.9 ms | 2.4 ms | 🔻 3.3 ms |
 |  | processor time for each | 33 µs | 🟢 27 µs | 71 µs | 🔻 119 µs |
-| **[Large results](tests.md#large-results "16 clients read results of 1 MB that are all in the cache, as fast as they can. Reports and lists are large, and copying them costs more than finding them.")** | requests per second | 🟢 8,020 | 🔻 4,590 | – | 🔻 4,790 |
-|  | processor time for each | 🟢 396 µs | 812 µs | – | 🔻 995 µs |
-| **[Not cached](tests.md#not-cached "64 clients send queries that nobody asked to cache. They pass through to a database that answers at once. Most queries of an application are not cached, and each of them pays for the way through the proxy.")** | requests per second | 🟢 32,400 | 🟢 31,400 | – | 🔻 20,800 |
-|  | processor time for each | 🟢 55 µs | 71 µs | – | 🔻 181 µs |
+| **[Large results](tests.md#large-results "16 clients read results of 1 MB that are all in the cache, as fast as they can. Reports and lists are large, and copying them costs more than finding them.")** | requests per second | 🟢 8,020 | 4,590 | 🔻 2,280 | 4,790 |
+|  | processor time for each | 🟢 396 µs | 812 µs | 🔻 2,010 µs | 995 µs |
+| **[Not cached](tests.md#not-cached "64 clients send queries that nobody asked to cache. They pass through to a database that answers at once. Most queries of an application are not cached, and each of them pays for the way through the proxy.")** | requests per second | 🟢 32,400 | 🟢 31,400 | 27,000 | 🔻 20,800 |
+|  | processor time for each | 🟢 55 µs | 71 µs | 111 µs | 🔻 181 µs |
 <!-- end -->
 
 **In short:** ProxySQL is the fastest with small results from the cache, and needs the least processor time for them; FunCache is second. For large results FunCache is ahead, and a query that is not cached costs it the least processor time. Pgpool-II runs a process for each client, which costs more when all processors are busy; [with one client](../latency.md) it is as fast as the others.
 
-Two values of Pgpool-II are missing and will follow: it caches every query unless told otherwise, so our *Not cached* was none, and the results in *Large results* were slightly larger than we had allowed it to store.
+For Pgpool-II, two tests needed other settings than the rest. It caches every query unless told otherwise, so its cache is off in *Not cached*. In *Large results* it may store results of up to 2 MB, in blocks of 4 MB.
 
 ### Under stress
 
@@ -73,15 +73,15 @@ Two values of Pgpool-II are missing and will follow: it caches every query unles
 |---|---|--:|--:|--:|--:|
 | **[Hot result expires](tests.md#hot-result-expires "2,000 requests per second ask for the same result. The query takes 0.1 s, and the result may live for 1 s, so it expires ten times. When a popular result ends, hundreds of clients can miss it at the same moment and all ask the database: a stampede.")** | queries sent to the database | 🟢 14 | 🟢 11 | 🔻 1,030 | 🟢 15 |
 |  | slowest 1% of the clients | 🟢 0.4 ms | 🟢 0.42 ms | 🔻 102 ms | 13 ms |
-| **[Many expire together](tests.md#many-expire-together "2,000 different results are stored at the same moment, and so they all expire at the same moment, every 3 s. 4,000 requests per second ask for them. This is what happens after a start, a flush or a batch job: the database is idle, and then gets everything at once.")** | most queries at once at the database | 🟢 92 | 150 | – | 🔻 300 |
-|  | slowest 1% of the clients | 🟢 52 ms | 🟢 52 ms | – | 🔻 76 ms |
+| **[Many expire together](tests.md#many-expire-together "2,000 different results are stored at the same moment, and so they all expire at the same moment, every 3 s. 4,000 requests per second ask for them. This is what happens after a start, a flush or a batch job: the database is idle, and then gets everything at once.")** | most queries at once at the database | 🟢 92 | 150 | 223 | 🔻 300 |
+|  | slowest 1% of the clients | 🟢 52 ms | 🟢 52 ms | 🟢 52 ms | 🔻 76 ms |
 | **[Slow query, short life](tests.md#slow-query-short-life "A query takes 600 ms, and its result may be only 200 ms old. 500 requests per second ask for it, for 8 s. It happens when the database gets slower than anybody expected. If each client that asks meanwhile starts the same query again, a slow database gets thousands of queries instead of a dozen.")** | queries sent to the database | 🟢 14 | 🔻 1,600 | 1,060 | 🟢 10 |
 | **[Result turns out uncacheable](tests.md#result-turns-out-uncacheable "100 clients ask for the same result at the same time, and wait for the one that runs the query. Then the result comes with a warning, and is not cached. Waiting for each other is good if there is something to share. If not, a proxy that lets them go one after the other makes the last one wait very long.")** | wait of the last client, in query times | 🔻 5.1× | 🟢 1.2× | 🟢 1.2× | 🟢 1.1× |
 | **[One huge result](tests.md#one-huge-result "The cache is 70% full of popular results. Then one client reads a single result as large as the whole cache. One export or report should not throw out what everybody else uses.")** | popular results lost | 🟢 0% | 🟢 0% | 🟢 0% | 🔻 64% |
 | **[Used only once](tests.md#used-only-once "The cache is 70% full of popular results. Then 1,000 queries per second come that are never repeated, with results of 16 KB, for 10 s. A search engine's robot, or a batch job that walks through a table, does this. A cache that always keeps the newest results loses the useful ones.")** | popular results lost | 🟢 9.8% | 39% | 🔻 58% | 48% |
 | **[Restart](tests.md#restart "The proxy is stopped and started again under load, so its cache is empty. 2,000 requests per second go on, but the database can only run 400 of these queries per second. Systems that depend on their cache often do not recover from losing it: clients give up after a second and ask again, which makes even more load.")** | time to recover | 🟢 3.8 s | 🔻 over 20 s | 4.7 s | 🔻 over 20 s |
 |  | failed requests | 🟢 0.7% | 84% | 🟢 1.3% | 🔻 100% |
-| **[Slow database](tests.md#slow-database "The database gets slow for 5 s: each query takes 510 ms instead of 10 ms. Then it is fast again. Results live for 2 s, and 1,000 requests per second go on all the time. A backup, a lock or a failing disk does this. A short problem must not become a long one because of all the queries that pile up.")** | failed requests | 🟢 0.49% | 🔻 96% | – | 🔻 92% |
+| **[Slow database](tests.md#slow-database "The database gets slow for 5 s: each query takes 510 ms instead of 10 ms. Then it is fast again. Results live for 2 s, and 1,000 requests per second go on all the time. A backup, a lock or a failing disk does this. A short problem must not become a long one because of all the queries that pile up.")** | failed requests | 🟢 0.49% | 🔻 96% | 🔻 89% | 🔻 92% |
 <!-- end -->
 
 **In short:**
@@ -90,8 +90,9 @@ Two values of Pgpool-II are missing and will follow: it caches every query unles
 - **Restart:** FunCache and Pgpool-II recover within 5 s. With ProxySQL the database did not get out of the overload in the 20 s of the test, and the benchmark itself fell behind, so take its value as a direction only.
 - **ReadySet after a restart:** all clients have to connect again, and that takes ReadySet long with PostgreSQL. We repeated it with a real PostgreSQL: right after the start, 20 new connections per second were no problem; with 200 per second they took about 1 s each, and with 500 per second no client that waits for 1 s got an answer. Clients that wait longer, or connect more slowly, will see it recover. With MySQL it recovered in 4 s. The failed requests in *Slow database* probably have the same reason, since clients that gave up connect again there, too; we did not check that.
 - **FunCache is the slowest in *Result turns out uncacheable***: it lets the others that waited run [a limited number at a time](../design.md), to protect the database.
+- **Slow database:** only FunCache gets through it. With the other three, about nine of ten requests fail from the start of the problem to the end of the test, 10 s after the database is fast again. With ProxySQL and Pgpool-II, hundreds or thousands of queries had piled up at the database by then; for ReadySet see above.
 
-Two values of Pgpool-II are missing here as well, because a helper server of our test allowed too few connections. They are being measured again.
+Pgpool-II ran *Many expire together* and *Slow database* on [a smaller machine with the same processor](#environment). On the machine of the other tests, but with up to 6,000 processes instead of 1,000, the results were nearly the same: 208 queries at once, 52 ms, and 89% failed.
 
 ### Memory
 
@@ -112,7 +113,7 @@ Two values of Pgpool-II are missing here as well, because a helper server of our
 |  | 64 MB: 20 s later | 🟢 25 MB | 40 MB | 🔻 217 MB | 101 MB |
 |  | 1 GB: when full | 🟢 1,130 MB | 454 MB | 🟢 1,240 MB | 🔻 1,680 MB |
 |  | 1 GB: 20 s later | 🟢 91 MB | 102 MB | 🔻 1,240 MB | 596 MB |
-| **[Connections](tests.md#connections "5,000 clients connect, each reads one result of 20 KB, and they stay connected. Applications keep many connections open that do nothing most of the time.")** | memory for each | 🟢 33 KB | 97 KB | 🔻 117 KB | – |
+| **[Connections](tests.md#connections "5,000 clients connect, each reads one result of 20 KB, and they stay connected. Applications keep many connections open that do nothing most of the time.")** | memory for each | 🟢 33 KB | 97 KB | 117 KB | 🔻 152 KB |
 | **[Slow clients](tests.md#slow-clients "50 clients read a result of 20 MB each, at 5 MB per second. A proxy that first reads the whole result into memory needs 1 GB here, whatever the size of its cache.")** | not cached: memory added | 33 MB | 🔻 997 MB | 218 MB | 🟢 11 MB |
 |  | to be cached: memory added | 121 MB | 🔻 1,200 MB | 🟢 92 MB | 113 MB |
 | **[Many statements](tests.md#many-statements "50,000 statements that differ in more than their values, for example in the number of elements of a list. Generated SQL looks like this. What a proxy remembers about each statement can add up to more than the cache.")** | memory added | 71 MB | 🟢 0.27 MB | 🟢 0.031 MB | 🔻 1,470 MB |
@@ -122,7 +123,7 @@ Two values of Pgpool-II are missing here as well, because a helper server of our
 **In short:** FunCache counts the memory of the whole process, so it stays near the limit, and it gives memory back. Pgpool-II reserves its cache at the start and never grows for results, but runs a process per connection: with our settings these take about 130 MB before the first query, and that is in its numbers. ReadySet
 needs much memory for statements that it has not seen before. ProxySQL with 1 GB is the known issue above.
 
-Two values need an explanation. Pgpool-II did not cache the results of 20 MB, which are larger than its `memqcache_maxcache` in this test. With more entries per MB (`memqcache_max_num_cache`), it holds more small results: 110,000 instead of 64,000 in 64 MB. There is no value yet for ReadySet with 5,000 connections, because our test database allowed too few; this is being repeated.
+Two values need an explanation. Pgpool-II did not cache the results of 20 MB, which are larger than its `memqcache_maxcache` in this test. With more entries per MB (`memqcache_max_num_cache`), it holds more small results: 110,000 instead of 64,000 in 64 MB.
 
 64 MB: three runs. 1 GB: two runs.
 
@@ -138,7 +139,8 @@ Differences between machines are larger than most of those in the tables, so com
 | **System** | Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic, glibc 2.43 |
 | **Kernel settings** | as installed: transparent huge pages `madvise`, swappiness 60, 496 MB of swap |
 | **Also running** | FoundationDB, not used by the tests, and a PostgreSQL 18.7 that answers what Pgpool-II and ReadySet ask the database about its tables and functions |
-| **When** | January 1, 2027, 08:36 to 12:08 UTC (memory) and 12:08 to 13:01 UTC (speed, under stress) |
+| **When** | January 1, 2027, 08:36 to 12:08 UTC (memory), 12:08 to 13:01 UTC (speed, under stress), and 13:11 to 13:35 UTC (five values that had to be repeated: Pgpool-II in *Not cached*, *Large results*, *Many expire together* and *Slow database*, ReadySet in *Connections*) |
+| **Exception** | Pgpool-II in *Many expire together* and *Slow database*: Linode `g6-dedicated-8` with 8 CPUs of the same model, 16 GB of memory, and the same Linux version |
 | **Network** | everything on the one machine, over TCP on the loopback interface, without TLS. So there is no network delay, and clients, proxy and database share the 8 CPUs |
 | **Database** | simulated by [cache-bench](https://github.com/Percona-Lab/cache-bench) in the same process as the clients; results are made in memory, and a query takes as long as the test says |
 | **Disk** | not used by the tests |
@@ -152,6 +154,6 @@ Cache of 64 MB, or 1 GB where it says so. What differs from the defaults, apart 
 | | |
 |---|---|
 | [FunCache](https://github.com/Percona-Lab/cache-bench/blob/main/targets/postgresql/funcache.toml) | no TLS |
-| [Pgpool-II](https://github.com/Percona-Lab/cache-bench/blob/main/targets/postgresql/pgpool.toml) | `backend_clustering_mode=raw`, 1,000 processes (6,000 for the test with 5,000 connections), started as needed, `max_pool=1`, `memqcache_auto_cache_invalidation=off`, as the other caches end results by time only; `memqcache_maxcache` and `memqcache_cache_block_size` of 1 MB; room for one result for each KB of cache |
+| [Pgpool-II](https://github.com/Percona-Lab/cache-bench/blob/main/targets/postgresql/pgpool.toml) | `backend_clustering_mode=raw`, 1,000 processes (6,000 for the test with 5,000 connections), started as needed, `max_pool=1`, `memqcache_auto_cache_invalidation=off`, as the other caches end results by time only; `memqcache_maxcache` and `memqcache_cache_block_size` of 1 MB; room for one result for each KB of cache. *Not cached*: `memory_cache_enabled=off`. *Large results*: `memqcache_maxcache=2000000`, `memqcache_cache_block_size=4194304` |
 | [ProxySQL](https://github.com/Percona-Lab/cache-bench/blob/main/targets/postgresql/proxysql.toml) | 8 threads, `query_cache_soft_ttl_pct=80`, `query_cache_stores_empty_result=true`, monitoring off, more connections allowed |
 | [ReadySet](https://github.com/Percona-Lab/cache-bench/blob/main/targets/postgresql/readyset-shallow.toml) | `--cache-mode shallow`, caches created by a hint |
