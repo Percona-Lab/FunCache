@@ -149,6 +149,20 @@ def test():
         wait(same, 5, "results are shared between the ports")
     say("results end when data changes, also those read from replicas, and both ports share them")
 
+    # A replica may be the server under test, but not the primary by another address.
+    a.write(f"create role mir login password '{PW}'", "grant pg_read_all_data to mir")
+    M = Proxy("mirror", a.address, f'[mirror]\naddress = "{b.address}"\nuser = "mir"\npassword = "{PW}"\n'); N = Proxy("mirror2", a.address, f'[mirror]\naddress = "localhost:{a.port}"\nuser = "mir"\npassword = "{PW}"\n')
+    look = lambda x: json.loads(urllib.request.urlopen(f"http://127.0.0.1:{x.admin}/v1/mirror", timeout=10).read())
+    with M.connect() as p:
+        wait(lambda: M.roles()[0] == 1, 5, "roles"); levels = ("read committed", "repeatable read", "serializable")
+        for l in levels:
+            with p.transaction(): p.execute(f"set transaction isolation level {l}"); eq(p.execute("select v, %s from inv", (l,)).fetchone()[1], l)
+        one(p, "select v from inv"); wait(lambda: look(M)["waiting_bytes"] == 0, 5, "mirrored"); v = look(M)
+        got = {x["text"]: (x["finished"], x["failed"]) for x in v["patterns"]}; eq(got.get("select v from inv"), (1, 0), str(v)); eq(got.get("select v, ? from inv"), (3, 1), str(v)); eq(v["transactions"]["failed"], 1, str(v))
+    with N.connect() as p: wait(lambda: N.roles()[0] == 1, 5, "roles"); wait(lambda: one(p, "select 1") and "database itself" in str(look(N)["servers"][0]["error"]), 5, "refused"); eq(look(N)["finished"], 0)
+    for x in (M, N): x.p.kill(); procs.remove(x.p)
+    say("queries are mirrored to a replica, but not to the primary by another name")
+
     # A result from a replica that is behind must not be used as if it were new.
     c.run("alter system set recovery_min_apply_delay = '2s'", "select pg_reload_conf()")
     with F.connect(True) as r, F.connect(True) as r2, F.connect() as p:

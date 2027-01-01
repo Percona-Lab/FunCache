@@ -115,7 +115,7 @@ Clients never wait for it; what it cannot take is dropped. No writes are sent, s
 - `BEGIN` and `COMMIT` are sent, too, so snapshots last as long as those of clients. Each open transaction needs a connection: raise `connections` if queries are dropped as `late`.
   `--transactions false` runs each query by itself, to compare.
 - `funcache mirror` lists errors with an example, and times next to those of the database. Results are not compared.
-- MySQL and MariaDB only.
+- PostgreSQL: a role with `pg_read_all_data`. Connections are per database. Queries in pipelines with `Flush` are not sent. A hot standby refuses `SERIALIZABLE`.
 
 ## Many connections
 

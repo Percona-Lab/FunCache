@@ -8,12 +8,12 @@
 //! snapshots live as long as those of the client.
 
 use crate::cache::{Cmd, Ctx};
-use crate::config::{self, MirrorQueries};
+use crate::config::{self, MirrorQueries, Protocol};
 use crate::mysql::backend::{Backend, Exec};
-use crate::mysql::mirror::{Link, same};
 use crate::sql::{Block, scan};
 use crate::stats::{Digest, add, inc, now_ms};
 use crate::topology::Server;
+use crate::{mysql, pgsql};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -26,6 +26,65 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
+
+/// A connection to the other server.
+enum Link {
+    My(mysql::mirror::Link),
+    Pg(pgsql::mirror::Link),
+}
+/// The same call for both.
+macro_rules! each {
+    ($l:expr, $x:ident => $e:expr) => {
+        match $l {
+            Link::My($x) => $e,
+            Link::Pg($x) => $e,
+        }
+    };
+}
+impl Link {
+    fn fits(&self, c: &Arc<Ctx>) -> bool {
+        each!(self, l => l.fits(c))
+    }
+    /// Can it be brought into this state?
+    fn convertible(&self, c: &Ctx) -> bool {
+        each!(self, l => l.convertible(c))
+    }
+    /// Not closed by the server.
+    fn alive(&self) -> bool {
+        each!(self, l => l.alive())
+    }
+    /// Which server this is.
+    async fn id(&mut self) -> Option<String> {
+        each!(self, l => l.id().await)
+    }
+    async fn begin(&mut self, j: &Job, snapshot: bool, level: Level, limit: Duration) -> Result<(Exec, String)> {
+        match self {
+            Link::My(l) => l.begin(&j.ctx, snapshot, level, limit).await,
+            Link::Pg(l) => l.begin(&j.ctx, level, limit).await,
+        }
+    }
+    async fn level(&mut self, level: &'static str) -> Result<()> {
+        match self {
+            // There it counts for the next transaction only.
+            Link::My(_) => Ok(()),
+            Link::Pg(l) => l.level(level).await,
+        }
+    }
+    async fn end(&mut self, rollback: bool) -> Result<(Exec, String)> {
+        each!(self, l => l.end(rollback).await)
+    }
+    async fn run(&mut self, j: &Job, cmd: &Cmd, limit: Duration, inside: bool) -> Result<(Exec, String)> {
+        match self {
+            Link::My(l) => l.run(&j.ctx, cmd, limit, inside).await,
+            Link::Pg(l) => l.run(&j.ctx, cmd, j.named, limit, inside).await,
+        }
+    }
+    fn refused(&mut self) -> Vec<(String, String)> {
+        each!(self, l => std::mem::take(&mut l.refused))
+    }
+}
+/// Isolation level, if the client has chosen one.
+pub type Level = Option<&'static str>;
 
 const MAX_PATTERNS: usize = 5_000;
 const IDLE: Duration = Duration::from_secs(60);
@@ -51,8 +110,10 @@ pub enum Skip {
     SessionState,
     /// 16 MB or more.
     TooLong,
+    /// PostgreSQL: sent together with others before the answers came, in a way that is only passed on.
+    Pipeline,
 }
-const SKIPS: [&str; 8] = [
+const SKIPS: [&str; 9] = [
     "locking_read",
     "select_into",
     "session_function",
@@ -61,6 +122,7 @@ const SKIPS: [&str; 8] = [
     "temporary_table",
     "session_state",
     "too_long",
+    "pipeline",
 ];
 impl Skip {
     pub fn of(b: Block) -> Option<Skip> {
@@ -96,12 +158,15 @@ pub struct Offer {
     pub ctx: Arc<Ctx>,
     pub digest: Arc<Digest>,
     pub cmd: Cmd,
+    /// Of a prepared statement that has a name. Others are prepared each time.
+    pub named: bool,
 }
 
 struct Job {
     ctx: Arc<Ctx>,
     digest: Arc<Digest>,
     what: What,
+    named: bool,
     since: Instant,
     /// What the database had done for this pattern before: time and queries.
     before: (u64, u64),
@@ -109,13 +174,18 @@ struct Job {
 }
 enum What {
     Query(Cmd),
-    Transaction { snapshot: bool, level: Option<&'static str>, steps: Steps },
+    Transaction { snapshot: bool, level: Level, steps: Option<Steps> },
 }
 
 /// What happens in a transaction, in this order.
 enum Step {
     Query(Job),
-    End { digest: Option<Arc<Digest>>, rollback: bool },
+    /// Changed at the start of the transaction.
+    Level(&'static str),
+    End {
+        digest: Option<Arc<Digest>>,
+        rollback: bool,
+    },
 }
 /// Counts what is not done.
 struct Steps(UnboundedReceiver<Step>, Arc<Mirror>);
@@ -136,8 +206,7 @@ pub struct Begin {
     /// Of the statement of the client. None: with autocommit = 0 there is none.
     pub digest: Option<Arc<Digest>>,
     pub snapshot: bool,
-    /// Isolation level, if the client has chosen one.
-    pub level: Option<&'static str>,
+    pub level: Level,
 }
 /// The open transaction of a client, there. Ends when it is dropped.
 pub struct Trx {
@@ -145,8 +214,18 @@ pub struct Trx {
     copies: Vec<UnboundedSender<Step>>,
     /// There was no room for so many of them.
     lost: u32,
+    pub level: Level,
     /// The statement that ends it now.
     pub end: Option<(Arc<Digest>, bool)>,
+}
+impl Trx {
+    /// The client has changed the isolation level after the start.
+    pub fn set_level(&mut self, l: &'static str) {
+        if self.level != Some(l) {
+            self.level = Some(l);
+            self.copies.iter().for_each(|c| _ = c.send(Step::Level(l)));
+        }
+    }
 }
 impl Drop for Trx {
     fn drop(&mut self) {
@@ -218,7 +297,8 @@ struct Numbers {
 }
 
 struct Failure {
-    code: u32,
+    /// A number, or the five characters of PostgreSQL.
+    code: Value,
     message: String,
     example: String,
     database: String,
@@ -247,6 +327,7 @@ struct Target {
 
 pub struct Mirror {
     cfg: config::Mirror,
+    postgresql: bool,
     group: String,
     backend: Backend,
     targets: Vec<Target>,
@@ -311,7 +392,7 @@ impl Mirror {
         }
         let backend =
             config::Backend { address: cfg.address.clone(), tls: cfg.tls, ca: cfg.ca.clone(), ..Default::default() };
-        let own = config::Config { backend, mirror: Default::default(), ..Default::default() };
+        let own = config::Config { protocol: all.protocol, backend, mirror: Default::default(), ..Default::default() };
         let backend = Backend::new(&own).context("mirror")?;
         let servers = backend.servers.servers.load_full();
         let targets = servers.iter().cloned();
@@ -328,6 +409,7 @@ impl Mirror {
         let (to, jobs) = unbounded_channel();
         let (events, news) = unbounded_channel();
         let m = Arc::new(Mirror {
+            postgresql: all.protocol == Protocol::Postgresql,
             group: all.cluster.clone(),
             backend,
             targets,
@@ -438,7 +520,8 @@ impl Mirror {
         for i in 0..n as usize {
             let Some(_room) = self.room(len) else { continue };
             let (ctx, digest) = (o.ctx.clone(), o.digest.clone());
-            let job = Job { ctx, digest, what: What::Query(cmd.clone()), since: Instant::now(), before, _room };
+            let (what, since) = (What::Query(cmd.clone()), Instant::now());
+            let job = Job { ctx, digest, what, named: o.named, since, before, _room };
             match trx {
                 None => _ = self.to.send(job),
                 Some(t) if t.copies[i].send(Step::Query(job)).is_err() => self.lose(Lost::Transaction),
@@ -449,7 +532,7 @@ impl Mirror {
 
     /// A client has started a transaction. The chosen part is a part of the transactions, each with all its queries.
     pub fn begin(self: &Arc<Self>, b: Begin) -> Trx {
-        let mut t = Trx { copies: vec![], lost: 0, end: None };
+        let mut t = Trx { copies: vec![], lost: 0, level: b.level, end: None };
         let digest = b.digest.unwrap_or_else(|| STARTS.clone());
         for _ in 0..self.copies() {
             let Some(_room) = self.room(0) else {
@@ -458,9 +541,10 @@ impl Mirror {
             };
             let (to, steps) = unbounded_channel();
             t.copies.push(to);
-            let what = What::Transaction { snapshot: b.snapshot, level: b.level, steps: Steps(steps, self.clone()) };
+            let what =
+                What::Transaction { snapshot: b.snapshot, level: b.level, steps: Some(Steps(steps, self.clone())) };
             let (ctx, digest, before) = (b.ctx.clone(), digest.clone(), so_far(&digest));
-            let _ = self.to.send(Job { ctx, digest, what, since: Instant::now(), before, _room });
+            let _ = self.to.send(Job { ctx, digest, what, named: false, since: Instant::now(), before, _room });
         }
         t
     }
@@ -498,15 +582,20 @@ impl Mirror {
         if let Some((code, message)) = error {
             p.failed += 1;
             let example = String::from_utf8_lossy(&a.example[..a.example.len().min(4096)]).into_owned();
+            let code = if self.postgresql && code > 0 { json!(pgsql::exchange::code(code)) } else { json!(code) };
             p.last = Some(Failure { code, message, example, database: a.db.into(), at: now_ms() });
         }
     }
 
     /// Connect, and make sure that it is another server.
-    async fn open(&self, server: usize, caps: u32) -> Result<Box<Link>> {
+    async fn open(&self, server: usize, c: &Ctx) -> Result<Box<Link>> {
         let t = &self.targets[server];
         let go = async {
-            let mut l = Link::open(&self.backend, &t.server, &self.cfg.user, &self.cfg.password, caps).await?;
+            let (b, user, pw) = (&self.backend, &self.cfg.user, &self.cfg.password);
+            let mut l = match self.postgresql {
+                false => Link::My(mysql::mirror::Link::open(b, &t.server, user, pw, c.caps).await?),
+                true => Link::Pg(pgsql::mirror::Link::open(b, &t.server, user, pw, &c.db).await?),
+            };
             let real = self.real.upgrade().and_then(|r| r.servers.now().primary.clone());
             let id = real.and_then(|p| p.seen.load().facts.as_ref().map(|f| f.id.clone())).filter(|i| !i.is_empty());
             if let Some(id) = id {
@@ -539,15 +628,19 @@ impl Mirror {
         let mut link = match link {
             Some(l) => Some(l),
             None => {
-                let l = self.open(server, job.ctx.caps).await;
+                let l = self.open(server, &job.ctx).await;
                 opened = Some(l.is_ok());
                 l.ok()
             }
         };
         if let Some(l) = &mut link {
-            let fine = match &mut job.what {
-                What::Query(_) => self.query(server, l, &job, false).await,
-                What::Transaction { snapshot, level, steps } => {
+            let trx = match &mut job.what {
+                What::Query(_) => None,
+                What::Transaction { snapshot, level, steps } => steps.take().map(|s| (*snapshot, *level, s)),
+            };
+            let fine = match trx {
+                None => self.query(server, l, &job, false).await,
+                Some((snapshot, level, mut steps)) => {
                     let (c, limit) = (&job.ctx, self.cfg.timeout.get());
                     let a = About {
                         server,
@@ -560,8 +653,8 @@ impl Mirror {
                     let t0 = Instant::now();
                     let [open, done, failed, time, longest] = &self.n.trx;
                     inc(open);
-                    let begun = self.timed(&a, l.begin(c, *snapshot, *level, limit)).await;
-                    let fine = begun == Ran::Well && self.follow(server, l, &c.db, steps).await;
+                    let begun = self.timed(&a, l.begin(&job, snapshot, level, limit)).await;
+                    let fine = begun == Ran::Well && self.follow(server, l, &c.db, &mut steps).await;
                     open.fetch_sub(1, Relaxed);
                     let us = t0.elapsed().as_micros() as u64;
                     inc(done);
@@ -572,7 +665,7 @@ impl Mirror {
                     fine
                 }
             };
-            for (sql, why) in l.refused.drain(..) {
+            for (sql, why) in l.refused() {
                 let mut all = self.refused.lock();
                 if all.len() < 100 {
                     all.insert(sql, why);
@@ -612,6 +705,13 @@ impl Mirror {
                     }
                     continue;
                 }
+                Some(Step::Level(level)) => {
+                    let r = tokio::time::timeout(self.cfg.timeout.get(), l.level(level)).await;
+                    if !matches!(r, Ok(Ok(()))) {
+                        return false;
+                    }
+                    continue;
+                }
                 Some(Step::End { digest, rollback }) => (digest, rollback),
                 None => (None, false),
             };
@@ -627,7 +727,7 @@ impl Mirror {
         let What::Query(cmd) = &j.what else { return true };
         let (Cmd::Query(sql) | Cmd::Stmt { sql, .. }) = cmd;
         let a = About { server, digest: &j.digest, before: j.before, example: sql, db: &j.ctx.db, query: true };
-        self.timed(&a, l.run(&j.ctx, cmd, self.cfg.timeout.get(), inside)).await != Ran::Lost
+        self.timed(&a, l.run(j, cmd, self.cfg.timeout.get(), inside)).await != Ran::Lost
     }
 
     async fn timed(&self, a: &About<'_>, f: impl Future<Output = Result<(Exec, String)>>) -> Ran {
@@ -638,7 +738,11 @@ impl Mirror {
         let waited = t0.elapsed().as_micros() as u64;
         let (us, error, ran) = match r {
             Err(_) => (waited, Some((0, "no answer within mirror.timeout".into())), Ran::Lost),
-            Ok(Err(e)) => (waited, Some((2013, format!("{e:#}"))), Ran::Lost),
+            Ok(Err(e)) => (
+                waited,
+                Some((if self.postgresql { pgsql::exchange::number("08006") } else { 2013 }, format!("{e:#}"))),
+                Ran::Lost,
+            ),
             Ok(Ok((x, message))) => match x.error {
                 Some(e) => (x.us, Some((e, message)), Ran::WithError),
                 None => (x.us, None, Ran::Well),
@@ -864,7 +968,8 @@ impl Dispatcher {
                 self.start(s, Some(i.link), j);
                 return None;
             }
-            let other = self.idle.iter().position(|i| i.server == s);
+            let other = self.idle.iter().position(|i| i.server == s && i.link.convertible(&j.ctx));
+            let other = other.or_else(|| self.idle.iter().position(|i| i.server == s));
             let all: usize = self.places.iter().map(|p| p.open).sum();
             let room = self.places[s].open < share && all < self.m.cfg.connections;
             if room && self.places[s].answers() {
@@ -994,7 +1099,8 @@ impl Mirror {
 
 /// Can a connection in the state of `a` run queries of `b` as they are?
 pub fn fits(a: &Arc<Ctx>, b: &Arc<Ctx>) -> bool {
-    Arc::ptr_eq(a, b) || same(a, b)
+    // Users do not matter: all queries run as the user of the mirror.
+    Arc::ptr_eq(a, b) || (a.charset, a.caps, &a.db, &a.set_log) == (b.charset, b.caps, &b.db, &b.set_log)
 }
 
 #[cfg(test)]

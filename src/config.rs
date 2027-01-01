@@ -802,7 +802,6 @@ impl Config {
         );
         let m = &self.mirror;
         if !m.address.0.is_empty() {
-            ensure!(self.protocol == Protocol::Mysql, "mirror: only for MySQL and MariaDB so far");
             ensure!(!m.user.is_empty(), "mirror.user: an account that may read there");
             let twice = m.address.0.iter().find(|a| self.backend.address.0.contains(a));
             ensure!(twice.is_none(), "mirror.address: {} is the database itself", twice.unwrap());
@@ -875,7 +874,7 @@ mod tests {
         let mirror = "[mirror]\naddress = \"x:3306\"\n";
         assert!(ok(&format!("{mirror}user = \"m\"")).is_ok());
         assert!(ok(mirror).unwrap_err().contains("mirror.user"));
-        assert!(ok(&format!("{pg}{mirror}user = \"m\"")).unwrap_err().contains("so far"));
+        assert!(ok(&format!("{pg}{mirror}user = \"m\"")).is_ok());
         assert!(ok("[mirror]\naddress = \"127.0.0.1:3306\"\nuser = \"m\"").unwrap_err().contains("database itself"));
         assert!(ok(&format!("{two}[mirror]\naddress = \"z:1\"\nuser = \"m\"")).unwrap_err().contains("in each group"));
         assert!(ok(&format!("{pg}quota.request_units = 5")).is_ok());

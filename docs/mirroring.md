@@ -1,7 +1,7 @@
 # Testing another server with real load: mirroring
 
-FunCache can run the SELECTs of your clients on a second server as well: another version of MySQL, a new configuration, other hardware, or a compatible database
-such as [FunDB](https://github.com/Percona-Lab/FunDB). Both sides can be any database that FunCache works with over the MySQL protocol. That server gets the real queries, at the same time and on many connections, as no replay of a log
+FunCache can run the SELECTs of your clients on a second server as well: another version of MySQL or PostgreSQL, a new configuration, other hardware, or a compatible database
+such as [FunDB](https://github.com/Percona-Lab/FunDB). Both sides speak the same protocol, that of MySQL or that of PostgreSQL. That server gets the real queries, at the same time and on many connections, as no replay of a log
 that runs one query after the other can do it.
 
 - **It is off** unless you configure a server for it.
@@ -17,6 +17,13 @@ On the other server, an account that may only read:
 ```sql
 CREATE USER mirror@'10.0.0.%' IDENTIFIED BY '...';
 GRANT SELECT, SHOW VIEW ON shop.* TO mirror@'10.0.0.%';
+```
+
+With PostgreSQL, whose `pg_hba.conf` must also let it in to each database that clients use:
+
+```sql
+CREATE ROLE mirror LOGIN PASSWORD '...';
+GRANT pg_read_all_data TO mirror;     -- before version 14: USAGE on the schemas and SELECT on the tables
 ```
 
 In the configuration of the proxy, or in `[group.mirror]` for one of several server groups:
@@ -110,11 +117,25 @@ same time, and ends when that of the client ends: with `COMMIT` or `ROLLBACK`, w
 - `funcache mirror` shows `START TRANSACTION` and `COMMIT` as patterns with their times and errors, and how long transactions were open. To see what the snapshots cost, compare with `funcache mirror --transactions false`:
   then the same queries run each by itself.
 
-So far this works for MySQL and MariaDB, not for PostgreSQL.
+## PostgreSQL
+
+It works the same way, with these differences:
+
+- PostgreSQL connections belong to one database, so there are separate ones for each database that clients use. They share the limit `connections`.
+- Settings of the session go along: those of the connection (`options`), `SET`, and `search_path`, also when it is a default of the client's role.
+- Sessions are read-only there (`default_transaction_read_only`). A function in a SELECT that writes fails with error 25006, which `funcache mirror` shows.
+- `BEGIN` with its isolation level, `SET TRANSACTION ISOLATION LEVEL`, `COMMIT AND CHAIN` and `SET LOCAL` have the same effect there. So do drivers that send `BEGIN` together with the first query, such as that of Java. Savepoints are not sent.
+- An error ends a transaction in PostgreSQL. If a query fails only there, a new transaction starts there, so that the other queries still run, with a new snapshot.
+- If the other server is a hot standby, it refuses `SERIALIZABLE`. Such a transaction fails there at its first query, which `funcache mirror` shows.
+- Results that a client reads in parts (fetch size) are read at once. Cursors made with `DECLARE` are not sent.
+- Several statements in one message are not sent, and neither are queries sent in pipelines with `Flush`; `funcache mirror` counts the latter.
+- A query that fails for the client is sent all the same, but not those that follow in its failed transaction.
+- With a [monitoring account](postgresql.md), FunCache refuses to mirror to the database itself also by another address.
+- Tested from PostgreSQL to PostgreSQL, 14 and 18, with the same version on both sides, and to a hot standby.
 
 ## What it costs
 
-Measured with answers from local memory, where every microsecond shows, on one machine with 3 CPUs for the proxy and 8 clients:
+Measured with MySQL and answers from local memory, where every microsecond shows, on one machine with 3 CPUs for the proxy and 8 clients:
 
 | | average at 10,000 queries/s | most queries/s |
 |---|---|---|
@@ -125,3 +146,14 @@ Measured with answers from local memory, where every microsecond shows, on one m
 
 The last line is the CPU time for running the queries there, which takes more than an answer from memory. It is spent in threads with the scheduling class `SCHED_IDLE`, which yield as soon as a client needs the CPU. If the CPUs of the proxy are busy,
 fewer queries are mirrored, and more are dropped. The queue takes at most `max_memory`; a connection takes some memory in addition. A query waits up to 1 millisecond before it is sent.
+
+With PostgreSQL 18, 8 clients of `pgbench -S -M prepared` and nothing answered from the cache (8 CPUs for the load, the proxy and both servers together; means of two runs of 4 seconds):
+
+| | average at 5,000 queries/s | most queries/s |
+|---|---|---|
+| not configured | 0.29 ms | 27,100 |
+| configured, but off | 0.28 ms | 27,500 |
+| on, but the other server is away | 0.29 ms | 26,100 |
+| on, every query also runs there | 0.32 ms | 19,500 |
+
+In the last line, the second server takes its CPU time from the same 8 CPUs. On a machine of its own, it does not.

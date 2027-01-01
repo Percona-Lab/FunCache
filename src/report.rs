@@ -1336,6 +1336,7 @@ pub fn mirror_text(v: &Value) -> String {
         "temporary_table" => "of temporary tables",
         "session_state" => "of sessions in a state that cannot be repeated",
         "too_long" => "of 16 MB or more",
+        "pipeline" => "in pipelines that FunCache only passes on",
         _ => "that were not understood",
     });
     for (head, l) in [("Dropped", dropped), ("Not mirrored on purpose", skipped)] {
@@ -1374,7 +1375,11 @@ pub fn mirror_text(v: &Value) -> String {
     }
     for r in bad.iter().take(20) {
         let e = &r["last_error"];
-        let code = if i(&e["code"]) > 0 { format!("error {}", i(&e["code"])) } else { "no answer".into() };
+        let code = match e["code"].as_str() {
+            Some(c) => format!("error {c}"),
+            None if i(&e["code"]) > 0 => format!("error {}", i(&e["code"])),
+            None => "no answer".into(),
+        };
         let _ = writeln!(o, "  {}  {code}: {}", s(&r["id"]), e["message"].as_str().unwrap_or(""));
         if let Some(q) = e["example"].as_str() {
             let db = e["database"].as_str().filter(|d| !d.is_empty()).map(|d| format!("USE {d}; ")).unwrap_or_default();

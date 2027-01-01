@@ -8,18 +8,19 @@ use super::exchange::{self, Run, Seen, ask, exchange, messages, number, rerun, s
 use super::login::{self, DENIED, Wish};
 use super::names::{ANYTHING, Functions, Names, READS, VOLATILE, last_part, path};
 use super::pump::{Event, Pump};
-use super::sql::{self, Fx};
+use super::sql::{self, Bound, Fx};
 use super::wire::{Grabbed, MAX_REQUEST, Startup, build, error, fatal, message, parse_error};
 use crate::app::{App, Handle, Msg, Open};
 use crate::cache::{Cmd, Ctx, Entry, exact};
 use crate::limiter::Work;
+use crate::mirror::Skip;
 use crate::mysql::backend::{Exec, ServerInfo, Want};
 use crate::mysql::session::Port;
 use crate::mysql::wire::Conn;
 use crate::net::{Peer, Sock};
 use crate::policy::{InTransaction, No};
 use crate::query::{self, Core, Fault, Member, Placed, Protocol, enter_database, first16};
-use crate::sql::{Directive, Kind, Scan, session_directive, session_value};
+use crate::sql::{Block, Directive, Kind, Scan, session_directive, session_value};
 use crate::stats::{Client, Digest, Doing, add, inc, now_ms};
 use crate::tenants::Refused;
 use crate::topology::{Opened, Server};
@@ -48,6 +49,7 @@ struct Stmt {
     directive: Option<Directive>,
     canon: [u8; 32],
     fx: Vec<Fx>,
+    bound: Option<Bound>,
     /// The server has it. Not if the first answer came from the cache.
     sent: bool,
 }
@@ -104,6 +106,8 @@ struct Session {
     about: Option<Arc<Ctx>>,
     /// The current request prepares this statement.
     prepares: Option<Bytes>,
+    /// It is about a prepared statement with a name.
+    named: bool,
     /// What the current query needs is not known.
     unfit: bool,
     /// Between two requests.
@@ -291,6 +295,7 @@ async fn begin(
             leftover: false,
             about: None,
             prepares: None,
+            named: false,
             unfit: false,
             calm: true,
             jobs,
@@ -374,9 +379,13 @@ fn cstr(b: &Bytes) -> Option<(Bytes, Bytes)> {
 }
 
 /// One statement of a request.
+#[derive(Default)]
 struct Item {
     digest: Option<Arc<Digest>>,
     fx: Vec<Fx>,
+    bound: Option<Bound>,
+    /// A query for the mirror, and whether its statement has a name.
+    copy: Option<(Cmd, bool)>,
 }
 
 impl Session {
@@ -603,7 +612,9 @@ impl Session {
         let known = self.q.app.changes.writes;
         let reads = ruled && d.shape.block.is_none() && self.may_cache();
         let writes = known && d.shape.kind != Kind::Select && self.state != b'E';
-        if needs && self.path().is_none() && (reads || writes) {
+        // The same tables have to be found there.
+        let mirrored = self.state != b'E' && d.shape.kind == Kind::Select && self.mirrors();
+        if needs && self.path().is_none() && (reads || writes || mirrored) {
             let q = "select pg_catalog.current_setting('search_path'), current_user";
             if let Ok(r) = ask(&mut self.back, q).await? {
                 let v = |i: usize| r.first().and_then(|r| r[i].clone()).unwrap_or_default();
@@ -697,7 +708,7 @@ impl Session {
     async fn simple(&mut self, f: Bytes) -> Result<bool> {
         let q = f.slice(5..f.len().max(6) - 1);
         let (sc, d) = self.scan(&q);
-        self.prepares = None;
+        (self.prepares, self.named) = (None, false);
         // Also if the answer comes from the cache.
         self.leftover |= self.stmts.remove(&b""[..]).is_some_and(|s| s.sent);
         self.learn(&d, sc.directive).await?;
@@ -709,7 +720,11 @@ impl Session {
             return Ok(true);
         }
         let begins = sql::begins(&q, &sc);
-        let mut items: Vec<Item> = sql::effects(&q, &sc).into_iter().map(|fx| Item { digest: None, fx }).collect();
+        let item = |(fx, bound)| Item { fx, bound, ..Default::default() };
+        let mut items: Vec<Item> = sql::effects(&q, &sc).into_iter().zip(sql::bounds(&q, &sc)).map(item).collect();
+        if let [i] = &mut items[..] {
+            i.copy = self.copy(&d, || (Cmd::Query(q.clone()), false));
+        }
         if let Some(i) = items.last_mut() {
             self.called(&d, &mut i.fx);
             i.digest = Some(d);
@@ -729,6 +744,7 @@ impl Session {
             sql: exact(&q),
             types: exact(&types),
             fx: sql::effects(&q, &sc).concat(),
+            bound: sql::bounds(&q, &sc).pop().flatten(),
             digest,
             directive: sc.directive,
             canon: *h.finalize().as_bytes(),
@@ -844,6 +860,7 @@ impl Session {
         // In a transaction, a portal that was not read to the end stays open.
         one &= max_rows == [0; 4] || self.state == b'I';
         self.prepares = new.first().map(|n| n.0.clone());
+        self.named = !name.is_empty();
 
         // Whatever is executed has to be understood.
         let find = |n: &Bytes, i: Option<usize>| i.map_or_else(|| self.stmts.get(n), |i| Some(&new[i].1));
@@ -878,13 +895,18 @@ impl Session {
         for (n, i, tail) in &runs {
             let s = i.map_or_else(|| self.stmts.get(n), |i| Some(&new[i].1));
             let Some(s) = s else {
-                items.push(Item { digest: None, fx: vec![] });
+                items.push(Item::default());
                 continue;
             };
-            let (d, mut fx) = (s.digest.clone(), s.fx.clone());
+            let (d, mut fx, bound) = (s.digest.clone(), s.fx.clone(), s.bound);
+            let copy = self.copy(&d, || {
+                // All rows, also if the client reads them in parts.
+                let run = Run { types: s.types.clone(), shape: b"BDE".to_vec(), bind: tail.clone(), max_rows: [0; 4] };
+                (Cmd::Stmt { sql: s.sql.clone(), exec: run.encode() }, !n.is_empty())
+            });
             with_parameters(&mut fx, tail);
             self.called(&d, &mut fx);
-            items.push(Item { digest: Some(d), fx });
+            items.push(Item { digest: Some(d), fx, bound, copy });
         }
         used.retain(|n| !new.iter().any(|x| x.0 == *n));
         self.resend(&used).await?;
@@ -916,7 +938,7 @@ impl Session {
     }
 
     /// Anything that is not cached because of what it is. false = the session has ended.
-    async fn general(&mut self, f: Bytes, items: Vec<Item>, new: Vec<(Bytes, Stmt)>, begins: bool) -> Result<bool> {
+    async fn general(&mut self, f: Bytes, mut items: Vec<Item>, new: Vec<(Bytes, Stmt)>, begins: bool) -> Result<bool> {
         let last = items.iter().rev().find_map(|i| i.digest.clone());
         for d in items.iter().filter_map(|i| i.digest.as_ref()) {
             let why = d.shape.block.map_or(No::Nondeterministic, No::Block);
@@ -967,6 +989,9 @@ impl Session {
         } else {
             self.q.charge(Work::Pass, x.bytes);
         }
+        if self.mirrors() {
+            self.mirror(&mut items[..], seen.completed);
+        }
         let fx: Vec<_> = items.into_iter().map(|i| i.fx).collect();
         if seen.copy {
             return self.pump(1, fx).await;
@@ -976,6 +1001,55 @@ impl Session {
         self.apply(fx, Some(done), x.error.is_some(), before);
         self.q.written();
         Ok(true)
+    }
+
+    fn mirrors(&self) -> bool {
+        self.q.app.mirror.as_ref().is_some_and(|m| m.on())
+    }
+    /// What the mirror needs to run this, if it is a query.
+    fn copy(&self, d: &Digest, cmd: impl FnOnce() -> (Cmd, bool)) -> Option<(Cmd, bool)> {
+        (self.mirrors() && d.shape.kind == Kind::Select && d.shape.block != Some(Block::MultiStatement)).then(cmd)
+    }
+    /// These statements have run, the first `done` of them without an error. Before `after`, which ends the transaction.
+    fn mirror(&mut self, items: &mut [Item], done: usize) {
+        for i in items.iter_mut().take(done) {
+            if let (Some((cmd, named)), Some(d)) = (i.copy.take(), &i.digest) {
+                self.named = named;
+                query::mirror(self, true, d, &cmd, true);
+            }
+            let Some(b) = i.bound else { continue };
+            // The text of several statements is not that of this one.
+            let own = i.digest.clone().filter(|d| d.shape.block != Some(Block::MultiStatement));
+            let (rollback, chain) = match b {
+                Bound::Begin(l) => {
+                    // Inside of a transaction, it does nothing.
+                    if self.q.mirrored.is_none() {
+                        self.q.levels[0] = l;
+                        let ctx = self.about();
+                        self.q.mirrored = self.q.start_there(ctx, own, false);
+                    }
+                    continue;
+                }
+                Bound::Level(l) => {
+                    self.q.mirrored.iter_mut().for_each(|t| t.set_level(l));
+                    continue;
+                }
+                Bound::Session(l) => {
+                    self.q.levels[1] = l;
+                    continue;
+                }
+                Bound::Commit { chain } => (false, chain),
+                Bound::Rollback { chain } => (true, chain),
+            };
+            let Some(mut t) = self.q.mirrored.take() else { continue };
+            t.end = own.map(|d| (d, rollback));
+            self.q.levels[0] = t.level.filter(|_| chain);
+            drop(t);
+            if chain {
+                let ctx = self.about();
+                self.q.mirrored = self.q.start_there(ctx, None, false);
+            }
+        }
     }
 
     /// Follow the session after a response.
@@ -1038,6 +1112,10 @@ impl Session {
         let parameters = told.iter().filter_map(|g| parameter(&g.text)).collect();
         let mut fx = first;
         fx.extend(self.noted(sent));
+        if fx.iter().flatten().any(|x| matches!(x, Fx::Commit | Fx::Rollback)) {
+            // If another one is open now, it starts there with its next query.
+            self.q.mirrored = None;
+        }
         self.after(Seen { state, parameters, ..Default::default() });
         self.apply(fx, None, failed, before);
         self.q.written();
@@ -1077,6 +1155,11 @@ impl Session {
         out
     }
 
+    fn passed(&self, d: &Digest) {
+        if let Some(m) = self.q.app.mirror.as_ref().filter(|m| m.on() && d.shape.kind == Kind::Select) {
+            m.skip(Skip::Pipeline);
+        }
+    }
     /// Requests that have passed: remember the statements, and return what they did.
     fn noted(&mut self, sent: Vec<Grabbed>) -> Vec<Vec<Fx>> {
         let mut portals: HashMap<Bytes, (Bytes, Bytes)> = HashMap::new();
@@ -1088,6 +1171,7 @@ impl Session {
                     let q = g.text.slice(..g.text.len().saturating_sub(!g.cut as usize));
                     let (sc, d) = self.scan(&q);
                     let mut fx = sql::effects(&q, &sc);
+                    self.passed(&d);
                     let mut more = vec![];
                     self.called(&d, &mut more);
                     if g.cut {
@@ -1121,6 +1205,7 @@ impl Session {
                     };
                     let (d, mut fx) = (s.digest.clone(), s.fx.clone());
                     with_parameters(&mut fx, tail);
+                    self.passed(&d);
                     self.called(&d, &mut fx);
                     out.push(fx);
                 }
@@ -1296,6 +1381,12 @@ impl Protocol for Session {
     fn fit(&self) -> bool {
         !self.unfit && !self.reported.get("client_encoding").is_some_and(|e| unsafe_encoding(e))
     }
+    fn repeatable(&self) -> bool {
+        !self.reported.get("client_encoding").is_some_and(|e| unsafe_encoding(e))
+    }
+    fn named(&self) -> bool {
+        self.named
+    }
     fn whole(_: &Bytes) -> bool {
         true
     }
@@ -1308,6 +1399,7 @@ impl Protocol for Session {
             // As the server says it is now. It says that before the client has set anything, too.
             let said = ["client_encoding", "DateStyle", "IntervalStyle", "TimeZone"];
             let said = said.iter().filter_map(|k| Some(set(k, self.reported.get(*k)?)));
+            let strings = (!self.conforming()).then(|| set("standard_conforming_strings", "off"));
             let path = self.path().filter(|p| !p.is_empty()).map(|p| set("search_path", &all(p)));
             self.q.app.ctxs.get(Ctx {
                 id: self.q.ctx,
@@ -1315,7 +1407,7 @@ impl Protocol for Session {
                 db: self.q.db.clone(),
                 charset: 0,
                 caps: 0,
-                set_log: first.chain(log).chain(said).chain(path).collect(),
+                set_log: first.chain(log).chain(said).chain(strings).chain(path).collect(),
                 replayable: self.initial.is_some() && !self.log.iter().any(|s| s.chained),
                 stats: self.q.app.reg.stripes.clone(),
                 tenant: self.q.seat.0.clone(),

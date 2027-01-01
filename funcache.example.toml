@@ -224,7 +224,7 @@ leave_time = "10s"
 [mirror]
 # One server, or a list of the nodes of a cluster, which share the queries evenly. Without it, nothing is mirrored.
 # address = ["test-db1:3306", "test-db2:3306"]
-# An account that may only read.
+# An account that may only read. With PostgreSQL, a role with pg_read_all_data.
 # user = "mirror"
 # password = "..."
 # As in [backend].

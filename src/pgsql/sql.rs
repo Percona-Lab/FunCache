@@ -1,5 +1,6 @@
 //! The SQL of PostgreSQL, as far as the proxy has to understand it. See `crate::sql`.
 
+use crate::mirror::Level;
 use crate::sql::{Block, Kind, Scan, SetVar, Shape, T, Tok, ctes, find, kw_call, lower, num, parse_directive, word_eq};
 
 fn word_start(c: u8) -> bool {
@@ -627,6 +628,62 @@ fn effect(sql: &[u8], toks: &[Tok]) -> Vec<Fx> {
     }
 }
 
+/// What a statement does to the transaction, for the mirror.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bound {
+    /// With an isolation level, if it names one.
+    Begin(Level),
+    /// `chain`: and start the next one.
+    Commit {
+        chain: bool,
+    },
+    Rollback {
+        chain: bool,
+    },
+    /// The level of the current transaction.
+    Level(&'static str),
+    /// Of all later ones of the session. None = back to the default.
+    Session(Level),
+}
+
+/// One for each statement, as `effects`.
+pub fn bounds(sql: &[u8], sc: &Scan) -> Vec<Option<Bound>> {
+    sc.toks.split(|t| t.t == T::P(b';')).filter(|p| !p.is_empty()).map(|p| bound(sql, p)).collect()
+}
+fn bound(sql: &[u8], toks: &[Tok]) -> Option<Bound> {
+    let w = |i: usize| toks.get(i).map(|t| lower(sql, t)).unwrap_or_default();
+    let at = |x: &str| toks.iter().position(|t| word_eq(sql, t, x));
+    let level = |text: &str| -> Level {
+        ["SERIALIZABLE", "REPEATABLE READ", "READ COMMITTED", "READ UNCOMMITTED"]
+            .into_iter()
+            .find(|l| text.eq_ignore_ascii_case(l))
+    };
+    let named = || at("level").and_then(|i| level(&w(i + 1)).or_else(|| level(&format!("{} {}", w(i + 1), w(i + 2)))));
+    let chain = || at("chain").is_some_and(|i| w(i - 1) != "no");
+    Some(match w(0).as_str() {
+        "begin" | "start" => Bound::Begin(named()),
+        "commit" | "rollback" if w(1) == "prepared" => return None,
+        "commit" | "end" => Bound::Commit { chain: chain() },
+        "rollback" if at("to").is_some() => return None,
+        "rollback" | "abort" => Bound::Rollback { chain: chain() },
+        "set" if w(1) == "transaction" => Bound::Level(named()?),
+        "set" if w(2) == "characteristics" => Bound::Session(Some(named()?)),
+        "set" => {
+            let i = if ["session", "local"].contains(&w(1).as_str()) { 2 } else { 1 };
+            let value = toks.get(i + 2..)?;
+            let text = value.iter().map(|t| lower(sql, t)).collect::<Vec<_>>().join(" ");
+            let l = level(text.trim_matches('\''));
+            match w(i).as_str() {
+                "default_transaction_isolation" if w(1) != "local" => Bound::Session(l),
+                "transaction_isolation" => Bound::Level(l?),
+                _ => return None,
+            }
+        }
+        "reset" if ["all", "default_transaction_isolation"].contains(&w(1).as_str()) => Bound::Session(None),
+        _ => return None,
+    })
+}
+
 pub fn last_part(n: &str) -> String {
     n.rsplit('.').next().unwrap_or(n).to_string()
 }
@@ -737,6 +794,42 @@ mod tests {
         let q = b"select 1 -- sqlcache: ttl=5s\n+ 1 /* sqlcache: prefetch */";
         assert_eq!(scan(q, false).directive.unwrap().prefetch, Some(true));
         assert_eq!(scan(b"/* sqlcache: ttl=5s */ select 1", false).directive.unwrap().ttl_ms, Some(5000));
+    }
+
+    #[test]
+    fn transactions() {
+        let b = |q: &str| bounds(q.as_bytes(), &scan(q.as_bytes(), false));
+        let one = |q: &str| b(q).pop().unwrap();
+        const S: Level = Some("SERIALIZABLE");
+        for (q, want) in [
+            ("BEGIN", Bound::Begin(None)),
+            ("begin isolation level repeatable read, read only;", Bound::Begin(Some("REPEATABLE READ"))),
+            ("start transaction read only isolation level serializable", Bound::Begin(S)),
+            ("end", Bound::Commit { chain: false }),
+            ("commit and chain", Bound::Commit { chain: true }),
+            ("rollback work and no chain", Bound::Rollback { chain: false }),
+            ("abort", Bound::Rollback { chain: false }),
+            ("set transaction isolation level read committed", Bound::Level("READ COMMITTED")),
+            ("set local transaction_isolation = 'serializable'", Bound::Level("SERIALIZABLE")),
+            ("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE", Bound::Session(S)),
+            ("set default_transaction_isolation to 'repeatable read'", Bound::Session(Some("REPEATABLE READ"))),
+            ("set default_transaction_isolation to default", Bound::Session(None)),
+            ("reset all", Bound::Session(None)),
+        ] {
+            assert_eq!(one(q), Some(want), "{q}");
+        }
+        for q in [
+            "select 1",
+            "rollback to savepoint a",
+            "commit prepared 'x'",
+            "set work_mem = '4MB'",
+            "set transaction read only",
+            "set",
+            "set x",
+        ] {
+            assert_eq!(one(q), None, "{q}");
+        }
+        assert_eq!(b("begin; select 1; commit").iter().filter(|b| b.is_some()).count(), 2);
     }
 
     #[test]

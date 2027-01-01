@@ -38,6 +38,14 @@ pub trait Protocol {
     fn q(&mut self) -> &mut Core;
     /// Can the text of queries be understood, with the character set of the session?
     fn fit(&self) -> bool;
+    /// Can the query be repeated in another session, whatever its result is?
+    fn repeatable(&self) -> bool {
+        self.fit()
+    }
+    /// PostgreSQL: does the current query belong to a prepared statement with a name?
+    fn named(&self) -> bool {
+        false
+    }
     /// Is this all of the query? Very large ones come in parts.
     fn whole(frame: &Bytes) -> bool;
     /// What it takes to run queries of this session again.
@@ -443,7 +451,11 @@ impl Core {
     /// The client starts a transaction.
     pub fn start_there(&mut self, ctx: Arc<Ctx>, digest: Option<Arc<Digest>>, snapshot: bool) -> Option<Trx> {
         let level = self.levels[0].take().or(self.levels[1]);
-        let m = self.app.mirror.as_ref().filter(|m| m.on() && m.transactions() && ctx.replayable && !self.opaque)?;
+        let m = self
+            .app
+            .mirror
+            .as_ref()
+            .filter(|m| m.on() && m.transactions() && ctx.replayable && (!self.opaque || self.names.is_some()))?;
         Some(m.begin(Begin { ctx, digest, snapshot, level }))
     }
 
@@ -624,7 +636,7 @@ pub async fn select<P: Protocol>(
     q.note = run.is_some().then(|| Note { since: Instant::now(), why: "", us: 0, db_us: 0, bytes: 0 });
     q.wait_for_units(d).await;
     if q.app.mirror.as_ref().is_some_and(|m| m.on()) {
-        mirror(s, f, d, &cmd, fit);
+        mirror(s, P::whole(f), d, &cmd, false);
     }
     let since = Instant::now();
     let r = if ok.is_err() || !P::whole(f) {
@@ -649,14 +661,19 @@ pub async fn select<P: Protocol>(
     r
 }
 
-/// Give the query to the mirror, now or when it turns out that it runs on the database.
-fn mirror<P: Protocol>(s: &mut P, f: &Bytes, d: &Arc<Digest>, cmd: &Cmd, fit: bool) {
+/// Give the query to the mirror, now or when it turns out that it runs on the database. `ran`: it has done that.
+pub fn mirror<P: Protocol>(s: &mut P, whole: bool, d: &Arc<Digest>, cmd: &Cmd, ran: bool) {
+    let (fit, named) = (s.repeatable(), s.named());
     let q = s.q();
+    // PostgreSQL: the transaction has failed, and nothing runs until it ends.
+    let failed = q.names.is_some() && q.locked;
+    // There, whoever calls a function in PL/pgSQL once would be left out from then on. The results do not matter here.
+    let opaque = q.names.is_none() && q.opaque;
     let Some(m) = q.app.mirror.clone() else { return };
     let skip = match d.shape.block.and_then(Skip::of) {
         Some(why) => Some(why),
-        None if !P::whole(f) => Some(Skip::TooLong),
-        None if !fit || q.opaque => Some(Skip::SessionState),
+        None if !whole => Some(Skip::TooLong),
+        None if !fit || opaque || failed => Some(Skip::SessionState),
         None if q.uses_temp(d) => Some(Skip::TemporaryTable),
         None => None,
     };
@@ -667,8 +684,8 @@ fn mirror<P: Protocol>(s: &mut P, f: &Bytes, d: &Arc<Digest>, cmd: &Cmd, fit: bo
     if !ctx.replayable {
         return m.skip(Skip::SessionState);
     }
-    let o = Offer { ctx, digest: d.clone(), cmd: cmd.clone() };
-    if m.only_misses() { s.q().offer = Some(o) } else { s.q().give(o) }
+    let o = Offer { ctx, digest: d.clone(), cmd: cmd.clone(), named };
+    if m.only_misses() && !ran { s.q().offer = Some(o) } else { s.q().give(o) }
 }
 
 /// Before a query runs on the database: wait until the limits of the user and the group allow it.

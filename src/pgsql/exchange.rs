@@ -39,6 +39,8 @@ pub struct Seen {
     pub parameters: Vec<(String, String)>,
     /// The server waits for data, or both sides send some: what follows has to be passed on in both directions.
     pub copy: bool,
+    /// Of the first error.
+    pub message: String,
 }
 
 /// Follows a response until ReadyForQuery.
@@ -92,7 +94,10 @@ impl Follow {
             b'1' => self.seen.parsed += 1,
             // CommandComplete, EmptyQueryResponse, PortalSuspended
             b'C' | b'I' | b's' => self.seen.completed += 1,
-            b'E' => self.error = self.error.or(Some(number(&field(&self.text, b'C')))),
+            b'E' if self.error.is_none() => {
+                self.error = Some(number(&field(&self.text, b'C')));
+                self.seen.message = field(&self.text, b'M');
+            }
             b'S' => {
                 let mut w = self.text.split(|b| *b == 0).map(|w| String::from_utf8_lossy(w).into_owned());
                 if let (Some(k), Some(v)) = (w.next(), w.next()) {
@@ -351,7 +356,7 @@ impl Run {
         }
         b.freeze()
     }
-    fn decode(b: &Bytes) -> Option<Self> {
+    pub fn decode(b: &Bytes) -> Option<Self> {
         let mut at = 0;
         let mut next = || {
             let n = u32::from_be_bytes(b.get(at..at + 4)?.try_into().unwrap()) as usize;
@@ -393,6 +398,31 @@ pub async fn rerun(c: &mut Conn, cmd: &Cmd, max: usize) -> Result<Exec> {
         exchange(c, None, &b, Want::default()).await?;
     }
     Ok(x)
+}
+
+/// Run a statement with this name, which is prepared first if its text is given.
+pub fn execute(r: &Run, name: &[u8], sql: Option<&Bytes>) -> BytesMut {
+    let mut b = BytesMut::with_capacity(sql.map_or(0, |s| s.len()) + r.bind.len() + 100);
+    if let Some(sql) = sql {
+        put(&mut b, b'P', &[name, b"\0", sql, b"\0", &r.types]);
+    }
+    for k in &r.shape {
+        match k {
+            b'B' => put(&mut b, b'B', &[b"\0", name, b"\0", &r.bind]),
+            b'D' => put(&mut b, b'D', &[b"P\0"]),
+            b'd' => put(&mut b, b'D', &[b"S", name, b"\0"]),
+            b'E' => put(&mut b, b'E', &[b"\0", &r.max_rows]),
+            _ => put(&mut b, b'C', &[b"P\0"]),
+        }
+    }
+    b.put_slice(SYNC);
+    b
+}
+pub fn close_statements(names: &[Bytes]) -> BytesMut {
+    let mut b = BytesMut::new();
+    names.iter().for_each(|n| put(&mut b, b'C', &[b"S", n, b"\0"]));
+    b.put_slice(SYNC);
+    b
 }
 
 /// Bring a session of our own into the state that a query was cached with.

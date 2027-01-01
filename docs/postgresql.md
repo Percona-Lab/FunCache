@@ -172,5 +172,6 @@ Not built: the PROXY protocol, compression towards the server.
 - All 235 regression tests and 130 isolation tests of PostgreSQL 18 pass through FunCache as they do directly ([how](../tests/suites/README.md#postgresql)). With every possible query cached for an hour, all pass but one: it counts what
   a *login* has written, which is a change by another session.
 - `tests/integration/pgcache.py` compares every byte of answers from the cache with those of the server, for some 30 sequences of messages, and tests what is described above, on versions 14 and 18, also with psycopg and asyncpg.
+- `tests/integration/pgmirror.py` sends queries and transactions to a [server under test](mirroring.md) that is slow, hangs or is away.
 - `tests/integration/pgchanges.py` makes changes of every kind behind the back of FunCache, on versions 14 and 18: does each result end, and do others stay? Also while six clients read and one writes all the time, after a lost connection, a restart
   of the server, and the loss of the proxy that reads.

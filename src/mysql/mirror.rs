@@ -27,11 +27,6 @@ pub struct Link {
     pub refused: Vec<(String, String)>,
 }
 
-/// Users do not matter: all queries run as the user of the mirror.
-pub fn same(a: &Ctx, b: &Ctx) -> bool {
-    (a.charset, a.caps, &a.db, &a.set_log) == (b.charset, b.caps, &b.db, &b.set_log)
-}
-
 /// The message of the error that a response ends with, if that much of it was kept.
 fn message(wire: Option<&Bytes>) -> String {
     let (mut rest, mut last) = (wire.map_or(&[][..], |w| w), &[][..]);

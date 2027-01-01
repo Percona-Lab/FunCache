@@ -2870,7 +2870,7 @@ def mirror_never_holds_up_clients():
                 t = time.time(); eq(one(cs[i], f"select a, '{what}' from mirb where id=1"), "row 1"); worst[i] = max(worst[i], time.time() - t); n[i] += 1
         parallel(20, go); return sum(n), max(worst)
     n, w = load(1, "good"); base = n
-    until(lambda: mirrored(P)["running"] == 0, "done"); v = mirrored(P); assert v["finished"] + sum(v["dropped"].values()) == n and v["finished"] > 0, v
+    until(lambda: mirrored(P)["waiting_bytes"] == 0, "done"); v = mirrored(P); assert v["finished"] + sum(v["dropped"].values()) == n and v["finished"] > 0, v
     assert 1 < R.most <= 8, R.most
     out = [f"good {n}/{w * 1e3:.0f}ms"]
     for mode, why in (("slow", ("late", "full")), ("hang", ("late", "full"))):
@@ -2964,7 +2964,7 @@ def mirror_several_nodes():
                 q(cs[i], "select a, 'node' from mirn where id=1")
                 if trx: q(cs[i], "commit")
                 time.sleep(0.002)
-        parallel(clients, go); until(lambda: mirrored(P)["running"] == 0 and mirrored(P)["waiting"] == 0, "done"); return [a - b for a, b in zip(done(), before)]
+        parallel(clients, go); until(lambda: mirrored(P)["waiting_bytes"] == 0, "done"); return [a - b for a, b in zip(done(), before)]
     out = []
     for n, clients, trx in ((90, 1, False), (90, 1, True), (960, 24, False), (960, 24, True)):
         x = load(n, clients, trx); out.append(x)
