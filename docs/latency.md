@@ -3,7 +3,7 @@
 A query that is not in the cache takes the way through FunCache for nothing. **On the same machine and through Unix sockets, that costs about 0.03 ms per query**, with MySQL as with PostgreSQL.
 That is in the range of the fastest proxies and poolers, and less than half of the slowest ones. A query from the cache takes 0.023 ms, less than half the time the database needs for the simplest query.
 
-Measured on 2026-12-31, one connection, a query for one row by primary key. The number after + is what the proxy adds to the time of the database itself. 🟢 is the best and 🔻 the worst of a column, where the whole time differs by more than 10%.
+Measured on 2026-12-31, one connection, a query for one row by primary key. [Hardware, system and versions](#how-it-was-measured). The number after + is what the proxy adds to the time of the database itself. 🟢 is the best and 🔻 the worst of a column, where the whole time differs by more than 10%.
 
 | MySQL 8.4 | Not cached | Miss, then stored | From the cache |
 |---|---|---|---|
@@ -115,7 +115,9 @@ are exactly those of the client. For MySQL, connections can be reused with `[poo
 
 ## How it was measured
 
-- One virtual machine, 8 CPUs of an AMD EPYC 7713, Linux 7.0; client, proxy and database on it. MySQL 8.4.13 and PostgreSQL 18.7 in containers.
+- **Machine:** Akamai (Linode) `g6-dedicated-8` in us-southeast: a virtual machine (KVM) with 8 dedicated CPUs and 16 GB of memory. AMD EPYC 7713, 8 virtual CPUs with one thread each, one NUMA node. The host and its caches are shared with other customers. Client, proxy and database on it.
+- **System:** Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic, glibc 2.43; kernel settings as installed: transparent huge pages `madvise`, swappiness 60, 496 MB of swap.
+- **Databases:** MySQL 8.4.13 and PostgreSQL 18.7 in containers (Docker 29.1.3).
 - Unix sockets from the client to the proxy and from there to the database, except where the tables say TCP. PgDog and PgCat do not listen on a Unix socket.
 - The client is a loop in C that sends a query and reads the answer, so it takes little time itself. Text protocol (PostgreSQL: simple query protocol), a new value in each query, 10,000 small rows that are all in the memory of the database.
 - 0.7 s per case after a warm-up of 0.1 s, all proxies in turn, three rounds, the median of these. The rounds were mostly within 10%, those of ProxySQL and PgCat up to a factor of 2 apart.

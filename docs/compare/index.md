@@ -38,7 +38,7 @@
 - **FunCache is ours, so we are not neutral.** The comparison was made with an AI assistant and checked in part by hand. It may contain mistakes. If you know a product better, please [open an issue](https://github.com/Percona-Lab/FunCache/issues): we will correct it.
 - **Features** are from the documentation of each product on January 1, 2027. "–" means that we did not find it there, not that it does not exist.
 - **Performance** was measured with [cache-bench](https://github.com/Percona-Lab/cache-bench), a program of ours that plays both the clients and the database, so that it knows each query that reaches the database. Anybody can repeat it. All numbers are medians,
-  of three runs unless it says otherwise, on virtual machines with 8 CPUs of an AMD EPYC 7713, which share their hardware with others. Differences of less than 10% mean nothing.
+  of three runs unless it says otherwise, on virtual machines with 8 CPUs of an AMD EPYC 7713, which share their hardware with others. Each page has a section *Environment* with the hardware, the system and all versions. Differences of less than 10% mean nothing.
 - **Settings:** each product gets the same size of cache and time to live, and what its documentation advises for this purpose. The files are [in the repository](https://github.com/Percona-Lab/cache-bench/tree/main/targets), and the pages list what differs from the defaults.
 - **Only released versions** of the other products. FunCache was tested as a development build of 27.1.1 and, for memory, a version from the day before.
 - **Not published:** the scenarios that check whether results are correct. These pages are about speed, load and memory.

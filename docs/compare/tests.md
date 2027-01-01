@@ -2,7 +2,7 @@
 
 The tests behind the tables for [MySQL](mysql.md#performance) and [PostgreSQL](postgresql.md#performance): what happens, why it matters, and how to read the numbers.
 
-They come from [cache-bench](https://github.com/Percona-Lab/cache-bench), which plays both the clients and the database. So it knows each query that reached the database, and can make the database slow. The cache has 64 MB where nothing else is said.
+They come from [cache-bench](https://github.com/Percona-Lab/cache-bench), which plays both the clients and the database. So it knows each query that reached the database, and can make the database slow. The cache has 64 MB where nothing else is said. On which hardware and system they ran is on the pages with the results: [MySQL](mysql.md#environment), [PostgreSQL](postgresql.md#environment).
 
 - **Popular** results are not all equally popular: a few are asked for very often, and most seldom.
 - **Slowest 1%** means that 99% of the requests were faster than this.

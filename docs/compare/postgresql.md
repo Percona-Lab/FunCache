@@ -33,7 +33,7 @@
 ## Performance
 
 Measured on January 1, 2027, with FunCache 27.1.1 (a development build), Pgpool-II 4.8.0, ProxySQL 3.0.14 and ReadySet stable-261217 with shallow caches. PgCache is not included: it has no time to live and follows the changes of real tables, which the simulated database does not have.
-[What each test does](tests.md), and [how to repeat them](https://github.com/Percona-Lab/cache-bench).
+[Hardware, system and versions](#environment), [what each test does](tests.md), and [how to repeat them](https://github.com/Percona-Lab/cache-bench).
 
 > **ProxySQL has a known issue** that matters here: up to 3.0.14, 3.1.14 and 4.0.14 it counts the memory for bookkeeping 32 times, so a large cache is only partly used. It is [fixed in the source](https://github.com/sysown/proxysql/pull/6945), but in no release yet. We test released versions only.
 
@@ -73,6 +73,25 @@ needs much memory for statements that it has not seen before. ProxySQL with 1 GB
 Two values need an explanation. Pgpool-II did not cache the results of 20 MB, which are larger than its `memqcache_maxcache` in this test. With more entries per MB (`memqcache_max_num_cache`), it holds more small results: 110,000 instead of 64,000 in 64 MB. There is no value yet for ReadySet with 5,000 connections, because our test database allowed too few; this is being repeated.
 
 64 MB: three runs. 1 GB: two runs.
+
+
+### Environment
+
+Differences between machines are larger than most of those in the tables, so compare only within a table.
+
+| | |
+|---|---|
+| **Machine** | Akamai (Linode) `g7-highmem-8` in us-southeast: a virtual machine (KVM) with 8 CPUs and 150 GB of memory |
+| **Processor** | AMD EPYC 7713, 8 virtual CPUs with one thread each, one NUMA node. The host and its caches are shared with other customers |
+| **System** | Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic, glibc 2.43 |
+| **Kernel settings** | as installed: transparent huge pages `madvise`, swappiness 60, 496 MB of swap |
+| **Also running** | FoundationDB, not used by the tests, and a PostgreSQL 18.7 in which ReadySet keeps its catalogue |
+| **When** | January 1, 2027, 08:36 to 12:08 UTC (memory) |
+| **Network** | everything on the one machine, over TCP on the loopback interface, without TLS. So there is no network delay, and clients, proxy and database share the 8 CPUs |
+| **Database** | simulated by [cache-bench](https://github.com/Percona-Lab/cache-bench) in the same process as the clients; results are made in memory, and a query takes as long as the test says |
+| **Disk** | not used by the tests |
+| **Tested with** | [cache-bench](https://github.com/Percona-Lab/cache-bench) at commit `51a7b63`, release build |
+| **Versions** | FunCache: development build of 27.1.1. Pgpool-II 4.8.0. ProxySQL 3.0.14 and ReadySet stable-261217 (`0af7b51`), each the package or program of its maker. All installed without a container |
 
 ### Settings
 

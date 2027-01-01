@@ -35,7 +35,7 @@
 
 ## Performance
 
-Measured on January 1, 2027 (memory: December 31, 2026) with FunCache 27.1.1 (a development build), ProxySQL 3.0.14, MaxScale 24.02.9 and ReadySet stable-261217 with shallow caches. [What each test does](tests.md), and [how to repeat them](https://github.com/Percona-Lab/cache-bench).
+Measured on January 1, 2027, with FunCache 27.1.1 (a development build), ProxySQL 3.0.14, MaxScale 24.02.9 and ReadySet stable-261217 with shallow caches. [Hardware, system and versions](#environment), [what each test does](tests.md), and [how to repeat them](https://github.com/Percona-Lab/cache-bench).
 
 > **ProxySQL has a known issue** that matters here: up to 3.0.14, 3.1.14 and 4.0.14 it counts the memory for bookkeeping 32 times, so a large cache is only partly used. It is [fixed in the source](https://github.com/sysown/proxysql/pull/6945), but in no release yet. We test released versions only.
 
@@ -122,6 +122,31 @@ Measured on January 1, 2027 (memory: December 31, 2026) with FunCache 27.1.1 (a 
 got through only 10,400 of the 50,000 in the two minutes of that test. ProxySQL with 1 GB is the known issue above.
 
 64 MB: three runs. 1 GB: two runs.
+
+
+### Environment
+
+Differences between machines are larger than most of those in the tables, so compare only within a table.
+
+| | Speed, under stress | Memory |
+|---|---|---|
+| **Machine** | Akamai (Linode) `g6-dedicated-8` in us-southeast: a virtual machine (KVM) with 8 dedicated CPUs and 16 GB of memory | Akamai (Linode) `g7-highmem-8` in us-southeast: a virtual machine (KVM) with 8 CPUs and 150 GB of memory |
+| **Processor** | AMD EPYC 7713, 8 virtual CPUs with one thread each, one NUMA node. The host and its caches are shared with other customers | the same |
+| **System** | Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic, glibc 2.43 | the same |
+| **Kernel settings** | as installed: transparent huge pages `madvise`, swappiness 60, 496 MB of swap | the same |
+| **Also running** | MySQL, Docker and FoundationDB for development, not used by the tests | FoundationDB, not used by the tests |
+| **When** | January 1, 2027, 11:33 to 12:06 UTC | January 1, 2027, 01:59 to 05:36 UTC |
+| **FunCache** | development build of 27.1.1 | development build of December 31, 2026 |
+| **cache-bench** | commit `51a7b63` | commit `6536e1b` |
+
+The same for both:
+
+| | |
+|---|---|
+| **Network** | everything on the one machine, over TCP on the loopback interface, without TLS. So there is no network delay, and clients, proxy and database share the 8 CPUs |
+| **Database** | simulated by [cache-bench](https://github.com/Percona-Lab/cache-bench) in the same process as the clients; results are made in memory, and a query takes as long as the test says |
+| **Disk** | not used by the tests |
+| **Versions** | ProxySQL 3.0.14, MaxScale 24.02.9, ReadySet stable-261217 (`0af7b51`), each the package or program of its maker, installed without a container |
 
 ### Settings
 

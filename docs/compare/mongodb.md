@@ -36,7 +36,7 @@ Where it says "tested", we tried it with BSONic 0.6.3 and MongoDB 8.3.18; the re
 
 ## Performance
 
-Finding one of 50,000 documents by `_id`, all of them cached. Documents of about 1 KB, of different sizes. MongoDB, each proxy, and a client in Go ran in containers on one virtual machine with 8 CPUs; each proxy had 4 of them. Medians of three runs of 5 seconds, January 1, 2027.
+Finding one of 50,000 documents by `_id`, all of them cached. Documents of about 1 KB, of different sizes. MongoDB, each proxy and the client ran on one virtual machine with 8 CPUs; each proxy had 4 of them. Medians of three runs of 5 seconds, January 1, 2027. [Hardware, system and versions](#environment)
 
 🟢 best, 🔻 worst in the row, where the difference is more than 10%.
 
@@ -58,3 +58,17 @@ MongoDB is fast at this query when the data is in its memory, so a cache in fron
 than the cache. With 32 clients, BSONic has the better median, and FunCache the higher throughput and fewer slow answers.
 
 **Settings:** FunCache with its defaults and the comment `sqlcache: ttl=1h`. BSONic with its defaults, but without saving to disk.
+
+### Environment
+
+| | |
+|---|---|
+| **Machine** | Akamai (Linode) `g6-dedicated-8` in us-southeast: a virtual machine (KVM) with 8 dedicated CPUs and 16 GB of memory |
+| **Processor** | AMD EPYC 7713, 8 virtual CPUs with one thread each, one NUMA node. The host and its caches are shared with other customers |
+| **System** | Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic, glibc 2.43 |
+| **Kernel settings** | as installed: transparent huge pages `madvise`, swappiness 60, 496 MB of swap |
+| **Also running** | MySQL, Docker and FoundationDB for development, not used by the tests |
+| **When** | January 1, 2027 |
+| **Containers** | Docker 29.1.3. MongoDB and each proxy in a container of its own on a bridge network; each proxy limited to 4 CPUs and 2 GB. The client ran outside, on the same machine |
+| **Client** | a program in Go with the MongoDB driver 2.3.0, without TLS |
+| **Versions** | MongoDB 8.3.18, a single server. FunCache: development build of 27.1.1, in an Ubuntu 26.04 container. BSONic 0.6.3, the image of its maker |
