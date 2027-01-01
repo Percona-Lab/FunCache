@@ -33,8 +33,10 @@ jobs:
             for i in debian:11 ubuntu:22.04 almalinux:9 amazonlinux:2023; do docker run --rm -v "$PWD/try":/t:ro $i /t/funcache --version; done
           else
             deb=$([ "$(uname -m)" = x86_64 ] && echo amd64 || echo aarch64)
-            curl -fsSL -o try/fdb.deb "https://github.com/apple/foundationdb/releases/download/7.4.8/foundationdb-clients_7.4.8-1_$deb.deb"
-            for i in ubuntu:22.04 debian:12; do docker run --rm -v "$PWD/try":/t:ro $i sh -c 'dpkg -i /t/fdb.deb >/dev/null && /t/funcache --version'; done
+            for v in 7.4.8 8.0.1; do
+              curl -fsSL -o try/fdb.deb "https://github.com/apple/foundationdb/releases/download/$v/foundationdb-clients_$v-1_$deb.deb"
+              for i in ubuntu:22.04 debian:12; do docker run --rm -v "$PWD/try":/t:ro $i sh -c 'dpkg -i /t/fdb.deb >/dev/null && /t/funcache --version'; done
+            done
           fi
       - uses: actions/upload-artifact@v4
         with:

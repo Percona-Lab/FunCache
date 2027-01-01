@@ -111,4 +111,4 @@ docker run -p 3307:3307 -v ./funcache.toml:/etc/funcache.toml:ro funcache serve 
 
 **To try what is not released yet:** each commit on `main` whose tests passed has an image for both kinds of processors, `ghcr.io/percona-lab/funcache:main-` and the first 12 characters of the commit. These are for development. `funcache --version` ends with `-dev` there, and there is no `latest`, so that nobody gets one by accident.
 
-The same image runs the proxy (`serve`), a cache node (`node`) and the commands, and has the client library of FoundationDB. It works as any user without rights, with a read-only root file system: only `fdb.state_dir`, `policy.file` and Unix sockets, if you use them, need a place to write to.
+The same image runs the proxy (`serve`), a cache node (`node`) and the commands, and has the client library of FoundationDB 8.0 ([for 7.4](shared-cache.md#which-version-of-foundationdb)). It works as any user without rights, with a read-only root file system: only `fdb.state_dir`, `policy.file` and Unix sockets, if you use them, need a place to write to.

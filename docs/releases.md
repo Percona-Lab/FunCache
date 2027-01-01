@@ -28,6 +28,8 @@ Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together;
 
 Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have a new key in the cache: their shared results are not found once.
 
+`funcache` works with the client libraries 7.4 and 8.0 of FoundationDB, so there is no need to upgrade FoundationDB.
+
 ### New
 
 - **[One caching tier for many tenants](tenants.md)**: how applications, teams or customers share a cache, which limits each can have, and what is not separated. Assistants read it as `funcache://docs/tenants`.
@@ -35,6 +37,7 @@ Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have 
 - **Proxies can be replaced without failed transactions:** after the signal to stop, connections end when they have finished what they do: `[shutdown]`, with `delay` and `drain`. [More](running.md#stopping-without-failed-transactions).
 - **Passwords, users and tokens from files** that can change without a restart: `password_file`, `user_file`, `token_file`, `read_token_file`. [More](running.md#passwords-and-tokens-from-files).
 - **A cluster file of FoundationDB that is read-only:** FunCache uses a copy in `fdb.state_dir`. [More](running.md#the-cluster-file-of-foundationdb).
+- **FoundationDB 8.0** is supported, and recommended for new clusters. 7.4 works as before. [More](shared-cache.md#which-version-of-foundationdb).
 - **A `Dockerfile`** for an image that runs as any user with a read-only file system. [More](running.md#the-container-image).
 - **Metrics of a cache node** that runs by itself: `funcache_node_bytes` and others, on the port of `[health]`.
 

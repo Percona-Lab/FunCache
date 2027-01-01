@@ -1,11 +1,12 @@
 # The image has the build with FoundationDB and its client library, and runs the proxy, a cache node, and the commands:
 #   docker build -t funcache --build-arg TREE=$(git rev-parse 'HEAD^{tree}') .
 #   docker run -p 3307:3307 -v ./funcache.toml:/etc/funcache.toml:ro funcache serve -c /etc/funcache.toml
+# FDB: the version of the client library. It must be 8.0 for servers with 8.0, and 7.4 for 7.4: --build-arg FDB=7.4.8
 FROM rust:1-bookworm AS build
-ARG TREE= RELEASE=0
+ARG TREE= RELEASE=0 FDB=8.0.1
 WORKDIR /src
 COPY . .
-RUN FUNCACHE_TREE=$TREE FUNCACHE_RELEASE=$RELEASE .github/build-release.sh fdb /out \
+RUN FDB=$FDB FUNCACHE_TREE=$TREE FUNCACHE_RELEASE=$RELEASE .github/build-release.sh fdb /out \
  && mkdir /image && tar -xzf /out/*.tar.gz -C /image --strip-components 1
 
 FROM debian:12-slim

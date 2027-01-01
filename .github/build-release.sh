@@ -1,9 +1,10 @@
 #!/bin/bash
 # Builds one variant of a release. `plain` inside rust:1-bullseye, whose old C library lets the program run on RHEL 9, Debian 11, Ubuntu 22.04 and later;
 # `fdb` inside rust:1-bookworm, as FoundationDB's own library needs glibc 2.35: Ubuntu 22.04, Debian 12 and later.
-#   build-release.sh fdb|plain OUT    `fdb` needs the client library of FoundationDB at run time
+#   build-release.sh fdb|plain OUT    `fdb` needs the client library of FoundationDB at run time, 7.4 or 8.0 as the servers
+#   FDB=7.4.8: another version to build with. The program uses API version 7.4, so it works with the library of either.
 set -euo pipefail
-V=$1 OUT=$2 FDB=7.4.8
+V=$1 OUT=$2 FDB=${FDB:-8.0.1}
 case $(uname -m) in x86_64) deb=amd64 ;; aarch64) deb=aarch64 ;; esac
 opt=
 if [ "$V" = fdb ]; then

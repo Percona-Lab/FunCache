@@ -62,7 +62,7 @@ mysql -h 127.0.0.1 -P 3307 -u app -p
 ```
 
 The files ending in `-foundationdb` are for several proxies that share rules and results. They need Ubuntu 22.04, Debian 12 or later, and the
-[FoundationDB client library](https://github.com/apple/foundationdb/releases) 7.4.
+[FoundationDB client library](https://github.com/apple/foundationdb/releases), [8.0 or 7.4](docs/shared-cache.md#which-version-of-foundationdb), the same as the servers.
 
 **To build it**, you need Rust 1.89 and a C compiler: `cargo build --release --no-default-features`. Without that option, also libclang and the FoundationDB client library.
 

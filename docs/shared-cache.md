@@ -80,6 +80,14 @@ funcache status | jq .shared_cache.nodes
 
 **Without a cache node, nothing is shared** except rules and limits, and each proxy uses its local cache only.
 
+### Which version of FoundationDB
+
+**8.0.1 for a new cluster.** 7.4.8 works as well; our tests run with both. FunCache is the same for both, but the client library beside it must have the same version as the servers, up to the second number: a library 7.4 does not connect to servers with 8.0, nor the other way round.
+[The container image](running.md#the-container-image) has the library 8.0.1; for servers with 7.4, build it with `--build-arg FDB=7.4.8`.
+
+**To upgrade FoundationDB** from 7.4 to 8.0, clients can have both libraries: put the other one into a directory, and its path into the environment variable `FDB_NETWORK_OPTION_EXTERNAL_CLIENT_DIRECTORY` of FunCache. Take it out again after the upgrade.
+With two libraries, 7.4.8 and 8.0.1 have a [fault](https://github.com/apple/foundationdb/pull/14338): if the cluster file has a coordinator whose host name does not exist any more, they may never connect. In our test with three such names, 8.0.1 did not connect in any of 8 attempts, and 7.4.8 in 4 of 8; 8.0.1 alone always did. The fix is in 7.4.11, and will be in the release after 8.0.1. With IP addresses for the coordinators, this cannot happen.
+
 ### More copies in FoundationDB
 
 How many copies there are is a setting of FoundationDB. FunCache needs no change for it.

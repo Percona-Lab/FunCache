@@ -10,7 +10,8 @@ jobs:
       matrix:
         db: ["mysql:8.4", "mysql:9.7", "mariadb:12.3"]
     env:
-      FDB: "7.4.8"
+      # Both versions that are supported.
+      FDB: ${{ matrix.db == 'mysql:8.4' && '7.4.8' || '8.0.1' }}
     steps:
       - uses: actions/checkout@v4
       # Ports that tests give to servers: no outgoing connection may take one.
@@ -134,7 +135,7 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     env:
-      FDB: "7.4.8"
+      FDB: "8.0.1"
     steps:
       - uses: actions/checkout@v4
       - run: sysctl net.ipv4.ip_local_port_range && sudo sysctl -w net.ipv4.ip_local_reserved_ports=12000-31999
