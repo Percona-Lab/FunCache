@@ -135,8 +135,10 @@ pub enum Skip {
     TooLong,
     /// PostgreSQL: sent together with others before the answers came, in a way that is only passed on.
     Pipeline,
+    /// The limit of memory is near.
+    MemoryShort,
 }
-const SKIPS: [&str; 9] = [
+const SKIPS: [&str; 10] = [
     "locking_read",
     "select_into",
     "session_function",
@@ -146,6 +148,7 @@ const SKIPS: [&str; 9] = [
     "session_state",
     "too_long",
     "pipeline",
+    "memory_short",
 ];
 impl Skip {
     pub fn of(b: Block) -> Option<Skip> {

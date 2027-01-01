@@ -15,8 +15,48 @@ pub fn is_path(address: &str) -> bool {
 }
 
 pub enum Sock {
-    Tcp(TcpStream),
+    Tcp(Tcp),
     Unix(UnixStream),
+}
+/// With the window that it was given, see `limit::window`.
+pub struct Tcp(TcpStream, u32);
+impl From<TcpStream> for Sock {
+    fn from(s: TcpStream) -> Self {
+        Sock::Tcp(Tcp(s, 0))
+    }
+}
+impl std::ops::Deref for Tcp {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.0
+    }
+}
+impl Tcp {
+    #[cfg(target_os = "linux")]
+    fn option(&self, level: i32, (name, n): (i32, u32)) {
+        use std::os::fd::AsRawFd;
+        let size = size_of::<u32>() as libc::socklen_t;
+        // SAFETY: the option is a number of this size. If it is refused, all stays as it was.
+        unsafe {
+            libc::setsockopt(self.0.as_raw_fd(), level, name, (&raw const n).cast(), size);
+        }
+    }
+    /// Not more than that waits in the system, in both directions.
+    fn limited(&mut self) -> Pin<&mut TcpStream> {
+        let w = crate::limit::window();
+        if w != self.1 {
+            self.1 = w;
+            #[cfg(target_os = "linux")]
+            {
+                // With a size of its own, the system does not change the buffer for what arrives any more, until it is
+                // told that it may (0). For what leaves, 0 is as the system is configured.
+                let receive = if w > 0 { (libc::SO_RCVBUF, w) } else { (libc::SO_BUF_LOCK, 0) };
+                self.option(libc::SOL_SOCKET, receive);
+                self.option(libc::IPPROTO_TCP, (libc::TCP_NOTSENT_LOWAT, w));
+            }
+        }
+        Pin::new(&mut self.0)
+    }
 }
 
 macro_rules! both {
@@ -64,18 +104,30 @@ impl Sock {
 
 impl AsyncRead for Sock {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Cx<'_>, b: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        both!(self.get_mut(), s => Pin::new(s).poll_read(cx, b))
+        match self.get_mut() {
+            Sock::Tcp(s) => s.limited().poll_read(cx, b),
+            Sock::Unix(s) => Pin::new(s).poll_read(cx, b),
+        }
     }
 }
 impl AsyncWrite for Sock {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Cx<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
-        both!(self.get_mut(), s => Pin::new(s).poll_write(cx, b))
+        match self.get_mut() {
+            Sock::Tcp(s) => s.limited().poll_write(cx, b),
+            Sock::Unix(s) => Pin::new(s).poll_write(cx, b),
+        }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Cx<'_>) -> Poll<io::Result<()>> {
-        both!(self.get_mut(), s => Pin::new(s).poll_flush(cx))
+        match self.get_mut() {
+            Sock::Tcp(s) => Pin::new(&mut s.0).poll_flush(cx),
+            Sock::Unix(s) => Pin::new(s).poll_flush(cx),
+        }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Cx<'_>) -> Poll<io::Result<()>> {
-        both!(self.get_mut(), s => Pin::new(s).poll_shutdown(cx))
+        match self.get_mut() {
+            Sock::Tcp(s) => Pin::new(&mut s.0).poll_shutdown(cx),
+            Sock::Unix(s) => Pin::new(s).poll_shutdown(cx),
+        }
     }
 }
 
@@ -120,7 +172,7 @@ impl Listener {
         Ok(match self {
             Listener::Tcp(l) => {
                 let (s, a) = l.accept().await?;
-                (Sock::Tcp(s), Peer(Some(unmapped(a))))
+                (s.into(), Peer(Some(unmapped(a))))
             }
             Listener::Unix(l, _) => (Sock::Unix(l.accept().await?.0), Peer(None)),
         })

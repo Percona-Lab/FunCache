@@ -61,6 +61,7 @@ that old: ask first. If nothing is cached longer than 10 s, look for a `PROBLEM`
 
 ## It uses too much memory
 
+In a container that was killed for memory (exit code 137, `OOMKilled`): set `memory.limit = "auto"`, see "Memory in a container" in running. `MemoryShort` in `funcache state` means that it does less to stay within the limit: give it more memory, or less `cache.local_size`.
 `status` shows `memory`: `process`, `in_use` and `overhead`. The process should stay near `cache.local_size` plus 15 MB and 14 KB per connection; overhead reduces the space for results. More for a
 short time is normal while large results are on their way. Builds until December 2026 could use several times `local_size` when results of very different sizes passed through: update.
 

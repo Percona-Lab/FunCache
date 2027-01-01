@@ -5,6 +5,7 @@ use crate::cache::{Cmd, Ctx, Entry, Join, Key, Outcome, Spec, Stored, Times, wai
 use crate::dbload::{Held, Late, Slot, Waited};
 use crate::invalidate::Old;
 use crate::keys::Pin;
+use crate::limit::Stage;
 use crate::limiter::Work;
 use crate::mirror::{Begin, Offer, Skip, Trx};
 use crate::mysql::backend::{Exec, Want};
@@ -215,7 +216,8 @@ impl Member {
     pub fn full(&self) -> bool {
         let r = &self.0;
         let n = r.reg.open.load(Relaxed) + r.elsewhere.load(Relaxed);
-        let full = r.reg.open.load(Relaxed) > r.cfg.max_connections as u64
+        let full = crate::limit::at(Stage::Full)
+            || r.reg.open.load(Relaxed) > r.cfg.max_connections as u64
             || r.quota.load().max_connections.is_some_and(|m| n > m as u64);
         if !full {
             r.reg.peak.see(n);
@@ -741,6 +743,7 @@ pub fn mirror<P: Protocol>(s: &mut P, whole: bool, d: &Arc<Digest>, cmd: &Cmd, r
         None if !whole => Some(Skip::TooLong),
         None if !fit || opaque || failed => Some(Skip::SessionState),
         None if q.uses_temp(d) => Some(Skip::TemporaryTable),
+        None if crate::limit::at(Stage::Only) => Some(Skip::MemoryShort),
         None => None,
     };
     if let Some(why) = skip {
@@ -769,6 +772,10 @@ pub async fn blocked<P: Protocol>(s: &mut P, f: &Bytes, d: &Digest) -> Result<bo
 /// Before a query runs on the database: wait until the limits of the user and the group allow it.
 /// false = they did not in time, and the client has got an error.
 pub async fn enter_database<P: Protocol>(s: &mut P, f: &Bytes, d: Option<&Digest>, since: Instant) -> Result<bool> {
+    // Others may be waiting for this session.
+    if !s.q().locked && !s.q().open {
+        crate::limit::turn().await;
+    }
     let app = s.q().app.clone();
     let tenant = s.q().seat.0.clone();
     // Not between a statement and the question what it did, which only MySQL knows.

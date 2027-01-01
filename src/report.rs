@@ -1344,6 +1344,7 @@ pub fn mirror_text(v: &Value) -> String {
         "session_state" => "of sessions in a state that cannot be repeated",
         "too_long" => "of 16 MB or more",
         "pipeline" => "in pipelines that FunCache only passes on",
+        "memory_short" => "while FunCache was short of memory",
         _ => "that were not understood",
     });
     for (head, l) in [("Dropped", dropped), ("Not mirrored on purpose", skipped)] {

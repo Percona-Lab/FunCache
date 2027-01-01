@@ -3563,6 +3563,26 @@ def state_for_programs():
     state_ = lambda: http(Q, "GET", "/v1/state")[1]; raises_any(Q.connect); until_(lambda: "ServerUnreachable" in str(state_()["problems"]) and (not FDB or "FoundationDBUnavailable" in str(state_()["problems"])), "both are away", 15); t = time.time(); s = state_(); assert time.time() - t < 0.5; eq(s["server_groups"][0]["servers"][0]["up"], False); eq(s["name"], socket.gethostname())
 
 
+@test()
+def memory_within_a_limit():
+    """Close to the limit: caches get smaller first, at last there are no new connections, and all comes back."""
+    table("lim"); d = direct(db=DB); q(d, "create table lim2 (id int primary key, b longtext)"); q(d, "insert into lim2 select seq, repeat(md5(seq), 30000) from (with recursive s as (select 1 seq union all select seq + 1 from s where seq < 60) select * from s) x" if not MARIADB else "insert into lim2 select seq, repeat(md5(seq), 30000) from seq_1_to_60")
+    P = Proxy("limit", 'max_connections = 50\n[memory]\nlimit = "300MB"\n[cache]\nlocal_size = "50%"\n'); show = lambda: http(P, "GET", "/v1/status")[1]; state = lambda: http(P, "GET", "/v1/state")[1]
+    until(lambda: show()["memory"].get("limit"), "the limit is known"); m = show()["memory"]; eq(m["limit"], 300 << 20); assert 0 < m["counted"] < 100 << 20, m
+    eq(show()["local_cache"]["max_bytes"] >> 20, 150, "50%"); c = P.connect(); fill = lambda n=60: [q(c, f"/* sqlcache: ttl=60s */ select b from lim2 where id = {i}") for i in range(1, n + 1)]; fill(); eq(state()["problems"], [])
+    until(lambda: show()["local_cache"]["bytes"] > 50 << 20, "results are kept"); assert 0 <= state()["load"] <= 1; few = state()["load"]
+    more = [P.connect() for _ in range(39)]; until(lambda: state()["load"] >= 0.8, "load follows connections"); assert few < 0.8; [x.close() for x in more]
+    page = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode(); assert all(re.search(x, page, re.M) for x in ('^funcache_memory_bytes.*kind="limit"} 314572800$', '^funcache_memory_bytes.*kind="counted"} ', "^funcache_load(\\{.*\\})? 0")), [x for x in page.splitlines() if re.match("funcache_(load|memory)", x)]
+    # A limit below what the program needs at all. The open connection goes on, with right results.
+    conf = open(P.conf).read(); open(P.conf, "w").write(conf.replace('"300MB"', '"6MB"')); P.ctl("reload"); eq(state()["config"]["restart_needed"], [])
+    until(lambda: ("MemoryShort", "error") in {(p["code"], p["severity"]) for p in state()["problems"]}, "MemoryShort", 10); raises_any(P.connect); fill(5); until(lambda: show()["local_cache"]["bytes"] < 1 << 20, "the cache is nearly empty", 10)
+    open(P.conf, "w").write(conf); P.ctl("reload"); until(lambda: "MemoryShort" not in str(state()["problems"]), "enough again", 30); P.connect().close(); eq(q(c, "select length(b) from lim2 where id = 3"), ((960000,),))
+    until(lambda: (fill(), show()["local_cache"]["bytes"] > 40 << 20)[1], "the cache gets larger again", 30)
+    for bad, why in (('local_size = "0%"', "%"), ('local_size = "101%"', "%")):
+        open(f"{TMP}/limit-bad.toml", "w").write(f'listen = "127.0.0.1:1"\n[backend]\naddress = "127.0.0.1:1"\n[cache]\n{bad}\n'); r = subprocess.run([BIN, "check", "-c", f"{TMP}/limit-bad.toml"], capture_output=True, text=True); assert r.returncode and why in r.stderr, r
+    log = open(P.log).read(); assert "no new connections" in log and "at most 300 MB" in log, log[-2000:]
+
+
 # ---------------------------------------------------------------- rules with an owner, and what is left of a server group
 
 def owned_rules(P, owner, want, ok=200, **how):

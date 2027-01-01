@@ -14,6 +14,7 @@ mod elsewhere;
 mod health;
 mod invalidate;
 mod keys;
+mod limit;
 mod limiter;
 mod live;
 mod mcp;

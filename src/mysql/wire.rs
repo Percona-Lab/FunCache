@@ -187,7 +187,7 @@ impl Conn {
         let room = self.rbuf.capacity() - self.rbuf.len();
         let n = self.io.read_buf(&mut self.rbuf).await?;
         if n == room {
-            self.chunk = (self.chunk * 4).min(CHUNK_MAX);
+            self.chunk = (self.chunk * 4).min(crate::limit::chunk(CHUNK_MAX));
         } else if n < self.chunk / 4 {
             self.chunk = (self.chunk / 2).max(CHUNK_MIN);
         }

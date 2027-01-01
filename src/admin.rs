@@ -201,12 +201,10 @@ async fn trace_data(One(a): One) -> Result<Response, Fail> {
 /// Also the settings and the machine, as far as they matter for what the cache does. No accounts or addresses.
 async fn trace_status(One(a): One) -> Out {
     let c = &a.cfg;
-    let memory = std::fs::read_to_string("/proc/meminfo").ok();
-    let memory = memory.and_then(|m| m.split_whitespace().nth(1)?.parse::<u64>().ok()).map(|k| k * 1024);
     let latency = a.shared.as_ref().map(|s| s.cluster.look.get());
     Ok(Json(json!({
         "trace": a.reg.stripes.trace.status(),
-        "machine": { "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()), "memory_bytes": memory },
+        "machine": { "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()), "memory_bytes": crate::limit::machine() },
         "settings": {
             "version": crate::version::VERSION,
             "tree": crate::version::TREE,
@@ -699,7 +697,8 @@ async fn status_of(a: &App) -> Value {
                     "bytes": x.bytes, "max_bytes": n.record.size, "entries": x.entries, "evicted": x.evicted })
             }).collect::<Vec<_>>() })),
         "memory": { "process": crate::memory::process(), "in_use": crate::memory::allocated(),
-            "overhead": crate::memory::overhead() },
+            "overhead": crate::memory::overhead(),
+            "limit": crate::limit::now().map(|l| l.0), "counted": crate::limit::now().map(|l| l.1) },
         "shared_state": state,
         "foundationdb": a.state.as_ref().map(|_| a.common.about.foundationdb(&a.common, state == "ok")),
         "invalidation": changes_of(a),
@@ -1306,8 +1305,31 @@ pub fn metrics_text(all: &[Arc<App>]) -> String {
     p.metrics.concat()
 }
 
+/// Of the process, and how full it is.
+fn memory(p: &mut Page) {
+    p.head(
+        "memory_bytes",
+        "gauge",
+        "Memory of this process, for all server groups: as the system counts it; in use by the program; overhead, which is \
+         taken from the space for results; and with memory.limit, the limit and what counts for it.",
+    );
+    let limit = crate::limit::now();
+    let all = [
+        ("process", crate::memory::process()),
+        ("in_use", crate::memory::allocated()),
+        ("overhead", Some(crate::memory::overhead())),
+        ("limit", limit.map(|l| l.0)),
+        ("counted", limit.map(|l| l.1)),
+    ];
+    for (kind, n) in all {
+        n.iter().for_each(|n| p.line("memory_bytes", &[("kind", kind)], *n as f64));
+    }
+}
+
 /// A line for each code, also if there is none of it: then an alert is easy to write.
 fn problems(p: &mut Page, c: &Common, groups: &[&str]) {
+    let what = "How full the process is, from 0 to 1: the larger of processor time and connections, as parts of what it may use.";
+    p.one("load", "gauge", what, crate::state::load(c));
     p.head("problems", "gauge", "Problems that exist now, as in GET /v1/state.");
     let all = c.about.problems();
     let mut line = |code: Code, group: Option<&str>| {
@@ -1353,6 +1375,7 @@ pub fn node_metrics(c: &Common, s: &crate::shared::store::Store) -> String {
     ] {
         p.one(name, kind, help, v);
     }
+    memory(&mut p);
     problems(&mut p, c, &[]);
     p.metrics.concat()
 }
@@ -1529,17 +1552,7 @@ fn metrics_of(a: &App, p: &mut Page) {
     );
     let cache = if a.own_local() { a.cfg.cluster.as_str() } else { "common" };
     p.line("local_cache_max_bytes", &[("cache", cache)], a.local().capacity() as f64);
-    p.head(
-        "memory_bytes",
-        "gauge",
-        "Memory of this proxy, for all server groups: of the process, as the system counts it; in use by the program; and \
-         overhead, which is taken from the space for results.",
-    );
-    let overhead = Some(crate::memory::overhead());
-    let all = [("process", crate::memory::process()), ("in_use", crate::memory::allocated()), ("overhead", overhead)];
-    for (kind, n) in all {
-        n.iter().for_each(|n| p.line("memory_bytes", &[("kind", kind)], *n as f64));
-    }
+    memory(p);
     p.split(
         "local_cache_removed_total",
         "reason",

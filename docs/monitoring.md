@@ -108,7 +108,8 @@ Every metric has the label `db_cluster` with the setting `cluster`, or the name 
 | `funcache_database_seconds_total{by}` | `clients`, `refreshes` |
 | `funcache_database_saved_seconds_total` | what the answers from the cache would have taken |
 | `funcache_local_cache_removed_total{reason}` | `expired`, `evicted` |
-| `funcache_memory_bytes{kind}` | memory of the whole proxy: `process`, as the system counts it; `in_use` by the program; `overhead`, which is [taken from the space for results](design.md#memory). The same for all server groups |
+| `funcache_memory_bytes{kind}` | memory of the whole proxy: `process`, as the system counts it; `in_use` by the program; `overhead`, which is [taken from the space for results](design.md#memory); with [`memory.limit`](running.md#memory-in-a-container) also `limit`, and `counted`, which is what counts for it. The same for all server groups |
+| `funcache_load` | how full the process is, from 0 to 1: the larger of processor time and connections, as parts of what it may use. For [adding proxies automatically](running.md#state-for-programs) |
 | `funcache_evicted_too_early_total{found}` | asked again; found in `shared`, or had to ask the `database` |
 | `funcache_shared_lookups_total{result}` | `found`, `missing`, `busy` |
 | `funcache_shared_lookup_seconds{found}` | histogram |

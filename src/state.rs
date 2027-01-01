@@ -36,10 +36,11 @@ pub enum Code {
     SecretUnreadable,
     CertificateExpiring,
     OtherWireVersion,
+    MemoryShort,
 }
 impl Code {
     /// Those of a server group first.
-    pub const ALL: [(Code, bool); 13] = [
+    pub const ALL: [(Code, bool); 14] = [
         (Code::NoPrimary, true),
         (Code::ServerUnreachable, true),
         (Code::MonitorLoginFailed, true),
@@ -53,6 +54,7 @@ impl Code {
         (Code::SecretUnreadable, false),
         (Code::CertificateExpiring, false),
         (Code::OtherWireVersion, false),
+        (Code::MemoryShort, false),
     ];
     pub fn name(self) -> String {
         format!("{self:?}")
@@ -134,6 +136,7 @@ pub fn watch(common: &Arc<Common>, node: Option<Arc<Me>>) {
             }
             i += 1;
             refresh(&c, node.as_deref());
+            crate::limit::busy();
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
@@ -268,6 +271,9 @@ fn refresh(c: &Common, node: Option<&Me>) {
             add(Code::RestartNeeded, Warning, None, "", message);
         }
     }
+    if let Some((message, full)) = crate::limit::problem() {
+        add(Code::MemoryShort, if full { Error } else { Warning }, None, "", message);
+    }
     let files = c.about.files.load();
     for (name, e) in &files.unreadable {
         add(Code::SecretUnreadable, Warning, None, name, format!("{name}: {e}; the last one that was read is in use"));
@@ -360,6 +366,7 @@ pub fn show(c: &Common, node: Option<&Me>) -> Value {
             "open": c.open.load(Relaxed), "active": sum(|c| c.active), "in_transaction": sum(|c| c.in_transaction),
             "max": c.cfg.max_connections,
         },
+        "load": load(c),
         "foundationdb": c.about.foundationdb(
             c,
             c.state.is_some() && !problems.iter().any(|p| p.code == Code::FoundationDBUnavailable),
@@ -368,6 +375,12 @@ pub fn show(c: &Common, node: Option<&Me>) -> Value {
         "server_groups": groups.iter().map(|a| group_of(a)).collect::<Vec<_>>(),
         "problems": *problems,
     })
+}
+
+/// How full this process is, from 0 to 1: the larger one of the processor time and the connections that it may use.
+pub fn load(c: &Common) -> f64 {
+    let connections = c.open.load(Relaxed) as f64 / c.cfg.max_connections.max(1) as f64;
+    (crate::limit::busy().max(connections).min(1.0) * 1000.0).round() / 1000.0
 }
 
 /// From when until when the certificates in a file are valid, in seconds since 1970: the one that ends first.

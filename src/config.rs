@@ -51,6 +51,23 @@ impl Serialize for Size {
     }
 }
 
+/// How much memory the whole process may use.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Limit {
+    /// What the container may use.
+    Auto,
+    Size(Size),
+}
+impl<'d> Deserialize<'d> for Limit {
+    fn deserialize<D: Deserializer<'d>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s == "auto" {
+            return Ok(Limit::Auto);
+        }
+        Size::deserialize(serde::de::value::StringDeserializer::new(s)).map(Limit::Size)
+    }
+}
+
 /// One address or a list of them.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(from = "OneOrMore")]
@@ -118,6 +135,7 @@ section!(Config {
     max_connections: usize = 10_000,
     backend: Backend = Backend::default(),
     tls: Tls = Tls::default(),
+    memory: Memory = Memory::default(),
     cache: Cache = Cache::default(),
     prefetch: Prefetch = Prefetch::default(),
     pool: Pool = Pool::default(),
@@ -454,6 +472,9 @@ pub enum PackMethod {
     Zstd,
 }
 
+section!(Memory {
+    limit: Option<Limit> = None,
+});
 section!(Cache {
     local_size: Size = Size(256 << 20),
     /// Larger results are passed through and never cached.
@@ -615,6 +636,29 @@ section!(Stats {
 
 /// Settings that older versions had in another place, or for results in FoundationDB.
 /// Were there any?
+/// `"60%"` in `cache.local_size` and `node.size` is a part of `memory.limit`, or of what there is. None = no such thing.
+fn parts(t: &str, whole: impl Fn() -> Option<u64>) -> Result<Option<String>> {
+    let Some(mut all) = t.contains('%').then(|| toml::from_str::<toml::Table>(t).ok()).flatten() else {
+        return Ok(None);
+    };
+    let limit = all.get("memory").and_then(|m| m.get("limit")).cloned();
+    let limit = match limit.and_then(|l| Limit::deserialize(l).ok()) {
+        Some(Limit::Size(s)) => Some(s.0),
+        _ => whole(),
+    };
+    let mut any = false;
+    for (section, name) in [("cache", "local_size"), ("node", "size")] {
+        let Some(v) = all.get_mut(section).and_then(|s| s.get_mut(name)) else { continue };
+        let Some(p) = v.as_str().and_then(|v| v.strip_suffix('%')) else { continue };
+        let p = p.parse::<u64>().ok().filter(|p| (1..=100).contains(p));
+        let p = p.with_context(|| format!("{section}.{name}: from 1% to 100%, or a size"))?;
+        let limit = limit.with_context(|| format!("{section}.{name}: unknown memory; give memory.limit, or a size"))?;
+        *v = format!("{}K", (limit / 100 * p) >> 10).into();
+        any = true;
+    }
+    Ok(any.then(|| all.to_string()))
+}
+
 fn renamed(t: &mut toml::Table) -> bool {
     let Some(fdb) = t.get_mut("fdb").and_then(|f| f.as_table_mut()) else { return false };
     let before = fdb.len();
@@ -678,7 +722,12 @@ impl Admin {
 impl Config {
     /// `change`: what the command line says instead.
     pub fn parse(path: &str, t: &str, change: impl FnOnce(&mut Config)) -> Result<Self> {
-        let mut c: Config = match toml::from_str(t) {
+        let whole = crate::limit::machine;
+        let mut c: Config = match parts(t, whole)
+            .map_err(|e| anyhow!("{path}: {e}"))?
+            .as_deref()
+            .map_or_else(|| toml::from_str(t), toml::from_str)
+        {
             Ok(c) => c,
             Err(e) => {
                 let mut table = toml::from_str(t).unwrap_or_default();
@@ -974,6 +1023,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parts_of_memory() {
+        let of = |t: &str| parts(t, || Some(1 << 30));
+        let get = |t: &str| -> Config { toml::from_str(&of(t).unwrap().unwrap()).unwrap() };
+        let c = get("listen = \":1\"\n[cache]\nlocal_size = \"50%\"\n[node]\nsize = '25%'");
+        let near = |a: u64, mb: u64| a.abs_diff(mb << 20) < 1 << 20;
+        assert!(near(c.cache.local_size.0, 512) && near(c.node.size.0, 256) && c.listen.0 == [":1"]);
+        let c = get("[memory]\nlimit = \"100MB\"\n[cache]\nlocal_size = \"60%\"");
+        assert!(near(c.cache.local_size.0, 60) && c.memory.limit == Some(Limit::Size(Size(100 << 20))));
+        assert!(near(get("memory.limit = \"auto\"\ncache.local_size = \"10%\"").cache.local_size.0, 102));
+        assert!(of("# 50%\ncache.local_size = \"1MB\"").unwrap().is_none());
+        for bad in ["0%", "101%", "x%"] {
+            assert!(of(&format!("cache.local_size = \"{bad}\"")).is_err(), "{bad}");
+        }
+        assert!(parts("node.size = \"5%\"", || None).is_err());
+        assert!(toml::from_str::<Config>("memory.limit = \"much\"").is_err());
+    }
+
     #[test]
     fn example_shows_the_defaults() {
         let c: Config = toml::from_str(include_str!("../funcache.example.toml")).unwrap();

@@ -258,6 +258,7 @@ When a full cache changes a lot it is slower: 8 to 9 million operations per seco
 - **Free memory** goes back to the system after about a second, and is used again until then. The allocator is jemalloc, since that of glibc keeps such memory without a limit.
 - **Statistics of query patterns** use at most 1/16 of `cache.local_size`, between 2 and 64 MB. Those not seen for the longest time leave first.
 - **Cache nodes** do the same with `node.size`.
+- **With `memory.limit`** ([what it does](running.md#memory-in-a-container)) it looks 50 times per second when more than half of it is in use. This is not enough by itself: 2,000 queries at the same moment can bring 300 MB within half a second, a third of it in buffers of the system, which grow to several MB for each connection. So these get a limit, too, and at 92% queries wait for others to finish.
 
 Measured with `cache.local_size = "64MB"`, 24 clients for 50 s on 8 CPUs, one run each. Memory of the process, median during the load and one second after it:
 

@@ -7,6 +7,7 @@
 
 use crate::app::Common;
 use crate::cache::Local;
+use crate::limit::{self, Guard, Stage};
 use crate::shared::store::Store;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -46,6 +47,16 @@ pub fn allocated() -> Option<u64> {
     }
     #[cfg(target_env = "msvc")]
     None
+}
+
+/// Free memory goes back to the system now, instead of in a moment.
+fn give_back() {
+    #[cfg(not(target_env = "msvc"))]
+    // SAFETY: nothing is read or written. 4096 means all arenas.
+    unsafe {
+        let nothing: *mut std::ffi::c_void = std::ptr::null_mut();
+        tikv_jemalloc_sys::mallctl(c"arena.4096.purge".as_ptr(), nothing.cast(), nothing.cast(), nothing.cast(), 0);
+    }
 }
 
 /// Memory in pages that are partly in use, and cannot be given back for that reason.
@@ -192,6 +203,9 @@ impl Collecting {
         if len <= LARGE {
             return true;
         }
+        if limit::at(Stage::Pass) {
+            return false;
+        }
         let more = (len as u64).saturating_sub(self.0);
         let all = COLLECTED.fetch_add(more, Relaxed) + more;
         self.0 += more;
@@ -217,8 +231,11 @@ pub fn watch(common: &Arc<Common>, store: Option<Arc<Store>>) {
     tokio::spawn(async move {
         let mut o = Overhead { base: base + WARM, ..Default::default() };
         let (mut was, mut pace) = (1.0, Pace::default());
+        let (mut guard, mut second) = (Guard::default(), std::time::Instant::now());
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // With a limit, it must be quick.
+            let pause = if common.cfg.memory.limit.is_some() { limit::pause().min(100) } else { 1000 };
+            tokio::time::sleep(Duration::from_millis(pause)).await;
             let Some(now) = process() else { return };
             // Groups without a part of their own have the same one.
             let mut locals: Vec<Arc<Local>> = common.groups.load().iter().map(|a| a.local()).collect();
@@ -228,16 +245,29 @@ pub fn watch(common: &Arc<Common>, store: Option<Arc<Store>>) {
                 locals.iter().map(|l| l.clone() as _).chain(store.iter().map(|s| s.clone() as _)).collect();
             let all = || all.iter();
             let used = all().map(|s| s.used()).sum();
+            let size = all().map(|s| s.size()).sum();
+            let most = guard.look(&common.cfg.memory, now, used, size, common.open.load(Relaxed));
+            let short = most < was;
+            if pause < 1000 && second.elapsed() < Duration::from_secs(1) {
+                if short {
+                    all().for_each(|s| s.squeeze(most));
+                }
+                if limit::at(Stage::Only) {
+                    give_back();
+                }
+                continue;
+            }
+            second = std::time::Instant::now();
             let over = o.note(now, used, common.open.load(Relaxed));
             OVERHEAD.store(over, Relaxed);
-            let p = part(all().map(|s| s.size()).sum(), over);
+            let p = part(size, over);
             // Not for every page that comes or goes. All of them get it, since a cache may be new.
             if (p - was).abs() > 0.01 {
                 was = p;
             }
-            all().for_each(|s| s.squeeze(was));
+            all().for_each(|s| s.squeeze(was.min(most)));
             let holes = holes();
-            if pace.now(holes, all().map(|s| s.size()).sum()) {
+            if pace.now(holes, size) || short && holes > size / 20 {
                 let (all, start) = (all().cloned().collect::<Vec<_>>(), std::time::Instant::now());
                 let work = move || std::thread::spawn(move || compact(&all)).join();
                 let n = tokio::task::spawn_blocking(work).await.ok().and_then(|r| r.ok()).unwrap_or(0);

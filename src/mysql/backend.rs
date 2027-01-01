@@ -167,7 +167,7 @@ impl Backend {
         if net::is_path(to) {
             return UnixStream::connect(to).await.map(Sock::Unix);
         }
-        self.dial_tcp(to).await.map(Sock::Tcp)
+        self.dial_tcp(to).await.map(Sock::from)
     }
     async fn dial_tcp(&self, to: &str) -> std::io::Result<TcpStream> {
         use std::io::{Error, ErrorKind};

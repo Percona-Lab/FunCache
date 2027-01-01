@@ -134,6 +134,7 @@ It works the same way, with these differences:
 - An error ends a transaction in PostgreSQL. If a query fails only there, a new transaction starts there, so that the other queries still run, with a new snapshot.
 - If the other server is a hot standby, it refuses `SERIALIZABLE`. Such a transaction fails there at its first query, which `funcache mirror` shows.
 - Results that a client reads in parts (fetch size) are read at once. Cursors made with `DECLARE` are not sent.
+- While FunCache is short of [memory](running.md#memory-in-a-container), nothing is mirrored.
 - Several statements in one message are not sent, and neither are queries sent in pipelines with `Flush`; `funcache mirror` counts the latter.
 - A query that fails for the client is sent all the same, but not those that follow in its failed transaction.
 - With a [monitoring account](postgresql.md), FunCache refuses to mirror to the database itself also by another address.

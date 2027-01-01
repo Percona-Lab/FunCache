@@ -3,6 +3,7 @@
 use crate::app::{Acquired, App, Job, Msg};
 use crate::cache::{Cmd, Entry, Join, Key, Local, Outcome, Spec, Stored, Times};
 use crate::config::Compress;
+use crate::limit::Stage;
 use crate::limiter::Work;
 use crate::live::Live;
 use crate::log_in;
@@ -401,6 +402,10 @@ enum Next {
 
 async fn refresh(app: &Arc<App>, e: &Arc<Entry>, ran: &mut bool) -> Next {
     let no = |why: &'static str| app.reg.stripes.trace.add(e.key, || Event::NoRefresh { key: e.key, why });
+    if crate::limit::at(Stage::Only) {
+        no("memory");
+        return Next::LetExpire;
+    }
     let spec = &e.spec;
     let policy = app.policy.load_full();
     let Ok(grant) = policy.decide(&spec.ctx.user, &spec.reads, &spec.digest, spec.hints) else {

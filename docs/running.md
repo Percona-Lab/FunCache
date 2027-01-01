@@ -173,9 +173,52 @@ A process that is only a cache node has it on the port of `[health]`, if `metric
 | `RestartNeeded` | settings have changed that only count at the start |
 | `SecretUnreadable` | a file with a password or token cannot be read; its last content is in use |
 | `CertificateExpiring` | less than 14 days, or a sixth of its time, whichever is shorter. `error` when it is over |
+| `MemoryShort` | the process is close to [`memory.limit`](#memory-in-a-container), and does less because of it. `error` if it refuses connections |
 | `OtherWireVersion` | a cache node has another version of the protocol, and this proxy does not use it |
 
 `/metrics` has `funcache_problems` with a line for each code, also at 0, and `funcache_certificate_expires_seconds` for each file.
+
+`load`, and the metric `funcache_load`, say how full the process is, from 0 to 1: the larger of its processor time as a part of what the container may use, over 5 seconds, and its connections as a part of `max_connections`. It is meant for adding and removing proxies automatically. Memory is not in it: a cache that is full does its work.
+
+## Memory in a container
+
+A container that uses more memory than its limit is killed, with all connections. `local_size` alone does not prevent that, since large results on their way and connections come on top. So tell FunCache the limit:
+
+```toml
+[memory]
+limit = "auto"        # that of the container, or a size such as "512MB"
+
+[cache]
+local_size = "60%"    # of the limit
+```
+
+Without `memory.limit`, nothing changes. `"auto"` finds the limits of Docker, Kubernetes and systemd (`MemoryMax`), also if one is set for the whole pod. FunCache looks 10 to 50 times per second how much counts for the limit, including what the system needs for connections, and the closer it gets, the more it does:
+
+| In use | What FunCache does |
+|---|---|
+| 80% | caches get smaller, and grow again later |
+| 88% | no refreshes ahead of time, and no [mirroring](mirroring.md) |
+| 92% | large results go to clients without being collected for the cache. Queries that need the database wait until it is less, at most a second, but not in transactions |
+| 95% | new connections are refused, as with `max_connections`. Open ones go on |
+
+The system also holds data for connections: results that have arrived and clients have not read yet. With `memory.limit`, this is at most a sixteenth of the limit in each direction if all connections are busy, but never less than 64 KB for one.
+
+Each step is in the log, and from 88%, or when caches have less than half of their size, `MemoryShort` is in [`/v1/state`](#state-for-programs). `funcache_memory_bytes` has `limit` and `counted`, which is what counts for it.
+
+`cache.local_size` and `node.size` can be a percentage: of `memory.limit`, or without it, of the limit of the container, or the memory of the machine. This is worked out at the start and when the configuration is read again.
+
+**Which limit for the container?** The program needs about 15 MB, and a client that also has a connection to the server 30 KB, with what the system needs for it. TLS adds 15 KB on each side. (1 January 2027, MySQL, 500 connections.) Results on their way need more, the larger they are. With `memory.limit`, `local_size` is an upper limit that is not always reached, so the limit does not need to be exact:
+
+| `local_size` or `node.size` | Connections | Limit of the container, at least |
+|---|---|---|
+| 64 MB | 1,000 | 192 MB |
+| 256 MB | 2,000 | 512 MB |
+| 1 GB | 10,000 | 2 GB |
+| 4 GB | 10,000 | 6 GB |
+
+With these, caches keep their whole size while all connections are open and use TLS on both sides. Tested with the second line: 2,000 connections, half of them with TLS, that read results of 1 KB to 8 MB, some of them slowly, for an hour.
+
+If the container has a limit for processors, FunCache has as many `threads` as that, unless you set another number.
 
 ## The cluster file of FoundationDB
 

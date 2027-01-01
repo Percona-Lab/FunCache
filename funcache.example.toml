@@ -118,8 +118,13 @@ mode = "on"
 # cert = "/etc/funcache/server-cert.pem"
 # key = "/etc/funcache/server-key.pem"
 
+[memory]
+# In a container: "auto" is its limit for memory, or give a size. FunCache then does less when it gets close to it, instead
+# of being killed: smaller caches first, and no new connections last. See "Memory in a container" in docs/running.md.
+# limit = "auto"
+
 [cache]
-# Memory for results, at least 1MB. What the process loses to fragmentation, statistics and the like is taken from it, down to
+# Memory for results, at least 1MB, or a percentage of memory.limit, such as "60%". What the process loses to fragmentation, statistics and the like is taken from it, down to
 # a quarter: see "Memory" in docs/design.md. Besides, the program takes about 15 MB, and 14 KB for each connection.
 # A result that is larger than this stays out of local memory; each takes about 1 KB more than its data.
 local_size = "256MB"
