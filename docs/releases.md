@@ -26,6 +26,8 @@ A new version of FunCache ends the connections of the proxy that it replaces, an
 
 Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together; rules and settings stay. While both run with a shared cache, a client of an old proxy can get a result with warnings, and `SHOW WARNINGS` there does not know them.
 
+Queries with a comment between two words, such as `SELECT /* page 7 */ a`, have a new key in the cache: their shared results are not found once.
+
 ### New
 
 - **[One caching tier for many tenants](tenants.md)**: how applications, teams or customers share a cache, which limits each can have, and what is not separated. Assistants read it as `funcache://docs/tenants`.
