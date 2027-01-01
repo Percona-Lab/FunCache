@@ -8,6 +8,8 @@ Most caches belong to one application. FunCache is made to be shared: the applic
 - **A shared tier behind them** keeps the results of expensive queries. Each of those runs once for all servers of the tenant. Its memory is bought, watched and extended once, and not for every application.
 - **Limits for each tenant** decide how much of both it can take, and how much load it can put on its database.
 
+**Nothing to be installed on the application servers?** Then they connect to the shared tier directly, and its servers hold both caches. Each tenant can choose: [the two ways to deploy it](deployment.md).
+
 Without the shared tier, all of this works too, on a single proxy.
 
 ## What is a tenant?

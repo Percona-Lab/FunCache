@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | **Multi-tenant** | teams, applications or customers share one tier, each with [limits of its own](tenants.md) for cache size, query volume, database load and connections |
-| **Two tiers** | a local cache on each application server for the fastest answers, and [cache nodes](shared-cache.md) that share the results of expensive queries |
+| **Two tiers** | a local cache on each application server for the fastest answers, and [cache nodes](shared-cache.md) that share the results of expensive queries. Or [the shared tier only](deployment.md#central-proxies), with nothing installed on the application servers |
 | **Multi-protocol** | the same program, rules, limits and cache nodes for MySQL, MariaDB, [PostgreSQL](postgresql.md) and [MongoDB](mongodb.md) |
 | **AI-native** | a built-in [MCP server](mcp.md) and skills: an assistant finds what is worth caching, explains, and sets rules and limits |
 

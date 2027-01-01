@@ -7,7 +7,7 @@
 ![Three tenants with different databases. Each application server has a FunCache with a local cache. All of them share a tier of cache nodes, in which every tenant has a limit. An AI assistant is connected through MCP](docs/assets/shared-tier.svg)
 
 - **Multi-tenant**: teams, applications or customers share one caching tier, and each gets [limits of its own](docs/tenants.md): cache size, query volume, load on the database, connections. What each one uses is always counted.
-- **Two tiers**: a small local cache on each application server for the queries where every microsecond counts, and [cache nodes](docs/shared-cache.md) that share the results of expensive ones.
+- **Two tiers**: a small local cache on each application server for the queries where every microsecond counts, and [cache nodes](docs/shared-cache.md) that share the results of expensive ones. Or [the shared tier only](docs/deployment.md#central-proxies), with nothing installed on the application servers.
 - **Multi-protocol**: the same program, rules, limits and cache nodes for MySQL, MariaDB, PostgreSQL and MongoDB.
 - **AI-native**: a built-in [MCP server](docs/mcp.md) with which an assistant finds what is worth caching, explains, and sets rules and limits, and skills that teach it to use the cache in your code.
 

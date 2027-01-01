@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" role="img" aria-label="Two ways to deploy. Left: FunCache with a local cache on each application server, and a shared tier of cache nodes for expensive queries. Right: nothing on the application servers; they connect over the network to servers that each run FunCache and a cache node in one process."><style>
+text{font:13.5px system-ui,-apple-system,'Segoe UI',sans-serif;fill:#52514e}.h{font-weight:650;font-size:17px;fill:#0b0b0b}.b{font-weight:600;font-size:14.5px;fill:#0b0b0b}.s{font-size:13px}
+.bg{fill:#fcfcfb}.p{fill:#f1f0ec;stroke:#d6d5cf}.c{fill:#fff;stroke:#c3c2b7}.g{fill:#f1f0ec}.f{fill:#e4e3dd}
+.t1{fill:#2a78d6}.t2{fill:#eb6834}.t3{fill:#1baf7a}.k1{fill:#2a78d622;stroke:#2a78d6}.k2{fill:#eb683422;stroke:#eb6834}.k3{fill:#1baf7a22;stroke:#1baf7a}
+.w{stroke:#6f6e69;stroke-width:1.6;fill:none}.m{fill:#6f6e69}
+@media (prefers-color-scheme:dark){text{fill:#c3c2b7}.h,.b{fill:#fff}.bg{fill:#1a1a19}.p{fill:#262624;stroke:#4a4a47}.c{fill:#1f1f1e;stroke:#4a4a47}.g{fill:#33332f}.f{fill:#3a3a37}
+.t1{fill:#3987e5}.t2{fill:#d95926}.t3{fill:#199e70}.k1{fill:#3987e533;stroke:#3987e5}.k2{fill:#d9592633;stroke:#d95926}.k3{fill:#199e7033;stroke:#199e70}.w{stroke:#9b9a93}.m{fill:#9b9a93}}
+</style><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" class="m"/></marker></defs>
+<rect width="100%" height="100%" rx="10" class="bg"/>
+<rect x="16" y="16" width="452" height="488" rx="12" class="p"/>
+<text x="34" y="46" class="h">Local cache on the application servers</text>
+<text x="34" y="66">the fastest</text>
+<rect x="34" y="84" width="204" height="128" rx="8" class="c"/>
+<text x="48" y="106" class="s">Application server 1</text>
+<rect x="48" y="116" width="176" height="30" rx="6" class="g"/>
+<text x="136" y="136" class="b" text-anchor="middle">Application</text>
+<path d="M136 146L136 160" class="w" marker-end="url(#a)"/>
+<rect x="48" y="162" width="176" height="40" rx="6" class="k1"/>
+<text x="136" y="180" class="b" text-anchor="middle">FunCache</text>
+<text x="136" y="196" class="s" text-anchor="middle">local cache</text>
+<rect x="246" y="84" width="204" height="128" rx="8" class="c"/>
+<text x="260" y="106" class="s">Application server 2</text>
+<rect x="260" y="116" width="176" height="30" rx="6" class="g"/>
+<text x="348" y="136" class="b" text-anchor="middle">Application</text>
+<path d="M348 146L348 160" class="w" marker-end="url(#a)"/>
+<rect x="260" y="162" width="176" height="40" rx="6" class="k1"/>
+<text x="348" y="180" class="b" text-anchor="middle">FunCache</text>
+<text x="348" y="196" class="s" text-anchor="middle">local cache</text>
+<rect x="34" y="436" width="416" height="50" rx="8" class="c"/>
+<text x="242" y="467" class="b" text-anchor="middle">Databases</text>
+<rect x="492" y="16" width="452" height="488" rx="12" class="p"/>
+<text x="510" y="46" class="h">Nothing on the application servers</text>
+<text x="510" y="66">the simplest to roll out</text>
+<rect x="510" y="84" width="204" height="128" rx="8" class="c"/>
+<text x="524" y="106" class="s">Application server 1</text>
+<rect x="524" y="138" width="176" height="40" rx="6" class="g"/>
+<text x="612" y="163" class="b" text-anchor="middle">Application</text>
+<rect x="722" y="84" width="204" height="128" rx="8" class="c"/>
+<text x="736" y="106" class="s">Application server 2</text>
+<rect x="736" y="138" width="176" height="40" rx="6" class="g"/>
+<text x="824" y="163" class="b" text-anchor="middle">Application</text>
+<rect x="510" y="436" width="416" height="50" rx="8" class="c"/>
+<text x="718" y="467" class="b" text-anchor="middle">Databases</text>
+<rect x="34" y="284" width="292" height="92" rx="8" class="c"/>
+<text x="48" y="306" class="s">Shared tier</text>
+<rect x="48" y="316" width="84" height="46" rx="6" class="k3"/>
+<text x="90" y="344" class="b" text-anchor="middle">Node</text>
+<rect x="138" y="316" width="84" height="46" rx="6" class="k3"/>
+<text x="180" y="344" class="b" text-anchor="middle">Node</text>
+<rect x="228" y="316" width="84" height="46" rx="6" class="k3"/>
+<text x="270" y="344" class="b" text-anchor="middle">Node</text>
+<path d="M136 216L136 280" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="146" y="253" class="s">expensive queries</text>
+<path d="M390 216L390 432" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="380" y="412" class="s" text-anchor="end">everything else</text>
+<rect x="510" y="272" width="416" height="116" rx="8" class="c"/>
+<text x="524" y="294" class="s">Shared tier: FunCache and cache node in one</text>
+<rect x="524" y="304" width="124" height="72" rx="6" class="k3"/>
+<text x="586" y="326" class="b" text-anchor="middle">Server 1</text>
+<text x="586" y="346" class="s" text-anchor="middle">local cache</text>
+<text x="586" y="364" class="s" text-anchor="middle">and shared part</text>
+<rect x="656" y="304" width="124" height="72" rx="6" class="k3"/>
+<text x="718" y="326" class="b" text-anchor="middle">Server 2</text>
+<text x="718" y="346" class="s" text-anchor="middle">local cache</text>
+<text x="718" y="364" class="s" text-anchor="middle">and shared part</text>
+<rect x="788" y="304" width="124" height="72" rx="6" class="k3"/>
+<text x="850" y="326" class="b" text-anchor="middle">Server 3</text>
+<text x="850" y="346" class="s" text-anchor="middle">local cache</text>
+<text x="850" y="364" class="s" text-anchor="middle">and shared part</text>
+<path d="M614 216L614 268" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M826 216L826 268" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="720" y="246" class="s" text-anchor="middle">over the network</text>
+<path d="M718 392L718 432" class="w" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="728" y="416" class="s">not in a cache</text>
+</svg>

@@ -1,8 +1,14 @@
 # Where to run FunCache
 
-- [On each application server, with a shared tier](#on-each-application-server): the fastest, and what we recommend for more than one application server
-- [On one application server, without FoundationDB](#one-application-server)
-- [A few central proxies](#central-proxies)
+![Two ways to deploy. Left: FunCache with a local cache on each application server, and a shared tier of cache nodes for expensive queries. Right: nothing on the application servers; they connect over the network to servers that each run FunCache and a cache node](assets/deployment-options.svg)
+
+| | Where | Choose it if |
+|---|---|---|
+| **[Local cache and shared tier](#on-each-application-server)** | FunCache on each application server, cache nodes behind them | you can install something there. The fastest, and what we recommend for more than one application server |
+| **[Shared tier only](#central-proxies)** | a few servers, each FunCache and cache node in one | you do not want to install anything on the application servers, or cannot, as with functions in the cloud |
+| **[One application server](#one-application-server)** | FunCache on it, without cache nodes and FoundationDB | there is only one |
+
+**You can mix the first two**: applications that need the fastest answers get a local FunCache, and all others connect to the servers of the tier. They share results, rules and limits.
 
 All of them use the same program and settings. You can start with one and change later. Several applications, teams or customers can share one tier, each with limits: [One caching tier for many tenants](tenants.md).
 
@@ -108,10 +114,32 @@ expensive queries by itself.
 
 ## Central proxies
 
-Some FunCache servers behind a load balancer, for all applications. Choose this if you cannot install anything on the application servers, as with functions in the cloud, or if there are hundreds of small ones whose local caches would hold little.
+The application servers only change the address they connect to. Behind it are a few servers, for example three, and each is a FunCache and a cache node in one process:
 
-- Each answer takes a trip over the network, so it gains less for queries that are fast anyway.
-- One local cache serves many application servers, so it finds more, and the shared cache matters less. With two or more proxies it still keeps them from running the same query.
-- Use TLS between the application and FunCache, and see [how many connections one takes](connections.md).
+```toml
+listen = "0.0.0.0:3306"
 
-Both can be combined: with the same FoundationDB cluster and prefix, they share rules and expensive results.
+[backend]
+address = "db.internal:3306"
+
+[cache]
+local_size = "256MB"                     # what this server answers by itself
+
+[fdb]
+cluster_file = "/etc/foundationdb/fdb.cluster"
+
+[node]                                   # this makes it a cache node as well
+listen = "10.0.0.5:3390"                 # an address of this machine that the others reach
+size = "8GB"                             # its part of the shared cache
+```
+
+- **An application can connect to any of them.** A result that one has made is found by the others, and an expensive query runs once for all. Distribute the connections with a load balancer, DNS, or a list of addresses in the driver.
+- **Most of the memory should go to `node.size`.** Each shared result is on one node only, while each server keeps its own copy of the popular ones in `local_size`. A small local cache is still worth having: it answers without asking another server.
+- **If a server is lost**, its connections end and the clients connect to another one. Its part of the shared results has to be made again. In our test with three such servers, no query through the others failed.
+- **Each answer takes a trip over the network**, usually 0.1 to 0.5 ms, where a local FunCache takes about 0.02 ms. So it gains less for queries that are fast anyway.
+- **Fast queries are not shared by default**: each server runs them once for its own cache. With `share = "always"` in `[shared]`, they run once for all servers as well. This is worth it more often here than with many local caches, because there are only a few servers.
+- **Use TLS** between the application and FunCache, and see [how many connections one takes](connections.md).
+
+Proxies and cache nodes can also run on separate machines: leave out `[node]`, and start the nodes [on their own](shared-cache.md#set-it-up). Choose this if they need to grow independently.
+
+**To add a local cache later** for one application, install FunCache [on its servers](#on-each-application-server) with the same `[fdb]` and, if you use them, the same name of the server group. It finds the nodes by itself.
