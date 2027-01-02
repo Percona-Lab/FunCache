@@ -1,320 +1,269 @@
-# Security profiles for shared FunCache deployments
+# Security profile for shared FunCache deployments
 
-**Draft for review · based on main at 8f17894 · no runtime changes**
+**Reviewed draft, revision 2 · checked against main at 8f17894 · no runtime changes**
 
-Decide first whether to ship an offline production check. It lets an operator answer
-“Can I put this configuration on a shared network?” before starting a proxy.
-The larger decision is what to do when a proxy cannot establish how recently it
-checked a user's permissions. We propose passing queries to the database under
-the user's own identity while cache use is suspended.
+Revision 1 asked for a review with a verdict for each decision. This revision has the verdicts, and the design is changed to match them.
+Everything new here (options, fields, names) is a proposal. Nothing changes for an installation that does not opt in.
 
-All new options, output fields and policy names below are proposals. Existing
-installations keep their behavior until an operator opts in. Each milestone
-requires its own implementation review.
+**In short**
 
-## 1. Decisions for the reviewing agent
+| Milestone | Verdict | Why |
+|---|---|---|
+| **A**: `funcache check --security-profile production` | **Go**, with the changes in §3 | Small, offline, and uses the parser that exists. As drafted it could never have exited with 0 |
+| **B**: requirements that a running proxy enforces | **No-go as one package.** Three parts of it can ship alone | Roles and durable audit are large, and nobody has asked for them yet. The gaps below them are small and real |
+| **C**: bounded age of authorization | **No-go until its blockers are solved**, and smaller than drafted | Most of it exists. One number can replace two modes and the state machine |
 
-Review the contracts below against the linked documentation and the current
-configuration parser, reload path and integration fixtures. Return a table with
-one row per decision, a verdict (accept, amend or defer), a repository reference,
-a compatibility consequence and the test that would settle any uncertainty.
+Ship first, in this order: client TLS that can be *required*, a log of administrative changes, milestone A, then tokens for one server group.
 
-1. Can the current offline checker and runtime use one policy evaluator without
-   opening sockets during validation? Identify inputs only the runtime can know.
-2. Should production require verified backend connections even on loopback?
-   Check the PostgreSQL channel binding and local deployment cases.
-3. Is the proposed per-protocol evidence of freshness sufficient for a stated
-   time bound? List unsupported combinations explicitly. Recommend deferral
-   where a bound cannot be measured.
-4. Can a scoped administrator reconcile rules without acquiring authority over
-   other tenants? Cover the existing emergency operations and managed rules.
-5. Which controls can ship independently? Specify migration steps for an
-   existing fleet with mixed versions, including any required restart.
+## 1. Decisions
 
-Finish with a go or no-go decision for milestone A and separate blockers for
-B and C. Review the design only. Use synthetic fixtures for any test proposals.
-Do not change running services or publish configuration or credentials.
+| # | Decision | Verdict | What the code does today | Compatibility | Test that settles it |
+|---|---|---|---|---|---|
+| 1 | One evaluator for the offline check and the running proxy | **Accept** | `funcache check` already uses the parser of the proxy, reads certificates, and opens no port ([reload.rs](../src/reload.rs), `check`). Only a running proxy knows what is listed under *At runtime* in §3 | none: a new flag | A2 |
+| 2 | Verified backend connections, even on loopback | **Amend**: exempt Unix sockets and loopback | `verify` with a Unix socket is refused as a mistake. Loopback and sockets are the [recommended deployment](../docs/deployment.md). Verifying them protects from nobody who is not on the machine already | none | A4, B2 |
+| 3 | Evidence of freshness for each protocol | **Amend** for MySQL, MariaDB, PostgreSQL. **Defer** the bound for MongoDB | Following changes ends the results of a user who loses privileges, but the sign of life covers only the change stream. Details in §5 | opt-in setting | C1 to C4 |
+| 4 | An administrator for one tenant | **Defer roles.** Accept a token for one server group | Two tokens, both for all groups. The owner of a rule is a name that the caller chooses, so [managed rules](../docs/managed-rules.md) prevent accidents and are no permission check | new settings; older versions refuse the file | B3 |
+| 5 | What can ship alone, with mixed versions | **Accept**: the four items above and all of §7 | A version refuses a file with a setting that it does not know | replace all proxies first, then use the setting (§6) | B1 |
 
-## 2. Scope and compatibility
+### What else the review changed
 
-A [tenant](../docs/tenants.md) can be a server group, a database user within
-one, or both. A user sharing group is a separate, explicit grant to reuse
-results across identities. Treat proxy operators, database administrators and
-FoundationDB operators as trusted for the infrastructure they control.
-Profiles cannot isolate data from an administrator of the underlying storage.
-Use separate clusters for separate administrative trust domains.
+- **Client TLS cannot be required today.** `tls.mode` is `on` (offered) or `off`. A client that does not ask for TLS gets a plain connection. So NET01 needs a new value first, and this is useful without any profile.
+- **Administrative changes are not recorded.** No log line says who changed a rule. This matters more than a durable queue for it.
+- **`strict` is dropped for now.** It asked for things that do not exist (durable audit, roles, a second authorization mode). A profile that no configuration can pass helps nobody. `production` can be stricter in a later schema.
+- **MCP with changes stays allowed** if it is authenticated. An assistant has no more power than the HTTP interface with the same token, so forbidding it alone closes nothing. Who wants less has the read-only token and `admin.mcp = "read"`.
+- **A mistake in one server group does not reject the whole file.** One tenant could then block the changes of all others. See §4.
+- **Missing in the matrix:** passwords that go to a server in the open, and logs with values of queries. Both are added.
 
-The database remains responsible for login and authorization. A bounded delay
-in observing changes is different from checking permissions on every read.
-Applications requiring the latter must send those reads to the database.
-Profiles do not change transaction semantics, database session lifetimes,
-or the database's own rules for already open sessions.
+## 2. Scope
 
-### Proposed policy matrix
+A [tenant](../docs/tenants.md) is a server group, a database user within one, or both. Operators of proxies, databases and FoundationDB are trusted
+with what they run: **who can read FoundationDB can read all shared results**. Use separate clusters where that is not acceptable.
 
-Each cell is a requirement unless marked advisory. Apply checks to every active
-listener, server group and configured destination, including inherited settings.
-An unused feature has no prerequisites. An unsupported required control blocks
-enforcement for that configuration.
+The database decides about logins and privileges. FunCache keeps no passwords and passes each login on. A client that must have its permission checked
+for every read sends it to the database, with `/* sqlcache: off */`.
 
-| ID | Control | production | strict |
-| --- | --- | --- | --- |
-| NET01 | Database links | Require client TLS with configured certificate and key. Verify server identity and chain for backends and mirrors | Same |
-| ADM01 | Admin listener | Authenticate on every address. Require HTTPS outside loopback | Authenticate and require HTTPS everywhere |
-| ADM02 | MCP | Allow read or off | Off |
-| OBS01 | Health listener | Keep unauthenticated metrics disabled | Same |
-| SEC01 | Configured passwords and tokens | Recommend file sources | Require file sources |
-| FDB01 | Shared storage | Require TLS endpoints, client credentials and server identity policy | Same |
-| ISO01 | Sharing between users | Explicit membership approved by a group administrator | Disallow sharing |
-| ISO02 | Tenant capacity | Recommend explicit memory and connection limits | Require positive bounds for each tenant, including new users via defaults |
-| REV01 | Authorization changes | Require tracked or strict mode for cached groups | Require strict mode |
-| LOG01 | Administrative audit | Enable structured events | Also require durable recording of administrative changes |
+### What somebody keeps who has lost a privilege
 
-Omitting a profile preserves today's defaults, including the behavior of
-[the example configuration](../funcache.example.toml). Do not label that
-configuration production-ready. Profile selection validates effective settings.
-It never silently changes a listener, enables tracking or installs a certificate.
+This is the threat of milestone C, and it is narrower than it sounds. A new connection always logs in at the server. Without following changes, what remains is:
 
-## 3. Milestone A — offline assessment
+| | For how long |
+|---|---|
+| Results that this user's own queries have stored | until the TTL ends |
+| The same results with *new* data, if an account for refreshes is set (`prefetch.user`) | up to `prefetch.max_age` (10 min) |
+| Results of other members of the same user group | **until somebody changes the rule** |
 
-Extend [funcache check](../docs/running.md) using the existing parser and
-configuration resolution rules. A separate check-security command would
-duplicate the operator workflow.
+With changes followed, the first two end as soon as FunCache has read the change. The third stays, with a warning in the log: it is the main gap.
+
+### Controls of `production`
+
+Each applies to every listener, server group and destination that is in use. What is not used needs nothing.
+*Exempt* means a Unix socket or a loopback address.
+
+| ID | Control | Requirement | Can be checked today |
+|---|---|---|---|
+| NET01 | Clients | TLS required, with a configured certificate. Exempt: local listeners | no: needs `tls.mode = "required"` |
+| NET02 | Database servers and mirrors | `tls = "verify"`. Exempt: local addresses | yes |
+| NET03 | Passwords | `backend.cleartext_logins` is off | yes |
+| ADM01 | Admin interface | A token on every address. HTTPS unless the address is loopback | yes |
+| ADM02 | MCP | Advisory: `read` or `off`, if people do not review what assistants change | yes |
+| OBS01 | Health port | No metrics on that of a proxy. Advisory for a cache node | yes |
+| SEC01 | Passwords and tokens | Advisory: from files | yes |
+| FDB01 | FoundationDB | All coordinators with `:tls`; certificate, key and authority are set | mostly, see §3 |
+| ISO01 | Results shared between users | Advisory: list the user groups, for a person to confirm | only at runtime |
+| ISO02 | Limits | Advisory: memory and connections for each group | files only |
+| REV01 | Lost privileges | Changes are followed (`invalidation.enabled`) in groups that use the cache | setting yes, result at runtime |
+| LOG01 | Administrative changes | Recorded in the log | no: needs the log |
+| LOG02 | Values of queries | Log level `info` or above | the start value only |
+
+Reasons for the less obvious ones:
+
+- **NET01, PostgreSQL.** libpq, JDBC, Npgsql and pgx bind the login to the certificate if both sides have TLS. This works if FunCache has the [certificate and key of the server](../docs/postgresql.md#logins). There is one `[tls]` section for
+  the process, so several servers with different keys do not fit into one proxy. With a managed database, clients need `channel_binding=disable`. This weakens the login, and the check must say so and not only print *pass*.
+- **Cache nodes** need no control of their own. Their traffic has TLS 1.3, with a certificate and a secret from FoundationDB. So FDB01 protects it as well.
+- **OBS01.** `/metrics` of a proxy has names of users and texts of queries. A process that is only a cache node has no admin interface, and its [state and metrics](../docs/running.md#state-for-programs) are only on the health port.
+  A requirement would leave operators blind. An optional token for that port would allow a requirement later.
+- **ADM01 on loopback.** Without a token, every program on the machine has full access. HTTPS on loopback would add nothing.
+- **REV01 with `writes = true`** does not pass: privileges changed elsewhere are not noticed.
+
+## 3. Milestone A: the check
 
 ```sh
 funcache check -c funcache.toml --security-profile production --format json
 ```
 
-- With no new flags preserve legacy output and status. Accept production
-  and strict for assessment. Unknown names are invocation errors.
-- Read local configuration, referenced files and relevant FoundationDB client
-  settings. Do not start listeners, contact services, query live rules, resolve
-  DNS or write state. Use the same defaults and group overrides as startup.
-- Report every applicable control. Use pass, warn, fail and unknown. Report
-  unknown for runtime-only evidence and for requirements not implemented yet.
-  Include a coverage flag so automation can distinguish a clean offline check
-  from full deployment verification. Omit inapplicable controls.
-- Exit 0 if all applicable required checks pass, 1 if any fail, 2 for invocation,
-  parse or unreadable configuration errors, 3 for incomplete required evidence
-  with no failure. Precedence is 2, 1, 3, 0. Advisory warnings alone return 0.
-  Missing required settings are policy failures. Never treat unknown as pass.
-- JSON output is one object on stdout. Sort findings by control and scope.
-  Use stable reason codes, configuration key paths and remediation text.
-  Use ordinal group identifiers. Exclude raw file contents, DSNs, query text,
-  credentials, key material and environment values from all diagnostics.
-  Text output must carry the same decisions.
+- Without the new flags, output and exit status stay as they are.
+- It reads the configuration, the files that it names, the cluster file, and the `FDB_TLS_*` variables. It opens no connection, resolves no name and writes nothing.
+- It uses the settings as the proxy would: with defaults, and with what groups inherit.
+- Several problems are reported together, not only the first.
 
-Example excerpt for a remote admin listener with authentication and no TLS
-(other findings omitted).
+**Exit status**
+
+| | |
+|---|---|
+| 0 | no requirement failed |
+| 1 | a requirement failed, **or the file is not valid** |
+| 2 | wrong command line, such as an unknown profile |
+
+Revision 1 had 2 for invalid files and 3 for *unknown*. But `funcache check` already gives 1 for an invalid file and 2 for a wrong command line, and a program would get two answers for the same file.
+And some evidence exists only at runtime, always. So every check would have ended with 3, and 0 could not be reached. What was not checked is now a list of its own, which does not change the status.
 
 ```json
 {
   "schema": 1,
   "profile": "production",
-  "coverage_complete": false,
+  "passed": false,
   "findings": [
-    {
-      "id": "ADM01",
-      "scope": "admin",
-      "status": "fail",
-      "reason": "https_required",
-      "key": "admin.tls",
-      "remediation": "Configure a certificate and key for this listener."
-    }
+    { "id": "ADM01", "scope": "admin", "status": "fail", "reason": "https_required",
+      "key": "admin.tls", "remediation": "Configure a certificate and key for this listener." }
+  ],
+  "not_checked": [
+    { "id": "REV01", "scope": "group:shop", "reason": "only_at_runtime" }
   ]
 }
 ```
 
-Ship with an annotated example, a checklist for runtime evidence and a migration
-guide. Link to [file rotation and TLS](../docs/running.md), [MCP access](../docs/mcp.md)
-and [shared cache operations](../docs/shared-cache.md). The first release can
-report partial coverage. It must not advertise runtime enforcement.
+`status` is `pass`, `warn` or `fail`. A requirement that this version cannot check is in `not_checked` with the reason `not_supported`; it must never look like a pass. Findings are sorted by `id` and `scope`. Groups have their names, since an operator with 50 of them
+cannot use a number; names of groups are already in metrics and logs.
 
-## 4. Milestone B — enforce deployment policy
+**No secrets in the output.** No contents of files, passwords, tokens, keys or values of environment variables. Diagnostics name the setting and the line.
 
-Proposed persistent selection is `[security]` with `profile = "production"`
-or `"strict"`. The check flag can assess a different profile without editing
-the file. Startup uses only the file. Changing or removing an active profile
-requires a restart. Reject unknown profiles and unsupported capabilities
-before binding any listener.
+**At runtime.** These cannot be known from files:
 
-Validate the complete candidate at startup and on reload. With a profile active,
-a policy failure rejects the entire candidate, even when partial group reload
-is configured. Keep the previous configuration, emit a reason code and report
-the rejection in status. Recheck the effective rules on each managed or live
-change before publication. Reject the entire change atomically on failure.
-A runtime dependency becoming unavailable uses the state transitions in §5.
+- the identity of a server that answers, and whether the coordinators in the cluster file are still those in use;
+- rules, limits and user groups that are in FoundationDB;
+- whether changes are followed, for which databases, and whether the account may see users and roles;
+- the log level now, and the environment of the real process, if the check runs elsewhere, as in CI. There, missing `FDB_TLS_*` variables are `not_checked`, not `fail`.
 
-### Transport and secret lifecycle
+So the second step of A is the same evaluator in the running proxy, read-only: `GET /v1/security` and `funcache security`, with the same JSON. That answers for the deployment what the offline check answers for the file. It changes nothing and blocks nothing.
 
-- For NET01, distinguish offering TLS from requiring it. Verify identity against
-  the configured destination name and trust roots. Do not silently downgrade.
-  Include monitoring, prefetch and change tracking connections in the inventory.
-  Test [PostgreSQL channel binding](../docs/postgresql.md) with supported
-  drivers before claiming support. Defer incompatible configurations explicitly.
-- For ADM01, wildcard binds count as remote. Preserve separate read and write
-  credentials. Use the existing file rotation overlap for planned replacements.
-  Report reload failures and certificate expiration without printing secrets.
-  Keep a last valid certificate only while valid. Reject new TLS handshakes
-  after expiry. Document emergency credential revocation separately from rotation.
-- For FDB01, check every coordinator address for the TLS suffix and require
-  configured client certificate, key, CA and peer verification criteria.
-  Local checks cannot prove the identity of a remote peer. Confirm connectivity
-  and verification at runtime before using shared results. Document cluster
-  network restrictions, encrypted storage and backup ownership as operator tasks.
-- For OBS01, keep liveness and readiness distinct from protected metrics. Use
-  authenticated admin metrics for dashboards. Treat captures and query samples
-  as sensitive exports with explicit access and an operator-set deletion date.
+## 4. Milestone B: enforcement
 
-### Administrative authority
+### Parts that can ship alone
 
-Use a server-side permission check shared by HTTP, CLI and MCP. Effective
-authority is the intersection of credential scope, role, transport policy,
-MCP mode where applicable, and [managed rule ownership](../docs/managed-rules.md).
-Unclassified actions are denied for scoped identities. A client-side read-only
-flag can narrow authority. It cannot grant it.
+1. **`tls.mode = "required"`.** A client without TLS gets the error of its protocol before it sends a password. Unix sockets are exempt. PostgreSQL clients ask for TLS first, so refusing is easy; for MySQL the
+   check belongs before the login is passed on, as with `require_secure_transport`.
+2. **A log of administrative changes.** One line for each change by HTTP, command or MCP, and for each reload: time, token, source, action, server group, name of the rule, version before and after, and result. Also refused ones. No values of queries, no
+   bodies, no secrets. It uses the log that exists (`FUNCACHE_LOG_FORMAT=json`), with a target of its own, so that it can be sent elsewhere. Each token gets a name for it.
+3. **Tokens for one server group.** `[[admin.token_for]]` with a name, a token file, a list of groups, and `read` or `change`.
+   - Routes for one group check the list. Everything for the process is refused: `reload`, `log`, `trace`, `purge`, and `/metrics`. A new route is refused until somebody has decided.
+   - The token may set rules, flush, and use the emergency operations `suspend` and `blocked` in its groups.
+   - It may not change the limits of the group itself, which protect others from it, and not put users into a user group.
+   - Each proxy checks tokens by itself, so all proxies need the same ones.
+   - Most changes name one server group already; `import` can have several, and is refused as a whole if one of them is not allowed. Reading without a group means all groups, and for this token only its own.
+These need no profile. The five roles of revision 1 wait until users ask for more than *read* and *change*.
 
-| Proposed role | Allowed operations |
-| --- | --- |
-| Observer | Aggregate health and metrics within scope |
-| Analyst | Observer plus normalized query reports within scope |
-| Operator | Observer plus scoped flush and refresh |
-| Tenant administrator | Analyst and operator plus rules and quotas within delegated bounds |
-| Administrator | Global configuration, assignments, exports and emergency operations subject to profile |
+### The profile
 
-Require an explicit group for scoped actions. Reject a bulk operation spanning
-unassigned groups before changing any group. Exclude raw captures, identity
-management and sharing grants from tenant roles by default. Grant sharing
-approval separately to an administrator responsible for the whole server group.
-Preserve existing full and read tokens under the legacy configuration. Require
-distinct principal IDs for automation and people under enforced profiles.
-A preview of a proposed change must not mutate state. Reauthorize at apply time.
+The proxy refuses to start, or to use a changed file, if a requirement fails.
 
-### Audit events
+- **Chosen by `FUNCACHE_SECURITY_PROFILE` or `--security-profile`**, for `check` and `serve` alike, before there is a setting in the file. An older version would refuse the whole file because of an unknown `[security]` section, which makes a rolling upgrade or a way back impossible. The same was done for `skip_invalid_groups`.
+- **A changed file** with a failure for the process is not used, as with any other mistake in it today.
+- **A failure in one group** follows the setting [`skip_invalid_groups`](../docs/running.md). Off, the whole file is refused. On, this group keeps the settings that it had, which have passed, or is not served if it is new, and the state has `GroupInvalid`. So no group ever runs with settings that failed, and no tenant can hold up the others.
+- **Rules in FoundationDB are not blocked** by the profile. Other proxies, perhaps without it, share them. They are findings at runtime.
+- **If something fails later**, such as FoundationDB being away, the proxy goes on as it does today. The profile is about configuration.
 
-Write versioned JSON with UTC time, event ID, principal ID, source (HTTP, MCP,
-reload or internal), action, opaque scope ID, decision, reason code and policy
-revision. Record administrative decisions, changes to sharing and credentials,
-tracking state transitions and configuration reloads. Avoid query literals,
-result data, request bodies and secret values. Never log each cache hit.
+### Not recommended
 
-Production uses a bounded queue and exposes dropped event counts. Strict mode
-requires a durable intent record before an administrative mutation and a
-correlated outcome afterward. Reject new mutations when the sink cannot accept
-intent records. Surface incomplete outcomes for reconciliation after restart.
-Keep database forwarding available. Document retention, access and rotation.
+- **Refusing connections when the own certificate has expired.** Clients that check it refuse by themselves. For the others it would turn a warning into an outage. FunCache has the problem `CertificateExpiring` and a metric well before.
+- **A durable intent before each change, and an outcome after it.** If durable records are needed: rules are changed in one transaction in FoundationDB, and a record written in the same transaction exists exactly if the change does. That needs no queue, no reconciliation, and no refusal
+  of emergencies while a log server is down.
 
-## 5. Milestone C — authorization freshness and tenant isolation
+**Blockers of B as a profile:** items 1 and 2; A in use, so that it is known what real configurations fail; REV01 for MongoDB (§5) or its documented exclusion.
 
-Define a per-server-group policy with proposed keys `authorization_mode`
-and `max_auth_age` under the group's security settings. A group inherits the
-global values and may tighten them. Require an explicit positive duration in
-tracked and strict modes. A query hint, minimum TTL or user rule cannot extend
-this bound. Keep legacy behavior for unprofiled groups without these keys.
+## 5. Milestone C: how old may authorization be?
 
-| Mode | When evidence is unavailable |
-| --- | --- |
-| ttl | Retain existing expiration behavior. Only available without enforcement |
-| tracked | Serve only previously eligible entries until the last verified observation plus max_auth_age. Stop populating immediately |
-| strict | Stop serving and populating immediately on loss of evidence or when the bound expires |
+### What exists
 
-A verified observation proves that relevant authorization changes through a
-known source position or snapshot have been applied. Use monotonic elapsed
-time and account for source lag. A connected socket or a recent unrelated
-data change alone is insufficient. If coverage cannot be established, mark
-the group ineligible. A quiet source needs a verified watermark or a fresh
-snapshot. A restart always starts without evidence.
+With `invalidation.enabled`, `REVOKE`, `DROP USER` and the like end the results of the users concerned, in both caches and for refreshes, with a position for each user that also holds for queries that were running at that moment (`allowed` in [invalidate.rs](../src/invalidate.rs)).
+A sign of life, about once per second, says that changes up to a known position were read. Without one for 5 s, only results younger than `fallback_ttl` or a minimum TTL are used. A proxy that has just started has no such sign, and begins the same way.
 
-1. **Starting or recovering.** Forward to the database using the client's
-   authorized session. Skip local hits, shared hits, fills and prefetch until
-   a consistent baseline and current position are established.
-2. **Current.** Bind results and in-flight work to a group, effective identity,
-   session context and authorization generation. Apply the same eligibility
-   check before serving either tier and before publishing a completed fill.
-3. **Change observed.** Advance the affected generation before allowing reuse.
-   Invalidate affected memberships and derived refresh work. When affected
-   identities are uncertain, invalidate the whole group. Suspend any sharing
-   grant whose equivalence must be reconfirmed.
-4. **Evidence lost.** Apply the mode table. At the exact age boundary, bypass
-   the cache. If authorized forwarding is unavailable, return the normal
-   database availability error. Never substitute a more privileged session.
-5. **Resynchronized.** Require a verified replay or a new baseline and a fresh
-   generation before re-enabling hits. Old shared entries must remain
-   ineligible across proxy restarts and concurrent fills.
+So generations, resynchronization and the check before both caches are there. Two things are missing: **a bound that a minimum TTL cannot extend**, and **user groups**.
 
-For a shared tier, require compatible policy revisions and a common generation
-scheme across proxies. Isolate old and new namespaces during migration.
-If coordination cannot establish compatibility, disable shared reuse.
-A local cache still needs independent valid authorization evidence.
+### One number in place of two modes
 
-### Protocol-specific review gates
+```toml
+[invalidation]
+enabled = true
+max_privilege_age = "10s"     # proposed; not set by default. Per group
+```
 
-| Protocol | Evidence the reviewer must establish before enabling strict mode |
-| --- | --- |
-| [MySQL and MariaDB](../docs/invalidation.md) | Coverage of account and role changes, binary log position and lag, source transitions and open-session semantics. Document administrative changes outside the observed stream |
-| [PostgreSQL](../docs/postgresql.md) | Coverage across databases for role changes, table grants and row security context. Define a fallback when a relevant database is outside WAL coverage |
-| [MongoDB](../docs/mongodb.md) | Successful user and role observations with the necessary metadata permissions. Include observation interval and processing delay in the bound |
+*A result is used only if the privileges of the user are known as they were at most this long ago. Otherwise the query goes to the database, with the client's own login.*
 
-When evidence cannot support the requested guarantee, reject that mode for
-the affected configuration. Do not promise immediate global revocation.
-Publish per-group mode, state, last verified age and bounded reason codes in
-authenticated status. Export counts of cache bypasses and recovery transitions
-without user or query labels. Alert on extended bypass and watch database load.
+- `tracked` and `strict` of revision 1 differ in what happens "immediately on loss of evidence". A loss cannot be seen immediately: it is a silence, and takes some time to be one. So both are the same rule with another number.
+- No comment, rule, `min_ttl` or `fallback_ttl` extends it.
+- While the bound is exceeded, nothing is stored or refreshed either. Then the whole load goes to the database. The limits for it (`database_running`, `database_wait`) protect it, and the documentation must say to set them.
+- The age counts **from when the position was asked for**, not from when the sign of life arrived. Otherwise the time to catch up is missing in it.
+- Values below what a protocol can prove are refused at the start, with the smallest possible one.
+- The state has the age for each group, and metrics have it and the queries that passed the cache because of it.
 
-## 6. Acceptance tests and rollout
+**User groups.** When a member loses privileges, FunCache stops sharing for this user: the user gets a private cache, as without a group, until the rule is set again. This is safer than today's warning and costs only hits. It needs no setting, but it changes behaviour, so it belongs in the release notes.
 
-Use throwaway services, generated credentials and a controllable clock. Run the
-cache cases with one proxy and with two proxies sharing a tier. Exercise each
-supported protocol and record explicit skips with the unsupported reason.
+### What each protocol can prove
 
-| Test | Fixture and expected result |
-| --- | --- |
-| A1 | Compare existing check output and exit status before and after the change with no flags. No difference |
-| A2 | Evaluate inherited settings with one group override. Only the affected scope fails. Assert stable JSON ordering and no network activity |
-| A3 | Cover all four exit codes, mixed outcomes and unknown profiles. Verify synthetic secret markers never appear in stdout or stderr |
-| B1 | Load a compliant configuration, then reload a candidate containing one incompatible group. Verify the prior revision and listener set remain active |
-| B2 | Rotate test certificates and token files. Verify overlap, removal, invalid replacement diagnostics and expiry handling |
-| B3 | Exercise each role across HTTP and MCP with an in-scope group, an unrelated group and a mixed batch. Check authorization, state and audit agreement |
-| B4 | Pause the audit sink. Verify production drop reporting, strict mutation refusal and continued authorized database forwarding |
-| B5 | Check local and remote admin binds, health metrics, peer identity validation and FoundationDB configuration with synthetic certificates |
-| C1 | Fill distinct tenant results for identical reads. Verify group, user and session isolation across local hits, shared hits, pool reuse and refresh |
-| C2 | Apply a role change during a fill. Verify a previous generation cannot publish or serve results after the change is applied |
-| C3 | Pause observations just before, at and after the configured bound. Assert tracked and strict behavior separately, including no fills |
-| C4 | Restart one proxy, change source and restore tracking. Require resynchronization before reuse. Verify unrelated groups stay available |
-| C5 | Compare database-only, legacy and enforced modes for hit latency, throughput, memory and database load during bypass. Report p50 and p99 with workload and hardware |
+| | Lost privileges are seen by | Smallest bound | Missing |
+|---|---|---|---|
+| MySQL, MariaDB | the binary log, in order with all other changes | a few seconds, to be measured | the time of the question in the sign of life |
+| PostgreSQL | comparing the catalog, at least every second when there are changes, otherwise every `fallback_ttl` | `fallback_ttl` (10 s by default) | the comparison needs a time of its own in the sign of life |
+| MongoDB | asking for users and roles every 5 s | none yet | the sign of life covers the change streams and says nothing about this question. Without `viewUser` and `viewRole`, the group still counts as followed |
 
-**Delivery order.** Ship A independently. Implement B transport, permissions
-and audit behind explicit opt-in controls. Ship full profile enforcement only
-when every required control including C is supported for that deployment.
-Document user-visible changes in [Next release](../docs/releases.md) when
-implementation lands.
+**Not supported, and refused together with `max_privilege_age`:**
 
-**Migration.** Run A against the existing fleet. Resolve failures and obtain
-runtime evidence for unknowns. Measure database capacity for full bypass.
-Canary one isolated server group with separate cache storage or namespace.
-Observe authorization age, bypass rate, audit delivery and backend saturation.
-Expand only after tests pass and operators approve the measured load.
-Keep older binaries on their original configuration and namespace.
+- `invalidation.writes`, and groups that do not follow changes;
+- MongoDB, until its question about users is part of the evidence;
+- PostgreSQL databases that are not followed: there the query goes to the database.
 
-**Rollback.** Drain the canary, stop shared reuse, restore the previous
-binary and matching configuration, and start with empty caches. Confirm
-database forwarding and monitoring before restoring traffic. If the earlier
-policy is unacceptable, keep caching disabled until the issue is resolved.
-Never downgrade a policy automatically during recovery.
+**Cannot be seen, and must be documented as outside the bound:**
 
-## 7. Independent repository work
+- changes with `sql_log_bin = 0`, or made directly on a replica, and a new value of `mandatory_roles` (MySQL);
+- groups in a directory such as LDAP that give privileges. The database itself learns of these at the next login;
+- what an open session keeps in the database itself, as [described](../docs/invalidation.md#revoked-privileges).
 
-These changes can proceed without the profile implementation.
+**Blockers of C:** the time of the question in the sign of life; a sign for privileges in PostgreSQL and MongoDB; stopping to share after a loss; a measurement of the real bound for each protocol, also with a large transaction in the log; a measurement of the load when everything passes the cache.
 
-- Publish SECURITY.md after maintainers confirm a private reporting channel,
-  supported versions and response ownership. Link it from the README.
-- Add a scheduled and pull-request Rust advisory check against Cargo.lock.
-  Record an owner, rationale and expiration for each approved exception.
-  Review dependency licenses and sources separately with cargo-deny.
-- Pin actions to reviewed commit IDs in [CI](../.github/workflows/ci.yml)
-  and [release builds](../.github/workflows/release.yml). Keep write permissions
-  scoped to publishing jobs. Automate updates through reviewed pull requests.
-- Attach a CycloneDX inventory and signed provenance for release archives and
-  image digests alongside current checksums. Document verification against
-  the expected repository, workflow and release tag. Verify a sample release
-  from a clean environment before requiring this in the publication job.
+## 6. Tests, rollout, way back
+
+Use servers made for the test, generated credentials, and synthetic markers in place of secrets.
+
+| Test | Expected |
+|---|---|
+| A1 | Without the new flags, output and status of `check` are the same as before, for a valid file, an invalid one and a wrong command line |
+| A2 | The check and a running proxy give the same findings for the same file, with inherited settings and one group that differs. The check makes no network call (`strace`) |
+| A3 | Markers in every setting and file that takes a secret never appear in the output, for valid and invalid files |
+| A4 | Unix sockets, `127.0.0.1`, `::1` and `localhost` are exempt; `0.0.0.0`, `::` and other names are not |
+| B1 | With the profile, a changed file with one failing group: with and without `skip_invalid_groups` as in §4. The version before starts with the same file |
+| B2 | TLS required: refused without TLS, for each protocol, before a password is sent. PostgreSQL with `channel_binding=require` and the server's certificate. Unix sockets go on |
+| B3 | A token for one group: every route, found from the router and not from a list in the test, over HTTP and MCP, for its own group, another one and none |
+| B4 | Each change, and each refused one, has one line in the log with the right token, without markers from the request |
+| C1 | `REVOKE` while a query runs: its result is not used afterwards. One proxy, and two that share |
+| C2 | A member of a user group loses a privilege: no result of the others from then on, and the others go on |
+| C3 | The reader is stopped: just before the bound results are used, after it none, with `min_ttl` longer than the bound |
+| C4 | Two proxies of different versions share results during an upgrade, with the bound in one of them |
+| C5 | Hit latency with and without the bound, and load of the database while everything passes the cache. With workload and hardware |
+
+**Upgrade of a fleet**
+
+1. Run the check against the file in use. Change what can be changed with the version in use.
+2. Replace all proxies and cache nodes, one after another, with the same file. Nothing changes.
+3. Use new settings in the file (`tls.mode = "required"`, tokens for groups, `max_privilege_age`). They need all proxies on the new version, as older ones refuse the file.
+4. Set the profile for one proxy, then for the others. This needs a restart.
+
+No separate name for the results in FoundationDB is needed: the format stays, and the bound is checked when a result is used, not when it is stored. But a proxy of an older version does not check it, so the bound holds only when step 2 is complete.
+
+**Way back:** remove the new settings from the file, then replace the proxies. The other order leaves proxies that do not start. Nothing weakens the profile by itself.
+
+## 7. Independent of all this
+
+All four are worth doing now.
+
+| | State today | Recommendation |
+|---|---|---|
+| `SECURITY.md` | missing; private reports are switched off on GitHub | Switch on *private vulnerability reporting*, and name it there, with the supported versions: the newest release. **The maintainers have to decide who answers** |
+| Advisories and licenses | no check | `cargo deny` for each pull request and every night, as new advisories come without a commit. An exception needs a reason and a date |
+| Actions | tags such as `actions/checkout@v4` | Commit hashes, with Dependabot to renew them. Write permissions are already limited to the jobs that publish |
+| Releases | `SHA256SUMS` only | Attestations of GitHub for archives and image (`gh attestation verify`), and a CycloneDX list. First for one release, then as a condition |
+
+## 8. Open questions for the maintainers
+
+1. Who answers security reports, and how fast?
+2. Is stopping to share after a lost privilege right as a default, or should it be a setting?
+3. Are tokens for one server group wanted now, or when somebody asks?
