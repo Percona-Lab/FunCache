@@ -60,7 +60,9 @@ class Client:
 def main(t):
     with open(f"{t}/env", "w") as f: f.write(f"MYSQL_ROOT_PASSWORD={pw}\nMYSQL_ROOT_HOST=%\n")
     run("docker", "run", "-d", "--name", f"{id_}-db", "--network", "host", "--env-file", f"{t}/env", "mysql:8.4", f"--port={db}", "--bind-address=127.0.0.1",
-        "--mysqlx=OFF", f"--max-connections={CONNECTIONS + 100}", "--innodb-buffer-pool-size=1G", "--max-allowed-packet=64M", "--skip-log-bin", "--performance-schema=OFF", "--log-error-verbosity=3")
+        "--mysqlx=OFF", f"--max-connections={CONNECTIONS + 100}", "--innodb-buffer-pool-size=1G", "--max-allowed-packet=64M", "--skip-log-bin", "--performance-schema=OFF", "--log-error-verbosity=3",
+        # Otherwise it ends connections of the slow clients when this machine is busy, as it does without FunCache.
+        "--net-write-timeout=3600")
     with open(f"{t}/c.toml", "w") as f:
         f.write(f'listen = "127.0.0.1:{port}"\n[backend]\naddress = "127.0.0.1:{db}"\n[admin]\nlisten = "127.0.0.1:{admin}"\n'
                 f'[cache]\nlocal_size = "{SIZE}"\n' + (f"[memory]\nlimit = {LIMIT}\n" if LIMIT else ""))
