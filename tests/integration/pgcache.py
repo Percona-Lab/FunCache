@@ -161,6 +161,7 @@ def same_bytes(X):
     table("by")
     h = "/* sqlcache: ttl=60s, prefetch=off */ "
     sel, par = h + "select id, a, t from by order by id", h + "select id, a, t from by where id = $1"
+    resume = h + "select id from by order by id"
     scripts = {
         "simple": [[Q(sel)]] * 3,
         "unnamed": [[P(par), B("1"), D(), E(), S], [P(par), B("2"), D(), E(), S], [P(par), B("1"), D(), E(), S]],
@@ -175,6 +176,8 @@ def same_bytes(X):
         "executed by name": [[P(par, "e"), B("1", stmt="e"), E(), S], [Q("execute e(2)")]],
         "binary": [[P(par), B("1", binary=True), D(), E(), S]] * 2,
         "portal closed": [[P(par), B("1"), D(), E(), C(kind="P"), S]] * 3,
+        "resume then read all": [[P(resume), B(), D(), E(2), E(), S], [P(resume), B(), D(), E(), S]] * 2,
+        "empty and NULL": [[P(h + "select $1::text from by where id=1"), B(v), D(), E(), S] for v in ("", None, "x", None, "")],
         "row limit": [[P(sel), B(), D(), E(2), S]] * 3,
         "NULL": [[P(h + "select $1::int, $2::text"), B(None, "x"), D(), E(), S], [P(h + "select $1::int, $2::text"), B("1", None), D(), E(), S]] * 2,
         "types": [[P(h + "select $1", types=[t]), B("7"), D(), E(), S] for t in (23, 25, 23, 25)],
@@ -477,6 +480,65 @@ def own_writes_elsewhere(X):
             for r in reads: one(c, h + r)
             c.execute(w)
             for r in reads: eq(one(c, h + r), one(d, h + r), f"{r} after {w}")
+
+
+@test
+def bind_formats(X):
+    # The same four bytes mean different integers in text and binary Bind messages.
+    v = table("bind_fmt", rows=1)
+    with X.connect() as c:
+        for fmt, n in (("%t", 1234), ("%b", int.from_bytes(b"1234", "big"))):
+            q = f"/* sqlcache: ttl=5m, prefetch=off */ select {fmt}::int, u from {v}"
+            for binary in (False, True):
+                with c.cursor(binary=binary) as k:
+                    def read():
+                        return k.execute(q, [psycopg.types.numeric.Int4(n)], prepare=True).fetchone()
+                    value, token = read()
+                    eq(value, n)
+                    eq(read(), (n, token))
+
+
+@test
+def reused_prepared_insert(_):
+    X = Proxy("reuse", "[invalidation]\nwrites = true\n")
+    v = table("reuse_rows", rows=0)
+    q = f"/* sqlcache: ttl=5m, prefetch=off */ select id, u from {v} order by id"
+    with X.connect() as w, X.connect() as r:
+        def insert(i):
+            w.execute("insert into reuse_rows(id) values (%s)", [i], prepare=True)
+        def check(ids):
+            def read():
+                rows = r.execute(q, prepare=True).fetchall()
+                eq([row[0] for row in rows], ids)
+                return rows
+            # Every read must be current, even while invalidations are settling.
+            deadline = time.monotonic() + 3
+            while read() != read():
+                assert time.monotonic() < deadline, "no cache hit for prepared read"
+                time.sleep(0.02)
+        insert(1)
+        check([1])
+        insert(2)
+        check([1, 2])
+        with w.transaction():
+            insert(3)
+            check([1, 2])
+        check([1, 2, 3])
+
+
+@test
+def prepared_skip_locked(X):
+    table("lock_rows", rows=1)
+    with X.connect() as reader, connect() as locker:
+        for mode in ("update", "no key update", "share", "key share"):
+            q = f"/* sqlcache: ttl=5m */ select id from lock_rows where id = %s for {mode} skip locked"
+            def read():
+                return reader.execute(q, [1], prepare=True).fetchall()
+            eq(read(), [(1,)], mode)
+            with locker.transaction():
+                locker.execute("select id from lock_rows for update")
+                eq(read(), [], mode)
+            eq(read(), [(1,)], mode)
 
 
 @test
