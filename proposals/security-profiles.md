@@ -267,3 +267,105 @@ All four are worth doing now.
 1. Who answers security reports, and how fast?
 2. Is stopping to share after a lost privilege right as a default, or should it be a setting?
 3. Are tokens for one server group wanted now, or when somebody asks?
+
+## Appendix A — MySQL service accounts and local validation
+
+**Review decision.** Should FunCache ship a MySQL provisioning example and an
+opt-in, read-only grant report? The existing [monitoring](../docs/server-groups.md)
+and [binary log](../docs/invalidation.md) guides specify grants. This proposal
+adds a combined template, source address guidance and a way to compare effective
+permissions with those documented for enabled features.
+
+### A.1 Provisioning template
+
+Use a separate identity for each function. The monitor needs replication
+status and performance metadata. The log reader needs access to the binary
+log and metadata about views and foreign keys. Its global SELECT also allows
+reading application data directly. Treat its credentials as sensitive as a
+full database export. Omit this account when binary log tracking is disabled.
+Keep application privileges independent of either service account.
+
+The following template reproduces the final lab grants. Replace every
+`172.17.0.1` with the source address MySQL sees for the intended client.
+This was the lab's Docker gateway. Multiple processes can share that address,
+so the host restriction alone cannot distinguish them. Account for all approved
+proxy egress addresses during failover. Avoid a wildcard host by default.
+
+For a new disposable MySQL 8.4 instance, create the fixture table first.
+Have the provisioning system capture each generated password directly into
+a separate secret store. Keep password output out of deployment logs.
+
+```sql
+CREATE USER 'fc_mon'@'172.17.0.1' IDENTIFIED BY RANDOM PASSWORD REQUIRE SSL;
+GRANT REPLICATION CLIENT ON *.* TO 'fc_mon'@'172.17.0.1';
+GRANT SELECT ON performance_schema.* TO 'fc_mon'@'172.17.0.1';
+
+CREATE USER 'fc_log'@'172.17.0.1' IDENTIFIED BY RANDOM PASSWORD REQUIRE SSL;
+GRANT SELECT, SHOW VIEW, REPLICATION SLAVE, REPLICATION CLIENT
+  ON *.* TO 'fc_log'@'172.17.0.1';
+
+CREATE USER 'fc_reader'@'172.17.0.1' IDENTIFIED BY RANDOM PASSWORD REQUIRE SSL;
+GRANT SELECT ON lab.items TO 'fc_reader'@'172.17.0.1';
+```
+
+The lab generated passwords outside MySQL. The template uses MySQL's password
+generator for convenience. Set independent user and password_file values in
+`[monitor]` and `[invalidation]`. Only the test client receives the reader
+credential. Inspect SHOW GRANTS for each account after provisioning. The lab
+had no role assignments, SUPER or GRANT OPTION. The tested grants establish
+a working baseline. Individual grants were not removed to prove minimality.
+
+### A.2 Recorded observations
+
+Tested the checksum-verified FunCache 27.1.3 Linux x86-64 release (tree
+`2e7a2bce98e5073aadb700115c1de3d793da867b`) with MySQL Community 8.4.13.
+One proxy used a local cache and a single writable primary with row-based
+binary logging. Discovery was disabled. After restricting all three accounts
+to the observed gateway, the proxy restarted and established fresh connections.
+
+| Check | Final run |
+| --- | --- |
+| Monitoring | FunCache identified MySQL 8.4.13 as the writable primary |
+| Reader | Direct and proxied results agreed on all six reads per path |
+| Cache | Four hits in six proxied SELECTs (66.7%). Session setup statements excluded |
+| Change tracking | One transaction observed and one query fetched again after the update |
+| Transport | Accounts required SSL. Backend TLS was required. NET02 would exempt this loopback connection. Remote certificate verification was outside this run |
+
+To repeat, use a synthetic table `lab.items(id INT PRIMARY KEY, label VARCHAR(40))`
+with row 1. Connect to database lab in autocommit mode as fc_reader. Run the
+following statement three times directly and three times through the proxy.
+
+```sql
+SELECT /* sqlcache: ttl=5m */ label FROM items WHERE id=1;
+```
+
+Change the label through a separate fixture writer on MySQL. The lab waited
+one second and repeated both sets of reads within the TTL. Compare the label
+with the writer's committed value and inspect `funcache changes` and
+`funcache queries`. The wait is an observation interval, not a latency guarantee.
+This exercise covered data changes only. Privilege revocation, role changes,
+cross-user isolation and shared cache behavior remain unverified.
+
+### A.3 Proposed grant report and acceptance criteria
+
+Extend the proposed online `funcache security` command with an explicit
+`--mysql-grants` option for administrators.
+Keep the offline check in §3 free of network calls. For each enabled MySQL
+service, connect using its configured credentials and transport policy.
+Inspect only that session's matched account, active roles and grants. Never
+require an administrative login, modify grants or read application rows.
+Compare privilege scope as well as privilege name. Report separately whether
+a broader grant satisfies a requirement and whether it exceeds the baseline.
+
+Use the §3 status and exit conventions. Include service, group name,
+required scope, observed scope and reason code in JSON. Redact raw grant
+statements, host addresses, credentials and database identifiers. Limit
+detailed output to authorized operators.
+
+| ID | Acceptance criterion |
+| --- | --- |
+| MY1 | The template provisions three distinct TLS-required identities on a fresh fixture. The monitor identifies the primary and the reader and log checks reproduce A.2 |
+| MY2 | A wildcard service host and a shared monitor/log identity each produce a distinct warning. The scoped template triggers neither |
+| MY3 | Synthetic grant fixtures distinguish missing scope, sufficient scope and unnecessarily broad scope. Flag global SELECT for the monitor and explain why it is expected for the log reader |
+| MY4 | Resolve active role grants when observable. List incomplete role evidence, unsupported server versions or unavailable connections in `not_checked` with a reason. Never infer permission from login alone |
+| MY5 | With invalidation disabled, skip the log account entirely. Verify no mutations, no application reads and no secret values in either output format |
