@@ -57,7 +57,7 @@ if not set. Answers from the cache need no turn.
 `--database-timeout` **replaces** all other limits for this query, whether it is shorter or longer: `database_timeout` of the user and the group, what the client has set in its session, and the default of the server. `0s` means no limit.
 So you can set a short limit for everybody, and allow the monthly report its ten minutes.
 
-The server ends the query, by `max_execution_time` (MySQL), `max_statement_time` (MariaDB) or `statement_timeout` (PostgreSQL). MySQL applies it only to `SELECT`. When a connection goes from a query with one limit to a query with another, that takes one
+The server ends the query, by `max_execution_time` (MySQL), `max_statement_time` (MariaDB) or `statement_timeout` (PostgreSQL). MySQL applies it only to `SELECT`. When a connection goes from a query with one limit to a query with another, that takes one Seldom, MySQL reports the end of the time as `1045 Access denied`: if it comes while MySQL looks up the account that has defined a view, and accounts are being changed.
 more round trip to the server. A time limit in the statement itself, such as the hint `MAX_EXECUTION_TIME(n)`, counts more.
 
 ## Where the rules are
