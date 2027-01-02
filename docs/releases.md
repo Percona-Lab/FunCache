@@ -47,6 +47,7 @@ Nothing to do. Proxies and cache nodes of 27.1.2 and this version work together;
 ### Fixed
 
 - With `reload_interval`, a changed configuration that could not be used was not tried again. So if it named a file that came a little later, such as `monitor.password_file`, the old settings stayed in use until somebody asked for a reload.
+- An empty variable such as `FUNCACHE_ADMIN=` or `FUNCACHE_CA=` counts as not set. Templates often write that, and commands failed with it.
 - With a size such as `"60%"` in `cache.local_size` or `node.size`, errors in the configuration named a wrong line.
 
 ## 27.1.2 (2027-01-02)

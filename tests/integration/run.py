@@ -3491,6 +3491,9 @@ def one_group_with_a_mistake():
         open(P.conf, "w").write(t); return subprocess.Popen([BIN, "serve", "-c", P.conf], env={**os.environ, **by}, stdout=open(P.log, "a"), stderr=subprocess.STDOUT)
     for bad in (conf(("a", pa), ("c", pc, late), skip=False), conf(("c", pc, late)), conf(("t", pt))): x = start(bad); assert x.wait(10), bad
     V = "FUNCACHE_SKIP_INVALID_GROUPS"; x = start(conf(("a", pa), ("c", pc, late), skip=False), {V: "false"}); assert x.wait(10)
+    # Empty is the same as not there, for all variables.
+    r = subprocess.run([BIN, "state"], env={**os.environ, V: "", "FUNCACHE_ADMIN": "", "FUNCACHE_CA": "", "FUNCACHE_TOKEN": "", "FUNCACHE_SERVER_GROUP": ""}, capture_output=True, text=True); assert "127.0.0.1:3380" in r.stderr and "invalid value" not in r.stderr, r
+    x = start(conf(("a", pa), ("c", pc, late), skip=False), {V: ""}); assert x.wait(10) == 1, "ends because of the file"
     # The variable is enough, since versions that do not know the setting refuse the file; also for a reload.
     P.p = start(conf(("c", pc, late), ("a", pa), ("t", pt), skip=False).replace("skip_invalid_groups = false\n", ""), {V: "true"}); until(lambda: socket.socket().connect_ex(("127.0.0.1", P.admin)) == 0, "starts", 10); until(lambda: invalid() == [("c", "error"), ("t", "error")], "problems", 4); eq(names(), ["a"]); eq(one(at(pa), "select 4"), 4); assert raises_any(lambda: at(pc))
     open(pw, "w").write("x"); taken.close(); until(lambda: names() == ["a", "c", "t"], "all are there", 5); eq(state()["config"]["errors"], [])

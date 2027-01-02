@@ -456,6 +456,13 @@ fn main() -> Result<()> {
         println!("{}", version::json());
         return Ok(());
     }
+    // Templates write `NAME=` for what is not set.
+    for (name, value) in std::env::vars_os() {
+        if value.is_empty() && name.to_string_lossy().starts_with("FUNCACHE_") {
+            // There is only one thread so far.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
     let cli = Cli::parse();
     let run = match &cli.cmd {
         Cmd::Serve { config, .. } => Some((config.as_ref(), false)),

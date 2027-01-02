@@ -119,7 +119,7 @@ With several server groups, this keeps one mistake from stopping the others:
 skip_invalid_groups = true
 ```
 
-Or the environment variable `FUNCACHE_SKIP_INVALID_GROUPS=true`, or `--skip-invalid-groups`; it is on if any of them says so. **Use the variable while proxies of 27.1.2 or older read the same file,** such as during an upgrade: they do not know the setting and refuse the whole file, but they ignore the variable.
+Or the environment variable `FUNCACHE_SKIP_INVALID_GROUPS=true`, or `--skip-invalid-groups`; it is on if any of them says so. **Use the variable while proxies of 27.1.2 or older read the same file,** such as during an upgrade: they do not know the setting and refuse the whole file, but they ignore the variable. An empty variable counts as not set, as for all that begin with `FUNCACHE_`.
 
 - **At the start,** the proxy works without the groups that have a mistake.
 - **When the file changes,** a group with a mistake goes on with the settings that it had. A new one is left out.
