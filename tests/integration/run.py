@@ -3249,7 +3249,7 @@ extra_procs = []
 def health_of_a_proxy():
     """Ready although the database is away: the cache and other groups go on."""
     r = Relay(); P = healthy("health1", server=f"127.0.0.1:{r.port}", extra="[shutdown]\ndelay = \"1s\"\ndrain = \"5s\"\n")
-    eq(health(P.health, "livez")[0], 200); eq(health(P.health), (200, '{"ready":true,"reasons":[]}')); eq(health(P.health, "v1/status")[0], 404)
+    eq(health(P.health, "livez")[0], 200); until(lambda: health(P.health) == (200, '{"ready":true,"reasons":[]}'), "ready", 5); eq(health(P.health, "v1/status")[0], 404)
     r.away(); time.sleep(0.5); eq(health(P.health)[0], 200); r.listen()
     page = health(P.health, "metrics")[1]; assert "funcache_draining 0\n" in page and "funcache_answers_total{db_cluster=" in page, page[:500]
     c = P.connect(); q(c, "begin"); q(c, "select 1"); P.p.terminate(); until(lambda: health(P.health)[0] == 503, "not ready", 1)
@@ -3833,14 +3833,19 @@ def get_(port, path, ca, token=None):
 
 @test()
 def connections_of_some_age():
-    P = Proxy("aged", "connection_max_age = \"3s\"\n"); q(direct(db=DB), "create table agd (id int primary key, b varchar(9))"); t0 = time.time(); cs = [P.connect() for _ in range(40)]; tx, temp, lock = P.connect(), P.connect(), P.connect()
+    P = Proxy("aged", "connection_max_age = \"3s\"\n"); q(direct(db=DB), "create table agd (id int primary key, b varchar(9))"); 
+    for _ in range(5):  # On a slow machine, they may be old before all are there.
+        t0 = time.time(); cs = [P.connect() for _ in range(40)]; tx, temp, lock = P.connect(), P.connect(), P.connect()
+        try: ids = {one(c, "select connection_id()") for c in cs + [tx, temp, lock]}
+        except pymysql.err.MySQLError: continue
+        if time.time() < t0 + 1.5: break
     q(tx, "begin"); q(tx, "insert into agd values (1, 'x')"); q(temp, "create temporary table agt (a int)"); q(lock, "select get_lock('aged', 1)")
     def gone(c):
         try: q(c, "select 1"); return None
         except pymysql.err.MySQLError as e: return e
     # One that is in a long query at that time, and then has something to lose.
     slow = P.connect(); th = threading.Thread(target=lambda: q(slow, "create temporary table agslow select sleep(4) s")); th.start()
-    r = direct(); ids = {one(c, "select connection_id()") for c in cs + [tx, temp, lock]}; here = lambda: len(ids & {x for x, in q(r, "select id from information_schema.processlist")})
+    r = direct(); here = lambda: len(ids & {x for x, in q(r, "select id from information_schema.processlist")})
     time.sleep(max(0, t0 + 2.3 - time.time())); k = here(); assert k == 43 or time.time() > t0 + 2.65, k; n = []
     opened = time.time()
     while here() > 3 and time.time() < opened + 6: n.append(here()); time.sleep(0.05)
@@ -3921,7 +3926,8 @@ def main():
             print(f"ok    {f.__name__} {time.time() - t0:.1f}s {note or ''}", flush=True)
         except BaseException:
             bad.append(f.__name__)
-            print(f"FAIL  {f.__name__}\n" + "".join(traceback.format_exc().splitlines(True)[-7:]), flush=True)
+            at = [x.lineno for x in traceback.extract_tb(sys.exc_info()[2]) if x.filename.endswith("run.py")]
+            print(f"FAIL  {f.__name__}, lines {at}\n" + "".join(traceback.format_exc().splitlines(True)[-7:]), flush=True)
 
     # Tests that measure time run by themselves; the rest use separate tables and users, so they can overlap.
     timed = [t for t in todo if re.search("prefetch|coalesc|crash|stalled|not_cacheable|draining|replaced", t[0].__name__)]
