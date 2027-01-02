@@ -713,6 +713,36 @@ def ends_by_writes(A, B, prefix):
 
 
 @test("byw")
+def writes_to_derived_table_inputs(P):
+    # A write on either side must end the result, even when the join has no match.
+    r, w = P.connect(), P.connect()
+    q(w, "create table dep_parent (id int primary key, k int)")
+    q(w, "create table dep_child (k int)")
+    q(w, "insert into dep_parent values (1, 7)")
+    sql = ("/* sqlcache: ttl=5m, prefetch=off */ select p.id, c.n, uuid() "
+           "from dep_parent p left join (select k, count(*) n from dep_child group by k) c "
+           "on p.k=c.k where p.id=1")
+
+    def check(n):
+        def read():
+            rows = q(r, sql)
+            eq([row[:2] for row in rows], [(1, n)])
+            return rows[0][2]
+        # Require fresh data immediately, then a warm entry before the next write.
+        until(lambda: read() == read(), "join result should be cached", 3)
+
+    check(None)
+    q(w, "insert into dep_child values (7), (7)")
+    check(2)
+    q(w, "delete from dep_child")
+    check(None)
+    q(w, "insert into dep_child values (7)")
+    check(1)
+    q(w, "update dep_parent set k=8 where id=1")
+    check(None)
+
+
+@test("byw")
 def writes_end_results(P):
     r = direct(db=DB); q(r, "create procedure bw_p() select 1")
     s = ends_by_writes(P, P, "bw_")
@@ -1109,6 +1139,23 @@ def procedures_with_cursors(P, T):
             eq(r, [((7,),), ((2,),), []]); eq(one(c, "select 3"), 3)
         c = X.connector(); k = c.cursor(prepared=True); k.execute("call curs()"); eq(k.fetchall(), [(7,)])
     q(d, "drop procedure curs")
+
+
+@test("local")
+def prepared_locking_reads(P):
+    table("ps_lock")
+    sql = "/* sqlcache: ttl=5m, prefetch=off */ select uuid() from ps_lock where id=?"
+    with P.connector() as c:
+        for clause in ("", " for update", " lock in share mode"):
+            statement = sql + clause
+            with c.cursor(prepared=True) as k:
+                def read():
+                    k.execute(statement, (1,))
+                    return k.fetchall()[0][0]
+                if clause:
+                    ne(read(), read(), clause)
+                else:
+                    eq(read(), read(), "ordinary prepared read should hit the cache")
 
 
 @test("local")
