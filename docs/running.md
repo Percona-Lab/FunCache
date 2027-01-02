@@ -293,12 +293,13 @@ The copy is made when there is none, and again when the given file has changed s
 
 ## The container image
 
-The repository has a `Dockerfile`, for x86-64 and ARM:
+Each release from 27.1.2 on has an image for x86-64 and ARM:
 
 ```sh
-docker build -t funcache --build-arg TREE=$(git rev-parse 'HEAD^{tree}') .
-docker run -p 3307:3307 -v ./funcache.toml:/etc/funcache.toml:ro funcache serve -c /etc/funcache.toml
+docker run -p 3307:3307 -v ./funcache.toml:/etc/funcache.toml:ro ghcr.io/percona-lab/funcache:27.1.2 serve -c /etc/funcache.toml
 ```
+
+To build it yourself, use the `Dockerfile` in the repository: `docker build -t funcache --build-arg TREE=$(git rev-parse 'HEAD^{tree}') .`
 
 **To try what is not released yet:** each commit on `main` whose tests passed has an image for both kinds of processors, `ghcr.io/percona-lab/funcache:main-` and the first 12 characters of the commit. These are for development. `funcache --version` ends with `-dev` there, and there is no `latest`, so that nobody gets one by accident.
 

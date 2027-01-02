@@ -28,11 +28,13 @@ An assistant that is connected to FunCache reads the notes up to the version of 
 
 A new version of FunCache ends the connections of the proxy that it replaces, and its local results are gone. So replace proxies one after another, at a time when the database can take the additional queries.
 
-## 27.1.2 (not released yet)
+## 27.1.2 (2027-01-02)
 
 ### Before you upgrade
 
-Nothing to do. Proxies and cache nodes of 27.1.1 and this version work together; rules and settings stay. While both run with a shared cache, a client of an old proxy can get a result with warnings, and `SHOW WARNINGS` there does not know them.
+With `[monitor]`, look at `backend.address`: a name there that leads to several addresses now means several servers, which must belong to the same cluster. Otherwise there is nothing to do.
+
+Proxies and cache nodes of 27.1.1 and this version work together; rules and settings stay. While both run with a shared cache, a client of an old proxy can get a result with warnings, and `SHOW WARNINGS` there does not know them.
 
 Once rules have owners, 27.1.1 still shows and changes them as if they had none, and it does not know of emergencies for such rules. So use owners when all proxies have this version.
 

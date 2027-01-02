@@ -53,7 +53,7 @@ This page describes it for MySQL and MariaDB. [PostgreSQL](docs/postgresql.md) a
 Take the program for your system from the [releases](https://github.com/Percona-Lab/FunCache/releases). It runs on Linux for x86-64 and ARM: RHEL 9, Debian 11, Ubuntu 22.04, Amazon Linux 2023, and later.
 
 ```sh
-V=27.1.1
+V=27.1.2
 curl -fL https://github.com/Percona-Lab/FunCache/releases/download/v$V/funcache-$V-linux-$(uname -m).tar.gz | tar xz
 cd funcache-$V-linux-$(uname -m)
 cp funcache.example.toml funcache.toml      # set backend.address
