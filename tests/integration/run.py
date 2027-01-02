@@ -2956,7 +2956,14 @@ class Relay:
         self.port = free_port(); self.listen()
 
     def listen(self):
-        self.l = socket.create_server(("127.0.0.1", self.port), reuse_port=False, backlog=200)
+        # Seen once: the port was taken. If that lasts, say by whom.
+        for i in range(25):
+            try: self.l = socket.create_server(("127.0.0.1", self.port), reuse_port=False, backlog=200); break
+            except OSError as e:
+                who = subprocess.run(["ss", "-tanp", f"sport = :{self.port}"], capture_output=True, text=True).stdout
+                print(f"      port {self.port}, try {i}: {e}\n{who}", flush=True)
+                if i == 24: raise
+                time.sleep(0.2)
         threading.Thread(target=self.accept, args=(self.l,), daemon=True).start()
 
     def accept(self, l):
