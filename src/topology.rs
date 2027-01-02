@@ -382,11 +382,19 @@ impl Topology {
         }
     }
 
-    /// The usable replica with the fewest sessions.
+    /// The usable replica with the fewest sessions. If there are several, any of them: with many proxies that have few
+    /// sessions each, all would use the same one otherwise.
     pub fn replica(&self, except: &[Arc<Server>]) -> Option<Arc<Server>> {
         let v = self.view.borrow();
         let ok = v.reads.iter().filter(|s| !except.iter().any(|x| Arc::ptr_eq(x, s)));
-        ok.min_by_key(|s| s.sessions.load(Relaxed)).cloned()
+        let all: Vec<_> = ok.map(|s| (s.sessions.load(Relaxed), s)).collect();
+        let fewest = all.iter().map(|x| x.0).min()?;
+        let all: Vec<_> = all.iter().filter(|x| x.0 == fewest).collect();
+        let mut b = [0; 2];
+        if all.len() > 1 {
+            let _ = aws_lc_rs::rand::fill(&mut b);
+        }
+        Some(all[u16::from_ne_bytes(b) as usize % all.len()].1.clone())
     }
 
     /// Watch the servers for as long as the process runs.

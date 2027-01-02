@@ -34,6 +34,20 @@ A new version of FunCache ends the connections of the proxy that it replaces, an
 
 Nothing to do. Proxies and cache nodes of 27.1.2 and this version work together; rules and settings stay.
 
+### New
+
+- **Which server group has the mistake?** When a configuration is refused, `config` in `GET /v1/state` and `funcache status` has `error_group`, and `errors` with all mistakes that were found, not only the first. `funcache check` shows all of them, too. [More](running.md#changing-the-configuration).
+- **One tenant's mistake need not stop the others:** with `skip_invalid_groups = true`, a proxy starts without the groups that are wrong, and after a change they go on with the settings that they had. Each is the problem `GroupInvalid`. Off by default. [More](running.md#one-tenants-mistake).
+- **AI assistants see every problem:** the MCP tool `overview` begins with all problems and their codes, such as `MemoryShort` or `CertificateExpiring`, and says whether the configuration is in use. The pages about many connections, PostgreSQL, MongoDB and MCP can be read there as well.
+
+### Changed
+
+- Of replicas with equally few sessions, a proxy takes a random one, and not always the first. With many proxies that have few sessions each, one replica had most of them.
+
+### Fixed
+
+- With `reload_interval`, a changed configuration that could not be used was not tried again. So if it named a file that came a little later, such as `monitor.password_file`, the old settings stayed in use until somebody asked for a reload.
+
 ## 27.1.2 (2027-01-02)
 
 ### Before you upgrade

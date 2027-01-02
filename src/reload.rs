@@ -2,7 +2,7 @@
 //! works, it is used. Certificates are used as soon as their files change.
 
 use crate::app::{App, Common, Made};
-use crate::config::{Config, Protocol};
+use crate::config::{Config, Invalid, Protocol, Situation, Wrong};
 use crate::https;
 use crate::mirror::Mirror;
 use crate::mysql::backend::Backend;
@@ -46,19 +46,24 @@ impl File {
         let hash = Sha256::digest(&text).iter().map(|b| format!("{b:02x}")).collect();
         Ok(File { path: path.into(), given: given.clone(), text, hash })
     }
-    pub fn parse(&self) -> Result<Config> {
-        Config::parse(&self.path, &self.text, |c| {
+    /// Also what is wrong with groups, if it can be used without them.
+    pub fn parse(&self, s: &Situation) -> Result<(Config, Vec<Wrong>)> {
+        let given = |c: &mut Config| {
             let g = self.given.clone();
             c.name = g.name.or(c.name.take());
             c.node.name = g.node_name.or(c.node.name.take());
             c.node.address = g.node_address.or(c.node.address.take());
-        })
+        };
+        Config::parse(&self.path, &self.text, given, s)
     }
 }
 
 /// Can FunCache start with this file? Opens no port and connects to nothing.
 pub fn check(path: &str) -> Result<()> {
-    let cfg = File::read(path, &Default::default())?.parse()?;
+    let (cfg, wrong) = File::read(path, &Default::default())?.parse(&Situation::default())?;
+    if !wrong.is_empty() {
+        return Err(Invalid(wrong).into());
+    }
     acceptor(&cfg.tls, None).context("tls")?;
     tls::https(&cfg.admin.tls).context("admin.tls")?;
     tls::https(&cfg.health.tls).context("health.tls")?;
@@ -80,7 +85,11 @@ pub struct Status {
     applied_at: u64,
     /// Why the last one is not in use.
     pub error: Option<String>,
+    /// The server group that this is about, if it is about one.
+    error_group: Option<String>,
     error_since: Option<u64>,
+    /// Everything that is wrong in the last one. With `skip_invalid_groups`, it may be in use without these groups.
+    pub errors: Vec<Wrong>,
     /// Settings with a new value that only count at the start.
     pub restart_needed: Vec<String>,
 }
@@ -91,7 +100,7 @@ impl Status {
         let sha = |h: &Option<String>| h.as_ref().map(|h| format!("sha256:{h}"));
         serde_json::json!({
             "applied": sha(&self.applied), "seen": sha(&self.seen), "error": self.error,
-            "restart_needed": self.restart_needed,
+            "error_group": self.error_group, "errors": self.errors, "restart_needed": self.restart_needed,
         })
     }
 }
@@ -164,9 +173,42 @@ impl New {
     }
 }
 
+enum Failed {
+    /// Try again without these.
+    Groups(Vec<Wrong>),
+    All(anyhow::Error),
+}
+impl From<anyhow::Error> for Failed {
+    fn from(e: anyhow::Error) -> Self {
+        Failed::All(e)
+    }
+}
+/// The groups to leave out because of this error, if it is only about groups and that is allowed. Not a second time:
+/// then a group does not work with its former settings either.
+fn skipped(cfg: &Config, already: &[Wrong], e: &anyhow::Error) -> Option<Vec<Wrong>> {
+    let all = Invalid::list(e);
+    let new = |w: &Wrong| w.server_group.is_some() && !already.iter().any(|a| a.server_group == w.server_group);
+    (cfg.skip_invalid_groups && all.iter().all(new)).then_some(all)
+}
+fn in_group(g: &Config, e: anyhow::Error) -> anyhow::Error {
+    Invalid(vec![Wrong::of(&g.cluster, format!("{e:#}"))]).into()
+}
+/// Without `[[group]]` in the file, nobody knows of groups.
+fn unnamed(cfg: &Config, e: anyhow::Error) -> anyhow::Error {
+    if !cfg.group.is_empty() {
+        return e;
+    }
+    let one = |w: Wrong| Wrong { server_group: None, ..w };
+    Invalid(Invalid::list(&e).into_iter().map(one).collect()).into()
+}
+fn tell(w: &Wrong) {
+    tracing::error!("the settings of a server group are not used: {}", w.message);
+}
+
 impl Reloader {
     /// Before the files are used for the first time, so that no change is missed.
-    pub fn new(cfg: &Config, file: Option<File>, node: bool, health: https::Current) -> Arc<Self> {
+    pub fn new(cfg: &Config, file: Option<File>, wrong: Vec<Wrong>, node: bool, health: https::Current) -> Arc<Self> {
+        wrong.iter().for_each(tell);
         let hash = file.as_ref().map(|f| f.hash.clone());
         let given = file.as_ref().map(|f| f.given.clone()).unwrap_or_default();
         let status = Status {
@@ -174,6 +216,7 @@ impl Reloader {
             applied: hash.clone(),
             seen: hash,
             applied_at: now_ms(),
+            errors: wrong,
             ..Default::default()
         };
         Arc::new(Reloader {
@@ -193,19 +236,32 @@ impl Reloader {
 
     /// For the first time.
     pub async fn start(self: &Arc<Self>, common: &Arc<Common>) -> Result<()> {
-        let cfgs = common.cfg.groups();
-        let mut groups = vec![];
-        for g in &cfgs {
-            groups.push(make(common, g).await?);
-        }
         let mut ports = self.ports.lock().await;
-        let mut bound = vec![];
-        for (addr, port) in ports_of(&groups, &cfgs) {
-            bound.push((bind(common, &addr).await?, addr, port));
-        }
+        let (cfgs, groups, bound) = loop {
+            let cfgs = common.cfg.groups();
+            let mut new = New::default();
+            match self.prepare(common, &[], &cfgs, &mut new, &ports).await {
+                Ok((_, bound)) => break (cfgs, new.groups, bound),
+                Err(e) => {
+                    new.give_up().await;
+                    let Some(wrong) = skipped(&common.cfg, &[], &e) else { return Err(unnamed(&common.cfg, e)) };
+                    let mut cfg = Config::clone(&common.cfg);
+                    cfg.group.retain(|g| !wrong.iter().any(|w| w.server_group.as_ref() == Some(&g.name)));
+                    if cfg.group.is_empty() {
+                        return Err(e);
+                    }
+                    common.cfg.set(cfg);
+                    wrong.iter().for_each(tell);
+                    self.status.lock().errors.extend(wrong);
+                }
+            }
+        };
         groups.iter().for_each(begin);
-        for (l, addr, port) in bound {
-            ports.insert(addr, open(l, port));
+        let mut on = ports_of(&groups, &cfgs);
+        for (l, addr) in bound {
+            if let Some(p) = on.remove(&addr) {
+                ports.insert(addr, open(l, p));
+            }
         }
         common.groups.store(Arc::new(groups));
         tokio::spawn(self.clone().look(common.clone()));
@@ -224,6 +280,11 @@ impl Reloader {
 
     /// Read the file again. If anything is wrong with it, nothing changes.
     pub async fn reload(&self, common: &Arc<Common>) -> Result<()> {
+        self.go(common, false).await
+    }
+    /// `again`: nobody has asked, and the file is the same, but something was wrong with it. Maybe a file that it names
+    /// is there now.
+    async fn go(&self, common: &Arc<Common>, again: bool) -> Result<()> {
         let mut ports = self.ports.lock().await;
         ensure!(!common.ending.stopping(), "FunCache stops");
         let path = self.status.lock().file.clone().context("FunCache was started without a configuration file")?;
@@ -232,12 +293,16 @@ impl Reloader {
             self.status.lock().seen = Some(f.hash.clone());
         }
         let r = match file {
-            Ok(f) => self.replace(common, &mut ports, &f).await.map(|differ| (f.hash, differ)),
+            Ok(f) => self.replace(common, &mut ports, &f, again).await.map(|x| (f.hash, x)),
             Err(e) => Err(e),
         };
         let mut s = self.status.lock();
         match r {
-            Ok((hash, differ)) => {
+            Ok((hash, (differ, wrong))) => {
+                if again && s.error.is_none() && s.errors == wrong {
+                    return Ok(());
+                }
+                wrong.iter().for_each(tell);
                 if differ.is_empty() {
                     tracing::info!("the configuration in {path} is in use");
                 } else {
@@ -252,34 +317,63 @@ impl Reloader {
                     seen: Some(hash),
                     applied_at: now_ms(),
                     error: None,
+                    error_group: None,
                     error_since: None,
+                    errors: wrong,
                     restart_needed: differ,
                 };
                 Ok(())
             }
             Err(e) => {
-                let t = format!("{e:#}");
-                tracing::error!("the changed configuration is not used: {t}");
+                let all = Invalid::list(&e);
+                if !(again && s.error.is_some() && s.errors == all) {
+                    tracing::error!("the changed configuration is not used: {e:#}");
+                }
                 s.error_since = s.error_since.or(Some(now_ms()));
-                s.error = Some(t);
+                s.error = all.first().map(|w| w.message.clone());
+                s.error_group = all.first().and_then(|w| w.server_group.clone());
+                s.errors = all;
                 Err(e)
             }
         }
     }
 
+    /// Returns what needs a restart, and what is wrong with groups.
     async fn replace(
         &self,
         common: &Arc<Common>,
         ports: &mut BTreeMap<String, Open>,
         file: &File,
-    ) -> Result<Vec<String>> {
-        let mut cfg = file.parse()?;
+        again: bool,
+    ) -> Result<(Vec<String>, Vec<Wrong>)> {
+        let mut refused = vec![];
+        loop {
+            match self.replace_without(common, ports, file, again, &refused).await {
+                Err(Failed::Groups(more)) => refused.extend(more),
+                Err(Failed::All(e)) => return Err(e),
+                Ok(x) => return Ok(x),
+            }
+        }
+    }
+    async fn replace_without(
+        &self,
+        common: &Arc<Common>,
+        ports: &mut BTreeMap<String, Open>,
+        file: &File,
+        again: bool,
+        refused: &[Wrong],
+    ) -> Result<(Vec<String>, Vec<Wrong>), Failed> {
+        let (mut cfg, wrong) = file.parse(&Situation { now: Some(&common.cfg), refused, node: self.node })?;
         if cfg.fdb.cluster_file == self.cluster_file {
             cfg.fdb.cluster_file = common.cfg.fdb.cluster_file.clone();
         }
         let mut differ = cfg.keep(&common.cfg);
         if self.node {
-            return Ok(differ);
+            return Ok((differ, wrong));
+        }
+        // What was set once is kept for as long as the process runs, so do not set the same again and again.
+        if again && self.status.lock().error.is_none() && text(&cfg) == text(&*common.cfg) {
+            return Ok((differ, wrong));
         }
         cfg.check().with_context(|| format!("without a restart, which {} would need", differ.join(", ")))?;
         let named = !cfg.group.is_empty();
@@ -313,7 +407,10 @@ impl Reloader {
             Ok(x) => x,
             Err(e) => {
                 new.give_up().await;
-                return Err(e);
+                return Err(match skipped(&cfg, refused, &e) {
+                    Some(w) => Failed::Groups(w),
+                    None => Failed::All(unnamed(&cfg, e)),
+                });
             }
         };
 
@@ -371,7 +468,7 @@ impl Reloader {
             });
         }
         common.groups.store(Arc::new(groups));
-        Ok(differ)
+        Ok((differ, wrong))
     }
 
     /// For each group that changes, what it needs; and the ports that are new.
@@ -393,25 +490,28 @@ impl Reloader {
                 made.push(None);
                 continue;
             }
-            let in_group = || format!("group {}", g.cluster);
-            let tls = Backend::check(&g.backend).with_context(in_group)?;
+            let tls = Backend::check(&g.backend).map_err(|e| in_group(g, e))?;
             let other = match &*a.mirror.load() {
                 Some(m) => m.replaced_by(&g.mirror),
                 None => !g.mirror.address.0.is_empty(),
             };
-            let mirror = other.then(|| Mirror::new(g, &a.backend)).transpose().with_context(in_group)?;
+            let mirror = other.then(|| Mirror::new(g, &a.backend)).transpose().map_err(|e| in_group(g, e))?;
             new.mirrors.extend(mirror.iter().flatten().cloned());
             made.push(Some(Made { tls, mirror }));
         }
         let mut bound = vec![];
         for addr in cfgs.iter().flat_map(|g| g.ports()).map(|p| p.0) {
             if !ports.contains_key(addr) && !bound.iter().any(|b: &(Listener, String)| b.1 == addr) {
-                bound.push((bind(common, addr).await?, addr.to_string()));
+                let l = bind(common, addr).await.map_err(|e| {
+                    let of = cfgs.iter().filter(|g| g.ports().any(|p| p.0 == addr));
+                    anyhow::Error::from(Invalid(of.map(|g| Wrong::of(&g.cluster, format!("{e:#}"))).collect()))
+                })?;
+                bound.push((l, addr.to_string()));
             }
         }
         // Last, since they already take a part of the memory.
         for g in cfgs.iter().filter(|g| !old.iter().any(|a| a.cfg.cluster == g.cluster)) {
-            new.groups.push(make(common, g).await?);
+            new.groups.push(make(common, g).await.map_err(|e| in_group(g, e))?);
         }
         Ok((made, bound))
     }
@@ -426,8 +526,11 @@ impl Reloader {
                 last = tokio::time::Instant::now();
                 let s = self.status();
                 let now = s.file.and_then(|f| File::read(&f, &self.given).ok());
-                if now.is_some_and(|f| Some(f.hash) != s.seen) {
-                    let _ = self.reload(&common).await;
+                let failed = s.error.is_some() || !s.errors.is_empty();
+                if let Some(again) = now.map(|f| Some(f.hash) == s.seen)
+                    && (failed || !again)
+                {
+                    let _ = self.go(&common, again).await;
                 }
             }
             let _one = self.ports.lock().await;
@@ -478,10 +581,10 @@ impl Reloader {
 }
 
 async fn make(common: &Arc<Common>, g: &Config) -> Result<Arc<App>> {
-    let app = Arc::new(App::new(common, g.clone()).with_context(|| format!("server group {}", g.cluster))?);
+    let app = Arc::new(App::new(common, g.clone())?);
     if let Err(e) = app.load_rules().await {
         common.set_part(&g.cluster, None);
-        return Err(e.context(format!("server group {}", g.cluster)));
+        return Err(e);
     }
     Ok(app)
 }

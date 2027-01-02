@@ -467,9 +467,9 @@ fn main() -> Result<()> {
             _ => Default::default(),
         };
         let file = config.map(|p| reload::File::read(p, &given)).transpose()?;
-        let cfg = match &file {
-            Some(f) => f.parse()?,
-            None => config::Config { name: given.name, ..Default::default() },
+        let (cfg, wrong) = match &file {
+            Some(f) => f.parse(&config::Situation { node: only_node, ..Default::default() })?,
+            None => (config::Config { name: given.name, ..Default::default() }, vec![]),
         };
         let files = raise_file_limit();
         // A client and its server connection.
@@ -484,7 +484,8 @@ fn main() -> Result<()> {
             b.worker_threads(cfg.threads);
         }
         let rt = b.enable_all().build()?;
-        return rt.block_on(async { if only_node { node(cfg, file).await } else { serve(cfg, file).await } });
+        return rt
+            .block_on(async { if only_node { node(cfg, file, wrong).await } else { serve(cfg, file, wrong).await } });
     }
     ctl(&cli)
 }
@@ -517,11 +518,11 @@ impl Stop {
     }
 }
 
-async fn node(cfg: config::Config, file: Option<reload::File>) -> Result<()> {
+async fn node(cfg: config::Config, file: Option<reload::File>, wrong: Vec<config::Wrong>) -> Result<()> {
     let mut stop = Stop::new()?;
     let mut asked = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let health = health::Health::start(&cfg)?;
-    let reload = reload::Reloader::new(&cfg, file, true, health.tls.clone());
+    let reload = reload::Reloader::new(&cfg, file, wrong, true, health.tls.clone());
     let begin = async {
         let common = app::Common::new(prepared(cfg).await?)?;
         let state = common.state.as_ref().context("fdb.cluster_file is needed: the proxies find the node there")?;
@@ -577,13 +578,13 @@ async fn prepared(mut cfg: config::Config) -> Result<config::Config> {
     Ok(cfg)
 }
 
-async fn serve(cfg: config::Config, file: Option<reload::File>) -> Result<()> {
+async fn serve(cfg: config::Config, file: Option<reload::File>, wrong: Vec<config::Wrong>) -> Result<()> {
     let mut stop = Stop::new()?;
     // From now on it does not end the process.
     let mut asked = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let health = health::Health::start(&cfg)?;
     let proxy = tokio::select! {
-        r = start(cfg, file, &health) => r?,
+        r = start(cfg, file, wrong, &health) => r?,
         _ = stop.wait() => return Ok(()),
     };
     let common = proxy.common.clone();
@@ -626,8 +627,13 @@ struct Proxy {
     node: Option<shared::server::Node>,
 }
 
-async fn start(cfg: config::Config, file: Option<reload::File>, health: &Arc<health::Health>) -> Result<Proxy> {
-    let reload = reload::Reloader::new(&cfg, file, false, health.tls.clone());
+async fn start(
+    cfg: config::Config,
+    file: Option<reload::File>,
+    wrong: Vec<config::Wrong>,
+    health: &Arc<health::Health>,
+) -> Result<Proxy> {
+    let reload = reload::Reloader::new(&cfg, file, wrong, false, health.tls.clone());
     let common = Arc::new(app::Common::new(prepared(cfg).await?)?);
     if let Some(c) = &common.cluster {
         c.start().await;

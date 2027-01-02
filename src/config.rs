@@ -123,6 +123,8 @@ section!(Config {
     listen: Addresses = Addresses(vec![LISTEN.into()]),
     /// Look at this file every so often, and apply what has changed. 0 = only when asked.
     reload_interval: Ms = Ms(0),
+    /// Work without the groups that have a mistake, instead of not starting, or not using a changed file.
+    skip_invalid_groups: bool = false,
     /// Of the Unix sockets among them.
     socket_mode: String = "0777".into(),
     /// Load balancers in front of the proxy, which may say who the client is.
@@ -656,6 +658,115 @@ section!(Stats {
     metrics_recent: Ms = Ms(600_000),
 });
 
+/// A mistake in the configuration, and the server group that it is in, if it is in one.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Wrong {
+    pub server_group: Option<String>,
+    pub message: String,
+}
+impl Wrong {
+    pub fn of(group: &str, e: impl std::fmt::Display) -> Self {
+        Wrong { server_group: Some(group.into()), message: format!("group {group}: {e:#}") }
+    }
+}
+/// All that were found: those that are in no group first.
+#[derive(Debug)]
+pub struct Invalid(pub Vec<Wrong>);
+impl std::error::Error for Invalid {}
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0.iter().map(|w| w.message.trim_end()).collect::<Vec<_>>().join("\n"))
+    }
+}
+impl Invalid {
+    /// What an error says about groups.
+    pub fn list(e: &anyhow::Error) -> Vec<Wrong> {
+        match e.downcast_ref::<Invalid>() {
+            Some(i) => i.0.clone(),
+            None => vec![Wrong { server_group: None, message: format!("{e:#}") }],
+        }
+    }
+}
+
+/// What to know for reading a file while there may be groups at work already.
+#[derive(Default)]
+pub struct Situation<'a> {
+    /// What is in use. Its groups go on as they are if their new settings are wrong.
+    pub now: Option<&'a Config>,
+    /// Groups that turned out not to work.
+    pub refused: &'a [Wrong],
+    /// Only a cache node: it does not use the files of the groups.
+    pub node: bool,
+}
+
+thread_local!(
+    /// For `Picked`: which one to look at, and how many there were.
+    static PICK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+);
+/// Looks at only one group in a file, to find out the line with its mistake.
+struct Picked;
+impl<'de> Deserialize<'de> for Picked {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (wanted, at) = PICK.get();
+        PICK.set((wanted, at + 1));
+        if wanted == at {
+            Group::deserialize(d)?;
+        } else {
+            serde::de::IgnoredAny::deserialize(d)?;
+        }
+        Ok(Picked)
+    }
+}
+fn mistake(t: &str, group: usize) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Groups {
+        #[allow(dead_code)]
+        group: Vec<Picked>,
+    }
+    PICK.set((group, 0));
+    toml::from_str::<Groups>(t).err().map(|e| e.to_string())
+}
+
+/// The file, with each group by itself, so that a mistake in one does not hide the others.
+fn read(path: &str, t: &str) -> Result<(Config, Vec<Result<Group, Wrong>>)> {
+    let whole = match toml::from_str::<Config>(t) {
+        Ok(mut c) => {
+            let groups = std::mem::take(&mut c.group).into_iter().map(Ok).collect();
+            return Ok((c, groups));
+        }
+        Err(e) => anyhow!("{path}: {e}"),
+    };
+    let Ok(mut table) = toml::from_str::<toml::Table>(t) else { return Err(whole) };
+    let mut groups = vec![];
+    if let Some(toml::Value::Array(all)) = table.get("group").cloned() {
+        table.remove("group");
+        for (i, g) in all.into_iter().enumerate() {
+            let name = g.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(String::from);
+            groups.push(Group::deserialize(g).map_err(|e| {
+                let e = mistake(t, i).unwrap_or_else(|| e.to_string());
+                match name {
+                    Some(n) => Wrong::of(&n, e),
+                    None => {
+                        Wrong { server_group: None, message: format!("group number {}, without a name: {e}", i + 1) }
+                    }
+                }
+            }));
+        }
+    }
+    let bad: Vec<_> = groups.iter().filter_map(|g| g.as_ref().err().cloned()).collect();
+    let old = renamed(&mut table);
+    match Config::deserialize(table) {
+        Ok(c) if old || !bad.is_empty() => Ok((c, groups)),
+        // The first error says better where it is.
+        _ if bad.is_empty() => Err(whole),
+        Ok(_) => Err(whole),
+        Err(e) => {
+            let common = Wrong { server_group: None, message: format!("{path}: {e}") };
+            Err(Invalid([common].into_iter().chain(bad).collect()).into())
+        }
+    }
+}
+
 /// Settings that older versions had in another place, or for results in FoundationDB.
 /// Were there any?
 /// `"60%"` in `cache.local_size` and `node.size` is a part of `memory.limit`, or of what there is. None = no such thing.
@@ -742,26 +853,102 @@ impl Admin {
 }
 
 impl Config {
-    /// `change`: what the command line says instead.
-    pub fn parse(path: &str, t: &str, change: impl FnOnce(&mut Config)) -> Result<Self> {
-        let whole = crate::limit::machine;
-        let mut c: Config = match parts(t, whole)
-            .map_err(|e| anyhow!("{path}: {e}"))?
-            .as_deref()
-            .map_or_else(|| toml::from_str(t), toml::from_str)
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let mut table = toml::from_str(t).unwrap_or_default();
-                // Otherwise the first error says better where it is.
-                let r = if renamed(&mut table) { Config::deserialize(table) } else { Err(e) };
-                r.map_err(|e| anyhow!("{path}: {e}"))?
-            }
-        };
+    /// `change`: what the command line says instead. With `skip_invalid_groups` also what is wrong with the groups
+    /// that are not in it, or that are there as they were before.
+    pub fn parse(path: &str, t: &str, change: impl FnOnce(&mut Config), s: &Situation) -> Result<(Self, Vec<Wrong>)> {
+        let other = parts(t, crate::limit::machine).map_err(|e| anyhow!("{path}: {e}"))?;
+        let (mut c, groups) = read(path, other.as_deref().unwrap_or(t))?;
         change(&mut c);
-        c.check()?;
-        crate::secrets::check(&c)?;
-        Ok(c)
+        if groups.is_empty() {
+            c.check()?;
+            crate::secrets::check(&c)?;
+            crate::secrets::check_group(&c).with_context(|| format!("group {}", c.cluster))?;
+            return Ok((c, vec![]));
+        }
+        let wrong = c.choose(groups, s)?;
+        // Without any group, it would be about a database that nobody has asked for.
+        let common = match c.group.is_empty() {
+            true => None,
+            false => c.check().and_then(|()| crate::secrets::check(&c)).err(),
+        };
+        let skip = c.skip_invalid_groups && !c.group.is_empty() && wrong.iter().all(|w| w.server_group.is_some());
+        if common.is_none() && (skip || wrong.is_empty()) {
+            return Ok((c, wrong));
+        }
+        Err(Invalid(common.iter().flat_map(Invalid::list).chain(wrong).collect()).into())
+    }
+
+    /// Take the groups that can be used, also together. If two do not fit together, the one is wrong that is new or has
+    /// changed; and a group that works already never ends because of a mistake.
+    fn choose(&mut self, groups: Vec<Result<Group, Wrong>>, s: &Situation) -> Result<Vec<Wrong>> {
+        let before = |name: &str| s.now?.group.iter().find(|g| g.name == name);
+        let works = |c: &Config| {
+            c.check_alone()?;
+            crate::secrets::check_group(c)?;
+            if !s.node {
+                crate::mysql::backend::Backend::check(&c.backend)?;
+                crate::mirror::Mirror::check(&c.mirror)?;
+            }
+            anyhow::Ok(())
+        };
+        let alone = |g: &Group| {
+            if let Some(w) = s.refused.iter().find(|w| w.server_group.as_deref() == Some(&g.name)) {
+                return Some(w.clone());
+            }
+            works(&self.with(g)).err().map(|e| match g.name.is_empty() {
+                true => Wrong { server_group: None, message: format!("a group without a name: {e:#}") },
+                false => Wrong::of(&g.name, format!("{e:#}")),
+            })
+        };
+        let mut wrong: BTreeMap<usize, Wrong> = Default::default();
+        for (i, g) in groups.iter().enumerate() {
+            let w = match g {
+                Ok(g) => alone(g),
+                Err(w) => Some(w.clone()),
+            };
+            wrong.extend(w.map(|w| (i, w)));
+        }
+        let all = loop {
+            // First those that stay as they are, then the changed ones, then the new ones.
+            let mut order: Vec<(u8, usize, &Group)> = vec![];
+            for (i, g) in groups.iter().enumerate() {
+                match (wrong.get(&i), g) {
+                    (Some(w), _) => order.extend(w.server_group.as_deref().and_then(before).map(|g| (0, i, g))),
+                    (None, Ok(g)) => match before(&g.name) {
+                        Some(b) => order.push(((format!("{b:?}") != format!("{g:?}")) as u8, i, g)),
+                        None => order.push((2, i, g)),
+                    },
+                    _ => {}
+                }
+            }
+            order.sort_by_key(|x| (x.0, x.1));
+            // A name that is there twice.
+            let mut names = std::collections::HashSet::new();
+            order.retain(|x| x.0 > 0 || names.insert(&x.2.name));
+            let stay = order.iter().filter(|x| x.0 == 0).count();
+            let flat: Vec<_> = order.iter().map(|x| self.with(x.2)).collect();
+            self.check_together(&flat[..stay])?;
+            let bad = (stay + 1..=flat.len()).find_map(|n| Some((n - 1, self.check_together(&flat[..n]).err()?)));
+            match bad {
+                Some((n, e)) => wrong.insert(order[n].1, Wrong::of(&order[n].2.name, format!("{e:#}"))),
+                None => break order,
+            };
+        };
+        // Those that stay must also work with what has changed for all groups.
+        for (_, _, g) in all.iter().filter(|x| wrong.contains_key(&x.1)) {
+            let c = self.with(g);
+            if s.now.is_some_and(|now| format!("{:?}", now.with(g)) != format!("{c:?}"))
+                && let Err(e) = works(&c)
+            {
+                let message = format!("group {} does not work with what has changed for all groups: {e:#}", g.name);
+                let common = Wrong { server_group: None, message };
+                return Err(Invalid([common].into_iter().chain(wrong.into_values()).collect()).into());
+            }
+        }
+        let mut all: Vec<_> = all.into_iter().map(|(_, i, g)| (i, g.clone())).collect();
+        all.sort_by_key(|x| x.0);
+        self.group = all.into_iter().map(|x| x.1).collect();
+        Ok(wrong.into_values().collect())
     }
     /// Settings that only count at the start: take them from `now`, the configuration in use. Returns the names of those
     /// that would be different.
@@ -807,8 +994,12 @@ impl Config {
         if self.group.is_empty() {
             return vec![Config { quota: self.quota.clone().effective(), ..self.clone() }];
         }
+        self.group.iter().map(|g| self.with(g)).collect()
+    }
+    /// The settings of one of them.
+    fn with(&self, g: &Group) -> Config {
         let pg = |g: &Group| g.protocol == Protocol::Postgresql;
-        let one = |g: &Group| Config {
+        Config {
             cluster: g.name.clone(),
             listen: g.listen.clone(),
             backend: g.backend.clone(),
@@ -833,31 +1024,17 @@ impl Config {
             user_quotas: g.user_quotas.clone(),
             group: vec![],
             ..self.clone()
-        };
-        self.group.iter().map(one).collect()
+        }
     }
 
     pub fn check(&self) -> Result<()> {
-        let mut names = std::collections::HashSet::new();
-        let mut reserved = 0;
         let groups = self.groups();
         for g in &groups {
-            let ok = !g.cluster.is_empty() && g.cluster.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-            ensure!(ok, "name of a cluster or group: letters, digits, '-', '_' and '.', not {:?}", g.cluster);
-            ensure!(names.insert(g.cluster.clone()), "two groups are called {}", g.cluster);
-            ensure!(!g.listen.0.is_empty(), "group {}: set listen", g.cluster);
-            g.check_group().with_context(|| format!("group {}", g.cluster))?;
-            reserved += g.quota.local_size.map_or(0, |s| s.0);
+            g.check_alone().with_context(|| format!("group {}", g.cluster))?;
         }
-        self.check_ports(&groups)?;
+        self.check_together(&groups)?;
         self.socket_mode()?;
-        let max = |l: &[Compression]| if l.contains(&Compression::Zlib) { 9 } else { 22 };
-        let bad = |c: &[Compression], level| !c.is_empty() && !(1..=max(c)).contains(&level);
-        ensure!(!bad(&[Compression::Zlib], self.compression_level), "compression_level: 1 to 9");
-        ensure!(
-            groups.iter().all(|g| !bad(&g.backend.compression, g.backend.compression_level)),
-            "backend.compression_level: 1 to 9 for zlib, 1 to 22 for zstd"
-        );
+        ensure!((1..=9).contains(&self.compression_level), "compression_level: 1 to 9");
         ensure!(self.users.is_empty(), "users: only in a group");
         if !self.group.is_empty() {
             let d = Config::default();
@@ -873,11 +1050,6 @@ impl Config {
                 "with groups, set listen, name, backend, reads, mirror and quotas in each group"
             );
         }
-        let common = groups.iter().any(|g| g.quota.local_size.is_none());
-        ensure!(
-            reserved + if common { 1 << 20 } else { 0 } <= self.cache.local_size.0.max(1 << 20) || reserved == 0,
-            "the groups' quota.local_size together must fit into cache.local_size, and leave something for groups without"
-        );
         ensure!(self.cache.local_size.0 >= 1 << 20, "cache.local_size: at least 1MB");
         let part = |x: f64| (0.0..=1.0).contains(&x);
         ensure!(part(self.cache.compress_min_saving), "cache.compress_min_saving: between 0 and 1");
@@ -927,6 +1099,35 @@ impl Config {
     pub fn socket_mode(&self) -> Result<u32> {
         let m = u32::from_str_radix(&self.socket_mode, 8).ok().filter(|m| *m <= 0o777);
         m.with_context(|| format!("socket_mode: like \"0777\", not {:?}", self.socket_mode))
+    }
+
+    /// A group by itself.
+    fn check_alone(&self) -> Result<()> {
+        let ok =
+            !self.cluster.is_empty() && self.cluster.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        ensure!(ok, "name of a cluster or group: letters, digits, '-', '_' and '.', not {:?}", self.cluster);
+        ensure!(!self.listen.0.is_empty(), "set listen");
+        let b = &self.backend;
+        let max = if b.compression.contains(&Compression::Zlib) { 9 } else { 22 };
+        ensure!(
+            b.compression.is_empty() || (1..=max).contains(&b.compression_level),
+            "backend.compression_level: 1 to 9 for zlib, 1 to 22 for zstd"
+        );
+        self.check_group()
+    }
+    /// Groups beside each other.
+    fn check_together(&self, groups: &[Config]) -> Result<()> {
+        let mut names = std::collections::HashSet::new();
+        let twice = groups.iter().find(|g| !names.insert(&g.cluster));
+        ensure!(twice.is_none(), "two groups are called {}", twice.unwrap().cluster);
+        self.check_ports(groups)?;
+        let reserved: u64 = groups.iter().filter_map(|g| g.quota.local_size).map(|s| s.0).sum();
+        let common = groups.iter().any(|g| g.quota.local_size.is_none());
+        ensure!(
+            reserved + if common { 1 << 20 } else { 0 } <= self.cache.local_size.0.max(1 << 20) || reserved == 0,
+            "the groups' quota.local_size together must fit into cache.local_size, and leave something for groups without"
+        );
+        Ok(())
     }
 
     /// Groups on one port are told apart by the user.
@@ -1066,6 +1267,94 @@ mod tests {
         }
         assert!(parts("node.size = \"5%\"", || None).is_err());
         assert!(toml::from_str::<Config>("memory.limit = \"much\"").is_err());
+    }
+
+    /// With these groups in use: the names and ports of those that would be, and what is wrong.
+    fn read_with(t: &str, now: Option<&Config>) -> Result<(Config, Vec<Wrong>)> {
+        Config::parse("x.toml", t, |_| {}, &Situation { now, ..Default::default() })
+    }
+    fn group(name: &str, port: u16, more: &str) -> String {
+        format!("[[group]]\nname = \"{name}\"\nlisten = \":{port}\"\n{more}\n")
+    }
+    const SKIP: &str = "skip_invalid_groups = true\n";
+    fn used(r: &(Config, Vec<Wrong>)) -> String {
+        let g = r.0.group.iter().map(|g| format!("{}{}", g.name, g.listen.0[0]));
+        let w = r.1.iter().map(|w| format!("!{}", w.server_group.as_deref().unwrap_or("?")));
+        g.chain(w).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn mistakes_have_their_group() {
+        let good = group("a", 1, "");
+        let all = |t: &str| {
+            let e = read_with(t, None).unwrap_err();
+            Invalid::list(&e).into_iter().map(|w| (w.server_group.unwrap_or_default(), w.message)).collect::<Vec<_>>()
+        };
+        // Not only the first, with the line of each.
+        let two = format!(
+            "{good}{}{}{}",
+            group("b", 2, "colour = 1"),
+            group("c", 3, "[group.backend]\ntls = \"x\""),
+            group("d", 4, "")
+        );
+        let e = all(&two);
+        assert_eq!(e.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert!(
+            e[0].1.contains("line 8, column 1") && e[0].1.contains("colour") && e[1].1.contains("line 13"),
+            "{e:?}"
+        );
+        // Also those found later, and those for all groups first.
+        let e = all(&format!("threads = \"x\"\n{two}"));
+        assert_eq!(e.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["", "b", "c"]);
+        let e = all(&format!(
+            "{good}{}{}",
+            group("b", 1, ""),
+            group("c", 3, "[group.monitor]\npassword_file = \"/nowhere\"")
+        ));
+        assert_eq!(e.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert!(e[0].1.contains("set users in all but one") && e[1].1.contains("/nowhere"), "{e:?}");
+        for t in ["surprise = 1", &format!("surprise = 1\n{good}"), "x", &format!("{good}[[group]]\nlisten = \":5\"\n")]
+        {
+            assert_eq!(all(t)[0].0, "", "{t}");
+        }
+        assert!(all(&format!("surprise = 1\n{good}"))[0].1.contains("line 1, column 1"));
+    }
+
+    #[test]
+    fn groups_with_mistakes_can_be_left_out() {
+        let t = |g: &[String]| format!("{SKIP}{}", g.concat());
+        let (a, b, c) = (group("a", 1, ""), group("b", 2, ""), group("c", 3, ""));
+        let bad = |n, p| group(n, p, "colour = 1");
+        let get = |g: &[String], now: Option<&Config>| {
+            read_with(&t(g), now).map(|r| used(&r)).unwrap_or_else(|e| format!("{e:#}"))
+        };
+        assert_eq!(get(&[a.clone(), bad("b", 2), c.clone()], None), "a:1 c:3 !b");
+        assert_eq!(get(&[a.clone(), group("b", 1, ""), group("a", 9, "")], None), "a:1 !b !a");
+        // Only groups with a name, and not all of them; nothing else is left out.
+        assert!(get(&[bad("a", 1)], None).contains("colour"));
+        assert!(get(&[a.clone(), "[[group]]\nlisten = \":5\"\n".into()], None).contains("without a name"));
+        assert!(read_with(&format!("surprise = 1\n{}", t(&[a.clone(), bad("b", 2)])), None).is_err());
+        assert!(read_with(&t(&[a.clone(), bad("b", 2)]).replace("true", "false"), None).is_err());
+
+        // While they work, nobody suffers from mistakes of others, and the one who made it goes on as before.
+        let now = read_with(&t(&[a.clone(), b.clone()]), None).unwrap().0;
+        let get = |g: &[String]| get(g, Some(&now));
+        assert_eq!(get(&[a.clone(), bad("b", 7)]), "a:1 b:2 !b");
+        assert_eq!(get(&[group("new", 2, ""), a.clone(), b.clone()]), "a:1 b:2 !new");
+        assert_eq!(get(&[group("a", 2, ""), b.clone()]), "a:1 b:2 !a");
+        assert_eq!(get(&[group("a", 2, ""), group("b", 1, "")]), "a:2 b:1");
+        // c takes the port that a wanted to leave, but a cannot.
+        assert_eq!(get(&[group("a", 2, ""), b.clone(), group("c", 1, "")]), "a:1 b:2 !a !c");
+        assert_eq!(get(std::slice::from_ref(&a)), "a:1");
+        // What is for all groups is not the mistake of one.
+        let e = read_with(&format!("monitor.password_file = \"/nowhere\"\n{}", t(&[a.clone(), b.clone()])), Some(&now));
+        let e = Invalid::list(&e.unwrap_err());
+        assert!(e[0].server_group.is_none() && e[0].message.contains("for all groups"), "{e:?}");
+        // One that turns out not to work.
+        let refused = [Wrong::of("b", "no")];
+        let s = Situation { now: Some(&now), refused: &refused, node: false };
+        let r = Config::parse("x", &t(&[a.clone(), group("b", 8, "")]), |_| {}, &s).unwrap();
+        assert_eq!(used(&r), "a:1 b:2 !b");
     }
 
     #[test]

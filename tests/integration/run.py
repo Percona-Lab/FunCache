@@ -3458,6 +3458,43 @@ def server_groups_come_and_go():
 
 
 @test()
+def one_group_with_a_mistake():
+    """It is named, and with skip_invalid_groups the others start, change, and go on without it."""
+    d = f"{TMP}/skip"; os.mkdir(d); P = Proxy("skip"); pa, pb, pc = P.port, free_port(), free_port()
+    def conf(*groups, skip=True):
+        g = lambda n, port, x="": f'[[group]]\nname = "{n}"\nlisten = "127.0.0.1:{port}"\n[group.backend]\naddress = "{HOST}:{PORT}"\n{x}'
+        return f'reload_interval = "200ms"\nskip_invalid_groups = {str(skip).lower()}\n[admin]\nlisten = "127.0.0.1:{P.admin}"\n' + "".join(g(*x) for x in groups)
+    at = lambda port: pymysql.connect(host="127.0.0.1", port=port, user="app", password="app-pw", database=DB, autocommit=True, ssl_disabled=True, read_timeout=15)
+    state = lambda: http(P, "GET", "/v1/state")[1]; names = lambda: sorted(g["name"] for g in state()["server_groups"]); log = lambda: open(P.log).read()
+    invalid = lambda: sorted((p["server_group"], p["severity"]) for p in state()["problems"] if p["code"] == "GroupInvalid")
+    def use(t): open(P.conf + ".new", "w").write(t); os.replace(P.conf + ".new", P.conf); h = "sha256:" + hashlib.sha256(t.encode()).hexdigest(); until(lambda: state()["config"]["seen"] == h, "seen", 5); return state()["config"]
+    # Strict: nothing of it is used, and every mistake has its group.
+    pw = d + "/pw"; late = f'[group.prefetch]\nuser = "someone"\npassword_file = "{pw}"\n'
+    open(P.conf, "w").write(conf(("a", pa), ("b", pb), skip=False)); P.ctl("reload"); a, b = at(pa), at(pb); eq(one(a, "select 1"), 1); eq(one(b, "select 1"), 1)
+    c = use(conf(("a", pa, "colour = 1\n"), ("b", pb), ("c", pc, late), skip=False)); eq((c["error_group"], [e["server_group"] for e in c["errors"]]), ("a", ["a", "c"])); assert "colour" in c["error"] and "line" in c["error"] and pw in c["errors"][1]["message"], c; eq((names(), invalid()), (["a", "b"], []))
+    r = subprocess.run([BIN, "check", "-c", P.conf], capture_output=True, text=True); assert r.returncode and "colour" in r.stderr and pw in r.stderr, r
+    # A file that comes later: tried again without being asked, and the log has it once.
+    c = use(conf(("a", pa), ("b", pb), ("c", pc, late), skip=False)); eq(c["error_group"], "c"); time.sleep(1); n = log().count("is not used"); time.sleep(1); eq(log().count("is not used"), n, "the same again and again in the log")
+    open(pw, "w").write("x"); until(lambda: names() == ["a", "b", "c"] and not state()["config"]["error"], "the file is there", 5); eq(state()["config"]["errors"], []); at(pc).close()
+    # Not strict: the others get their changes, and the one goes on as it was.
+    c = use(conf(("a", pa, "colour = 1\n"), ("b", pb, "[group.quota]\nmax_connections = 1\n"))); eq((c["error"], [e["server_group"] for e in c["errors"]]), (None, ["a"])); eq(names(), ["a", "b"]); until(lambda: invalid() == [("a", "warning")], "problem", 4); assert raises_any(lambda: at(pb)), "the limit of b is in use"; eq(one(a, "select 2"), 2); eq(one(b, "select 2"), 2)
+    said = tool(P, "overview"); assert "GroupInvalid (warning, server group a)" in said and "except for server groups" in said, said
+    page = urllib.request.urlopen(f"http://127.0.0.1:{P.admin}/metrics").read().decode(); assert re.search(r'funcache_problems\{code="GroupInvalid"\} 1\b', page), [l for l in page.splitlines() if "GroupInvalid" in l]
+    n = len(log()); time.sleep(1.5); eq(log()[n:].count("settings of a server group"), 0, log()[n:])
+    # A port that is taken, by somebody else and by another group.
+    taken = socket.create_server(("127.0.0.1", 0)); pt = taken.getsockname()[1]
+    use(conf(("new", pa), ("a", pa), ("b", pb), ("t", pt))); until(lambda: invalid() == [("new", "error"), ("t", "error")], "ports", 4); eq(names(), ["a", "b"]); eq(one(a, "select 3"), 3)
+    taken.close(); until(lambda: names() == ["a", "b", "t"], "the port is free", 5); at(pt).close(); until(lambda: invalid() == [("new", "error")], "only one is left", 4)
+    # The same at the start; and not without any group.
+    P.p.terminate(); P.p.wait(20); os.remove(pw); taken = socket.create_server(("127.0.0.1", 0)); pt = taken.getsockname()[1]
+    def start(t):
+        open(P.conf, "w").write(t); return subprocess.Popen([BIN, "serve", "-c", P.conf], stdout=open(P.log, "a"), stderr=subprocess.STDOUT)
+    for bad in (conf(("a", pa), ("c", pc, late), skip=False), conf(("c", pc, late)), conf(("t", pt))): x = start(bad); assert x.wait(10), bad
+    P.p = start(conf(("c", pc, late), ("a", pa), ("t", pt))); until(lambda: socket.socket().connect_ex(("127.0.0.1", P.admin)) == 0, "starts", 10); until(lambda: invalid() == [("c", "error"), ("t", "error")], "problems", 4); eq(names(), ["a"]); eq(one(at(pa), "select 4"), 4); assert raises_any(lambda: at(pc))
+    open(pw, "w").write("x"); taken.close(); until(lambda: names() == ["a", "c", "t"], "all are there", 5); eq(state()["config"]["errors"], []); P.p.terminate(); P.p.wait(20)
+
+
+@test()
 def other_server_without_a_restart():
     R1, R2 = Relay(), Relay(); table("moved"); P = Proxy("moved", 'reload_interval = "100ms"\n[backend]\ntls = "disabled"\n', server=f"127.0.0.1:{R1.port}"); old = open(P.conf).read(); conf = old.replace(str(R1.port), str(R2.port))
     a, b = P.connect(), P.connect(); q(a, "begin"); sql = "/* sqlcache: ttl=60s */ select a from moved where id = 1"; r = direct(db=DB); past = lambda v: q(r, f"update moved set a = '{v}' where id = 1"); x = one(b, sql); past("d1"); eq(one(b, sql), x, "cached"); eq(one(a, "select 'through-1'"), "through-1"); assert R1.count("through-1") and not R2.count("through-1")

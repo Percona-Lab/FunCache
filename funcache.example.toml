@@ -3,7 +3,7 @@
 # Name of the database behind the proxy. Proxies with the same name and the same fdb.prefix share results.
 # With several server groups, each has a name of its own; see [[group]] at the end.
 cluster = "default"
-# mysql (also MariaDB), postgresql (experimental: docs/postgresql.md) or mongodb (being built: docs/design-mongodb.md).
+# mysql (also MariaDB), postgresql (experimental: docs/postgresql.md) or mongodb (experimental: docs/mongodb.md).
 # Can be set per group.
 protocol = "mysql"
 # One address or a list. A path is a Unix socket: ["0.0.0.0:3307", "/run/funcache/mysql.sock"]
@@ -15,6 +15,9 @@ socket_mode = "0777"
 # Look at this file so often, and apply what has changed without ending connections. 0s: only with SIGHUP,
 # `funcache reload`, or POST /v1/reload.
 reload_interval = "0s"
+# If a [[group]] has a mistake, work without it, or with the settings that it had, instead of not starting, or not using
+# a changed file. GET /v1/state has the problem GroupInvalid then. See docs/running.md.
+skip_invalid_groups = false
 # Load balancers that may tell who the client is (PROXY protocol, versions 1 and 2), as addresses or networks.
 # proxy_protocol_from = ["10.0.0.7", "10.0.1.0/24"]
 # Compression that clients may use, and the level for zlib (1 to 9). With zstd, clients choose the level.

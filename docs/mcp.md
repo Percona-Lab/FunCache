@@ -44,7 +44,7 @@ For programs that start MCP servers themselves, `funcache mcp` does the same on 
 
 | Only read | |
 |---|---|
-| `overview` | Servers, both cache tiers, connections, problems |
+| `overview` | All [problems](running.md#state-for-programs) with their codes, whether the configuration is in use, servers, both cache tiers, connections |
 | `report` | Is the cache worth it, what else could be cached: like `funcache report` |
 | `list_queries` | Statistics of query patterns |
 | `explain_query` | Would this statement be cached, and why not? The statement is not run |

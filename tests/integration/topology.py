@@ -245,6 +245,7 @@ def classic():
     many = [P.connect(True) for _ in range(6)]
     eq(sorted(one(x, "select @@port") - BASE for x in many), [2, 2, 2, 3, 3, 3], "sessions on replicas")
     [x.close() for x in many]
+    eq({P.where(True) for _ in range(20)}, {2, 3}, "one session after another uses both replicas")
     # Servers leave the configuration and come back, without a restart. Sessions on the others notice nothing.
     old = open(R.conf).read(); two = old.replace(f',"{c.address}"', ""); assert two != old
     def use(t): open(R.conf, "w").write(t); R.p.send_signal(signal.SIGHUP)

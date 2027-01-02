@@ -120,13 +120,15 @@ All of it in `docs/running.md` (`funcache://docs/running`). Off by default.
 - **One name for all database servers:** with `[monitor]`, every address behind a name in `backend.address` is a server, looked up again every 5 s. `docs/server-groups.md`.
 - **Replace a proxy without failed transactions:** `[shutdown] delay` (longer than the load balancer needs to notice) and `drain` (longer than the longest transaction), then SIGTERM. Whoever kills the process afterwards must wait `delay` + the longer of `drain` and `node.leave_time` + 5 s.
 - **Passwords from files:** `password_file`, `user_file`, `token_file`, `read_token_file`. New content counts from the next login on.
-- **Change the configuration without a restart:** `funcache check -c FILE`, then `funcache reload` (or SIGHUP). A wrong file changes nothing. `restart_needed` in the answer lists settings that only count at the start. Changed certificates need nothing.
+- **Change the configuration without a restart:** `funcache check -c FILE`, then `funcache reload` (or SIGHUP). A wrong file changes nothing. `restart_needed` in the answer lists settings that only count at the start. Changed certificates need nothing. `error_group` names the server group with the mistake, `errors` has all mistakes. `skip_invalid_groups = true` lets the other groups work meanwhile: suggest it if teams change their groups independently.
 - **Logs:** `FUNCACHE_LOG_FORMAT=json` for programs. `funcache log info,funcache=debug` shows more until the next restart; set it back to `info` afterwards, since `debug` can have values of queries.
 - **TLS:** `[admin.tls]`, then `funcache --admin https://HOST:3380 --ca FILE`. `[health.tls]` changes the checks to HTTPS, too. FoundationDB: `FDB_TLS_*` variables, and `:tls` after each address in the cluster file.
 - **A proxy was added and gets no work:** connection pools stay with the old ones. `connection_max_age = "30m"`, or the maximum age in the pool.
 - **"This rule is managed by ...":** it comes from files, through a program. Change it there. `--force` lasts until the next synchronization only, so ask before using it. `suspend` and `set query --blocked true` always work. `docs/managed-rules.md`.
 - **Keep or move rules:** `funcache export`, `funcache import`. A server group is gone: `funcache -g NAME purge` removes its data; ask first.
-- **What is wrong?** `funcache state`: `problems` with codes, severity and since when; the codes are explained in `docs/running.md`. `funcache_problems` in `/metrics` for alerts.
+- **What is wrong?** `funcache state`: `problems` with codes, severity and since when; the codes are explained in `docs/running.md`. `funcache_problems` in `/metrics` for alerts. Over MCP, `overview` begins with them.
+- **Add proxies automatically:** by the metric `funcache_load`, from 0 to 1: the larger of processor time and connections, as parts of what the process may use. For connection pools to use the new ones, set `connection_max_age`.
+- **Which of several Galera nodes takes the writes?** `backend.writer`: `"keep"` (default) stays with one while it is usable, and with FoundationDB it is the same for all proxies; `"first"` always uses the first usable one of `backend.address`.
 - **Read-only cluster file of FoundationDB:** `fdb.state_dir`, a writable directory for each process.
 
 ## Test another server with the real load

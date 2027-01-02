@@ -32,6 +32,7 @@ pub enum Code {
     CacheNodeUnavailable,
     NoCacheNodes,
     ConfigInvalid,
+    GroupInvalid,
     RestartNeeded,
     SecretUnreadable,
     CertificateExpiring,
@@ -40,7 +41,7 @@ pub enum Code {
 }
 impl Code {
     /// Those of a server group first.
-    pub const ALL: [(Code, bool); 14] = [
+    pub const ALL: [(Code, bool); 15] = [
         (Code::NoPrimary, true),
         (Code::ServerUnreachable, true),
         (Code::MonitorLoginFailed, true),
@@ -50,6 +51,8 @@ impl Code {
         (Code::CacheNodeUnavailable, false),
         (Code::NoCacheNodes, false),
         (Code::ConfigInvalid, false),
+        // It may not be there.
+        (Code::GroupInvalid, false),
         (Code::RestartNeeded, false),
         (Code::SecretUnreadable, false),
         (Code::CertificateExpiring, false),
@@ -268,6 +271,14 @@ fn refresh(c: &Common, node: Option<&Me>) {
     if let Some(r) = c.reload.get().map(|r| r.status()) {
         if let Some(e) = r.error {
             add(Code::ConfigInvalid, Warning, None, "", e);
+        }
+        for w in r.errors.iter().filter(|_| c.cfg.skip_invalid_groups) {
+            let Some(g) = w.server_group.as_deref() else { continue };
+            let (severity, what) = match groups.iter().any(|a| a.cfg.cluster == g) {
+                true => (Warning, "it goes on with the settings that it had"),
+                false => (Error, "it does not run"),
+            };
+            add(Code::GroupInvalid, severity, Some(g), "", format!("{}; {what}", w.message.trim_end()));
         }
         if !r.restart_needed.is_empty() {
             let message = format!("these settings have changed and need a restart: {}", r.restart_needed.join(", "));

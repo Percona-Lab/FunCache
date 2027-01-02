@@ -11,12 +11,11 @@ How to run FunCache where something else starts and stops it: Kubernetes, Docker
 | a program that asks how FunCache is | [`GET /v1/state`](#state-for-programs) |
 | a cluster file of FoundationDB that cannot be written to | [`fdb.state_dir`](#the-cluster-file-of-foundationdb) |
 | a container | [the image](#the-container-image) |
-
 | logs for a program, or more of them for a while | [`FUNCACHE_LOG_FORMAT`](#logs) |
 | TLS for the admin interface, metrics and FoundationDB | [`[admin.tls]`](#tls-for-the-admin-interface-and-foundationdb) |
 | connection pools to use proxies that were added | [`connection_max_age`](connections.md#proxies-that-were-added) |
 
-For Kubernetes, an [operator](https://github.com/Percona-Lab/FunCache-Operator) is being designed.
+For Kubernetes, an [operator](https://github.com/Percona-Lab/FunCache-Operator) uses what is on this page.
 
 ## Health checks
 
@@ -106,9 +105,27 @@ funcache check -c /etc/funcache.toml   # valid? opens no port, connects to nothi
 funcache reload                        # or: kill -HUP, or POST /v1/reload
 ```
 
-Where nobody can do that, `reload_interval = "5s"` lets FunCache look by itself.
+Where nobody can do that, `reload_interval = "5s"` lets FunCache look by itself. A file with something wrong in it is then tried again each time, since a file that it names, such as `monitor.password_file` or `backend.ca`, may come later. The log has each error once.
 
 **All or nothing:** the whole file is checked first, certificates are read, and new ports opened. If anything is wrong, the proxy goes on with what it has and says why: in the answer, in the log, and as `error` in `funcache status`.
+
+**Which server group?** `error_group` beside it has the name of the `[[group]]` with the mistake, or `null` if it is in no group. `errors` has all that were found, as `{"server_group", "message"}`, with those in no group first. So a program can take back the settings of one tenant only. A file that is not valid TOML cannot be divided into groups, so its error is in none; neither are errors in a file without `[[group]]`.
+
+### One tenant's mistake
+
+With several server groups, this keeps one mistake from stopping the others:
+
+```toml
+skip_invalid_groups = true
+```
+
+- **At the start,** the proxy works without the groups that have a mistake.
+- **When the file changes,** a group with a mistake goes on with the settings that it had. A new one is left out.
+- **If two groups do not fit together,** such as both with the same port, the one is wrong that is new or has changed.
+
+Each of them is the problem `GroupInvalid` in [`GET /v1/state`](#state-for-programs), and in `errors`. Mistakes are those in the settings, files that cannot be read, and addresses in `listen` that cannot be opened. A database that does not answer is none.
+
+It stays all or nothing for what is not in a `[[group]]`, for a group without a `name`, and if no group would be left. `funcache check` always fails for any mistake.
 
 **Connections stay.** What becomes of them:
 
@@ -140,7 +157,8 @@ A process that is only a cache node has it on the port of `[health]`, if `metric
 {
   "format": 1, "name": "shop-0", "node": "a7d2…", "role": "proxy",
   "version": "27.1.2", "tree": "…", "wire": 1, "started": "2027-01-02T10:00:00Z",
-  "config": { "applied": "sha256:…", "seen": "sha256:…", "error": null, "restart_needed": [] },
+  "config": { "applied": "sha256:…", "seen": "sha256:…", "error": null, "error_group": null, "errors": [],
+              "restart_needed": [] },
   "draining": false,
   "connections": { "open": 120, "active": 4, "in_transaction": 2, "max": 10000 },
   "foundationdb": { "configured": true, "available": true, "client": "8.0.1", "server": "8.0.1" },
@@ -174,6 +192,7 @@ A process that is only a cache node has it on the port of `[health]`, if `metric
 | `CacheNodeUnavailable` | a cache node does not answer. It is forgotten after a minute |
 | `NoCacheNodes` | FoundationDB is configured, but there is no cache node, so results are not shared |
 | `ConfigInvalid` | the changed configuration is not used |
+| `GroupInvalid` | with [`skip_invalid_groups`](#one-tenants-mistake): the settings of this server group are not used. `error` if it does not run, `warning` if it goes on with those it had |
 | `RestartNeeded` | settings have changed that only count at the start |
 | `SecretUnreadable` | a file with a password or token cannot be read; its last content is in use |
 | `CertificateExpiring` | less than 14 days, or a sixth of its time, whichever is shorter. `error` when it is over |

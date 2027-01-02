@@ -178,36 +178,33 @@ pub fn files(cfg: &Config) -> Vec<(String, String)> {
     all
 }
 
+fn one(name: &str, text: bool, file: &Option<String>) -> Result<()> {
+    let Some(f) = file else { return Ok(()) };
+    ensure!(!text, "{name} and {name}_file: set only one of them");
+    Source::File(f.clone()).get().with_context(|| format!("{name}_file"))?;
+    Ok(())
+}
 /// At the start: both forms of a setting make no sense, and a file that is not there is a mistake.
 pub fn check(cfg: &Config) -> Result<()> {
-    let one = |name: &str, text: bool, file: &Option<String>| -> Result<()> {
-        let Some(f) = file else { return Ok(()) };
-        ensure!(!text, "{name} and {name}_file: set only one of them");
-        Source::File(f.clone()).get().with_context(|| format!("{name}_file"))?;
-        Ok(())
-    };
     let a = &cfg.admin;
     one("admin.token", a.token.is_some(), &a.token_file)?;
-    one("admin.read_token", a.read_token.is_some(), &a.read_token_file)?;
-    for g in cfg.groups() {
-        let (m, i, p, c) = (&g.monitor, &g.invalidation, &g.prefetch, &g.mirror);
-        let in_group = || {
-            one("monitor.user", m.user.is_some(), &m.user_file)?;
-            one("monitor.password", !m.password.is_empty(), &m.password_file)?;
-            for (s, a) in &m.servers {
-                one(&format!("monitor.servers.{s:?}.user"), !a.user.is_empty(), &a.user_file)?;
-                one(&format!("monitor.servers.{s:?}.password"), !a.password.is_empty(), &a.password_file)?;
-            }
-            one("invalidation.user", i.user.is_some(), &i.user_file)?;
-            one("invalidation.password", !i.password.is_empty(), &i.password_file)?;
-            one("prefetch.user", p.user.is_some(), &p.user_file)?;
-            one("prefetch.password", p.password.is_some(), &p.password_file)?;
-            one("mirror.user", !c.user.is_empty(), &c.user_file)?;
-            one("mirror.password", !c.password.is_empty(), &c.password_file)
-        };
-        in_group().with_context(|| format!("group {}", g.cluster))?;
+    one("admin.read_token", a.read_token.is_some(), &a.read_token_file)
+}
+/// The same for the settings of one group.
+pub fn check_group(g: &Config) -> Result<()> {
+    let (m, i, p, c) = (&g.monitor, &g.invalidation, &g.prefetch, &g.mirror);
+    one("monitor.user", m.user.is_some(), &m.user_file)?;
+    one("monitor.password", !m.password.is_empty(), &m.password_file)?;
+    for (s, a) in &m.servers {
+        one(&format!("monitor.servers.{s:?}.user"), !a.user.is_empty(), &a.user_file)?;
+        one(&format!("monitor.servers.{s:?}.password"), !a.password.is_empty(), &a.password_file)?;
     }
-    Ok(())
+    one("invalidation.user", i.user.is_some(), &i.user_file)?;
+    one("invalidation.password", !i.password.is_empty(), &i.password_file)?;
+    one("prefetch.user", p.user.is_some(), &p.user_file)?;
+    one("prefetch.password", p.password.is_some(), &p.password_file)?;
+    one("mirror.user", !c.user.is_empty(), &c.user_file)?;
+    one("mirror.password", !c.password.is_empty(), &c.password_file)
 }
 
 #[cfg(test)]

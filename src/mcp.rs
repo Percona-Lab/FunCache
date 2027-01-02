@@ -372,6 +372,13 @@ const DOCS: &[(&str, &str, &str)] = &[
         include_str!("../docs/running.md"),
     ),
     (
+        "connections",
+        "Many connections: memory, limits of the system, load balancers, connection pools",
+        include_str!("../docs/connections.md"),
+    ),
+    ("postgresql", "PostgreSQL (experimental): setup, hints, what is different", include_str!("../docs/postgresql.md")),
+    ("mongodb", "MongoDB (experimental): setup, hints, what is cached", include_str!("../docs/mongodb.md")),
+    (
         "server-groups",
         "Replicas, failover, server groups, users, limits, usage",
         include_str!("../docs/server-groups.md"),
@@ -396,6 +403,7 @@ const DOCS: &[(&str, &str, &str)] = &[
         "Copies of SELECTs for another server, to test it with real load",
         include_str!("../docs/mirroring.md"),
     ),
+    ("mcp", "This MCP server and the skills: setup, tools, what an assistant may do", include_str!("../docs/mcp.md")),
     ("releases", "What changed in each version, what to do before an upgrade", include_str!("../docs/releases.md")),
     ("configuration", "All settings with their defaults", include_str!("../funcache.example.toml")),
 ];
@@ -564,6 +572,32 @@ fn compact(r: &Value) -> Value {
     v
 }
 
+/// Everything that is wrong with the process, its server groups and its configuration, by the codes in docs/running.md.
+fn problems(state: &Value) -> String {
+    let Some(all) = state["problems"].as_array() else {
+        return "\nProblems: unknown, since this proxy is older than 27.1.2\n".into();
+    };
+    let mut o = String::from(if all.is_empty() { "\nNo problems.\n" } else { "\nProblems:\n" });
+    for p in all {
+        let t = |k: &str| p[k].as_str().unwrap_or("?").trim_end().replace('\n', "\n    ");
+        let group = p["server_group"].as_str().map(|g| format!(", server group {g}")).unwrap_or_default();
+        o += &format!("  {} ({}{group}) since {}: {}\n", t("code"), t("severity"), t("since"), t("message"));
+    }
+    let c = &state["config"];
+    if c["applied"].is_string() {
+        o += match (c["error"].is_string(), c["errors"].as_array().is_some_and(|e| !e.is_empty())) {
+            (true, _) => "Configuration: the file has a mistake, so the one before it is still in use\n",
+            (_, true) => "Configuration: in use, except for server groups with mistakes\n",
+            _ => "Configuration: the file as it was read last is in use\n",
+        };
+    }
+    let restart: Vec<_> = c["restart_needed"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
+    if !restart.is_empty() {
+        o += &format!("  these settings need a restart: {}\n", restart.join(", "));
+    }
+    o
+}
+
 async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> {
     let v = api.call("GET", status, None).await?;
     let one = [v.clone()];
@@ -576,6 +610,9 @@ async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> 
         first["node"].as_str().unwrap_or("?"),
         first["uptime_s"].as_u64().unwrap_or(0) / 60
     );
+    // What is wrong comes first. Versions before 27.1.2 do not have it.
+    let state = api.call("GET", "/v1/state", None).await.unwrap_or_default();
+    o += &problems(&state);
     for g in list {
         let name = g["server_group"].as_str().unwrap_or("");
         let rules = api.call("GET", &format!("/v1/rules?server_group={}", encode(name)), None).await?;
@@ -586,13 +623,10 @@ async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> 
             Some(a) => {
                 o += &format!("  primary: {a} ({})\n", g["backend"]["version"].as_str().unwrap_or("version unknown"))
             }
-            None => o += "  PROBLEM: no primary database server\n",
+            None => o += "  primary: none\n",
         }
         if let Some(p) = g["backend"]["problem"].as_str() {
             o += &format!("  PROBLEM: {p}\n");
-        }
-        for s in g["servers"].as_array().into_iter().flatten().filter(|s| !s["error"].is_null()) {
-            o += &format!("  PROBLEM: server {}: {}\n", s["address"].as_str().unwrap_or("?"), s["error"]);
         }
         o += &format!("  local cache: {} of {}\n", mb(&g["local_cache"]["bytes"]), mb(&g["local_cache"]["max_bytes"]));
         if g["memory"]["process"].is_u64() {
@@ -609,19 +643,9 @@ async fn overview(api: &impl Api, status: &str, groups: &str) -> Result<String> 
                 mb(&c["max_bytes"]),
                 nodes().count()
             );
-            if nodes().next().is_none() {
-                o += "  PROBLEM: there are no cache nodes; results are in local memory only (start `funcache node`)\n";
-            }
-            for n in nodes().filter(|n| n["available"] != true) {
-                let at = n["name"].as_str().unwrap_or("?");
-                o += &format!("  PROBLEM: cache node {at} does not answer; the others take its place\n");
-            }
             if c["quota_used_up"] == true {
                 o += "  PROBLEM: the quota of the shared cache is used up; new results are in local memory only\n";
             }
-        }
-        if g["shared_state"] == "unavailable" {
-            o += "  PROBLEM: FoundationDB does not answer; rules cannot be changed\n";
         }
         let i = &g["invalidation"];
         if i["enabled"] == true {
@@ -942,6 +966,29 @@ mod tests {
     }
 
     #[test]
+    fn problems_come_with_their_codes() {
+        assert!(problems(&json!({})).contains("unknown"));
+        let sha = "sha256:0";
+        let good =
+            json!({ "problems": [], "config": { "applied": sha, "error": null, "errors": [], "restart_needed": [] } });
+        assert_eq!(problems(&good), "\nNo problems.\nConfiguration: the file as it was read last is in use\n");
+        let p = |code: &str, g: Value| json!({ "code": code, "severity": "warning", "server_group": g, "since": "T", "message": "a\nb\n" });
+        let bad = json!({
+            "problems": [p("MemoryShort", Value::Null), p("GroupInvalid", json!("shop"))],
+            "config": { "applied": sha, "error": null, "errors": [1], "restart_needed": ["threads"] },
+        });
+        let t = problems(&bad);
+        for part in [
+            "MemoryShort (warning) since T: a\n    b\n",
+            "GroupInvalid (warning, server group shop)",
+            "except for",
+            "restart: threads",
+        ] {
+            assert!(t.contains(part), "{part}: {t}");
+        }
+    }
+
+    #[test]
     fn reading_only() {
         let list = |a| ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), None, a).1;
         let n = |v: &Value| v["result"]["tools"].as_array().unwrap().len();
@@ -1001,6 +1048,27 @@ mod tests {
 fn plugin_has_the_version() {
     let plugin: Value = serde_json::from_str(include_str!("../.claude-plugin/plugin.json")).unwrap();
     assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
+}
+
+/// A new page is there for assistants too, or somebody has decided that it is not for them.
+#[test]
+fn all_pages_are_there() {
+    // How FunCache is made, and the front page of the site.
+    const NOT: [&str; 4] = ["design", "design-mongodb", "latency", "index"];
+    let mut pages = vec![];
+    for f in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/docs")).unwrap() {
+        let f = f.unwrap().file_name().into_string().unwrap();
+        pages.extend(f.strip_suffix(".md").map(String::from));
+    }
+    for p in &pages {
+        let there = DOCS.iter().find(|d| d.0 == p);
+        assert!(there.is_some() != NOT.contains(&p.as_str()), "docs/{p}.md: in DOCS or in NOT, and not in both");
+        if let Some(d) = there {
+            let text = std::fs::read_to_string(format!("{}/docs/{p}.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            assert!(d.2 == text, "{p} has the text of another page");
+        }
+    }
+    assert!(NOT.iter().all(|n| pages.iter().any(|p| p == n)), "a page in NOT is gone");
 }
 
 /// People and assistants find the same parts in the notes of each release.

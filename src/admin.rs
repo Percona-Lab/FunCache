@@ -1350,7 +1350,8 @@ fn problems(p: &mut Page, c: &Common, groups: &[&str]) {
     p.head("problems", "gauge", "Problems that exist now, as in GET /v1/state.");
     let all = c.about.problems();
     let mut line = |code: Code, group: Option<&str>| {
-        let n = all.iter().filter(|x| x.code == code && x.server_group.as_deref() == group).count();
+        let n =
+            all.iter().filter(|x| x.code == code && (group.is_none() || x.server_group.as_deref() == group)).count();
         let name = code.name();
         let labels = [("code", name.as_str()), ("db_cluster", group.unwrap_or(""))];
         p.line("problems", &labels[..1 + group.is_some() as usize], n as f64);
