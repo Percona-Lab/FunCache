@@ -557,8 +557,9 @@ def one_writer(s):
     say("proxies that start later write to the same node")
     sh("docker", "kill", s[n - 1].name); t = time.time(); seen = [set() for _ in range(3)]
     def moved():
-        for x, P in zip(seen, (A, B, C)): x.add(P.roles()[0])
-        return all(P.roles()[0] not in (n, None) for P in (A, B, C))
+        now = [P.roles()[0] for P in (A, B, C)]
+        for x, r in zip(seen, now): x.add(r)
+        return all(r not in (n, None) for r in now)
     wait(moved, 20, "another node"); now = {P.roles()[0] for P in (A, B, C)}; eq(len(now), 1, "the same one"); eq([x - {n, None} for x in seen], [now] * 3, "nobody was elsewhere in between"); eq((by(A), by(C)), (["all proxies together"],) * 2)
     say(f"crash of that node: all have the same new one after {time.time() - t:.1f} s")
 
