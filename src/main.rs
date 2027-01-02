@@ -85,6 +85,9 @@ enum Cmd {
         /// Instead of name in the configuration, which several proxies can share then
         #[arg(long)]
         name: Option<String>,
+        /// The same as skip_invalid_groups = true in the configuration. Older versions ignore the variable
+        #[arg(long, env = "FUNCACHE_SKIP_INVALID_GROUPS", value_parser = clap::builder::BoolishValueParser::new())]
+        skip_invalid_groups: bool,
     },
     /// Run only a cache node: keep results in memory for the proxies ([node] and [fdb] in the configuration)
     Node {
@@ -96,6 +99,9 @@ enum Cmd {
         /// Instead of node.address in the configuration
         #[arg(long)]
         node_address: Option<String>,
+        /// The same as skip_invalid_groups = true in the configuration. Older versions ignore the variable
+        #[arg(long, env = "FUNCACHE_SKIP_INVALID_GROUPS", value_parser = clap::builder::BoolishValueParser::new())]
+        skip_invalid_groups: bool,
     },
     /// Say whether a configuration file is valid, without opening ports or connecting to anything
     Check {
@@ -459,10 +465,17 @@ fn main() -> Result<()> {
     if let Some((config, only_node)) = run {
         log::start()?;
         let given = match &cli.cmd {
-            Cmd::Serve { name, .. } => reload::Given { name: name.clone(), ..Default::default() },
-            Cmd::Node { node_name, node_address, .. } => {
+            Cmd::Serve { name, skip_invalid_groups, .. } => {
+                reload::Given { name: name.clone(), skip_invalid_groups: *skip_invalid_groups, ..Default::default() }
+            }
+            Cmd::Node { node_name, node_address, skip_invalid_groups, .. } => {
                 let (node_name, node_address) = (node_name.clone(), node_address.clone());
-                reload::Given { name: node_name.clone(), node_name, node_address }
+                reload::Given {
+                    name: node_name.clone(),
+                    node_name,
+                    node_address,
+                    skip_invalid_groups: *skip_invalid_groups,
+                }
             }
             _ => Default::default(),
         };

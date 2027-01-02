@@ -17,6 +17,7 @@ socket_mode = "0777"
 reload_interval = "0s"
 # If a [[group]] has a mistake, work without it, or with the settings that it had, instead of not starting, or not using
 # a changed file. GET /v1/state has the problem GroupInvalid then. See docs/running.md.
+# While proxies of 27.1.2 or older read this file, use FUNCACHE_SKIP_INVALID_GROUPS=true instead: they refuse the setting.
 skip_invalid_groups = false
 # Load balancers that may tell who the client is (PROXY protocol, versions 1 and 2), as addresses or networks.
 # proxy_protocol_from = ["10.0.0.7", "10.0.1.0/24"]

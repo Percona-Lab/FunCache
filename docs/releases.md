@@ -37,7 +37,7 @@ Nothing to do. Proxies and cache nodes of 27.1.2 and this version work together;
 ### New
 
 - **Which server group has the mistake?** When a configuration is refused, `config` in `GET /v1/state` and `funcache status` has `error_group`, and `errors` with all mistakes that were found, not only the first. `funcache check` shows all of them, too. [More](running.md#changing-the-configuration).
-- **One tenant's mistake need not stop the others:** with `skip_invalid_groups = true`, a proxy starts without the groups that are wrong, and after a change they go on with the settings that they had. Each is the problem `GroupInvalid`. Off by default. [More](running.md#one-tenants-mistake).
+- **One tenant's mistake need not stop the others:** with `skip_invalid_groups = true`, a proxy starts without the groups that are wrong, and after a change they go on with the settings that they had. Each is the problem `GroupInvalid`. Off by default. Also as `FUNCACHE_SKIP_INVALID_GROUPS=true`, for a file that older versions still read: 27.1.2 refuses a file with a setting that it does not know. [More](running.md#one-tenants-mistake).
 - **AI assistants see every problem:** the MCP tool `overview` begins with all problems and their codes, such as `MemoryShort` or `CertificateExpiring`, and says whether the configuration is in use. The pages about many connections, PostgreSQL, MongoDB and MCP can be read there as well.
 
 ### Changed
@@ -47,6 +47,7 @@ Nothing to do. Proxies and cache nodes of 27.1.2 and this version work together;
 ### Fixed
 
 - With `reload_interval`, a changed configuration that could not be used was not tried again. So if it named a file that came a little later, such as `monitor.password_file`, the old settings stayed in use until somebody asked for a reload.
+- With a size such as `"60%"` in `cache.local_size` or `node.size`, errors in the configuration named a wrong line.
 
 ## 27.1.2 (2027-01-02)
 

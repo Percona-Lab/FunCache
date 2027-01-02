@@ -124,6 +124,8 @@ section!(Config {
     /// Look at this file every so often, and apply what has changed. 0 = only when asked.
     reload_interval: Ms = Ms(0),
     /// Work without the groups that have a mistake, instead of not starting, or not using a changed file.
+    /// Also on the command line and in the environment, as everything should be that says how to deal with this file:
+    /// an older version, which may read the same file, refuses a setting that it does not know.
     skip_invalid_groups: bool = false,
     /// Of the Unix sockets among them.
     socket_mode: String = "0777".into(),
@@ -165,6 +167,7 @@ section!(Config {
     users: Vec<String> = vec![],
     live_rules: Option<LiveRules> = None,
     /// Several server groups in one process. Without any, the settings above describe the only one.
+    #[serde(deserialize_with = "groups")]
     group: Vec<Group> = vec![],
 });
 
@@ -702,7 +705,15 @@ pub struct Situation<'a> {
 thread_local!(
     /// For `Picked`: which one to look at, and how many there were.
     static PICK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Is this only about what is outside of groups?
+    static NO_GROUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 );
+fn groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Group>, D::Error> {
+    if NO_GROUPS.get() {
+        return serde::de::IgnoredAny::deserialize(d).map(|_| vec![]);
+    }
+    Vec::deserialize(d)
+}
 /// Looks at only one group in a file, to find out the line with its mistake.
 struct Picked;
 impl<'de> Deserialize<'de> for Picked {
@@ -761,7 +772,11 @@ fn read(path: &str, t: &str) -> Result<(Config, Vec<Result<Group, Wrong>>)> {
         _ if bad.is_empty() => Err(whole),
         Ok(_) => Err(whole),
         Err(e) => {
-            let common = Wrong { server_group: None, message: format!("{path}: {e}") };
+            // With the line, unless the first mistake in the text is only a setting that has another place now.
+            NO_GROUPS.set(true);
+            let first = toml::from_str::<Config>(t).err().filter(|_| !old);
+            NO_GROUPS.set(false);
+            let common = Wrong { server_group: None, message: format!("{path}: {}", first.unwrap_or(e)) };
             Err(Invalid([common].into_iter().chain(bad).collect()).into())
         }
     }
@@ -771,25 +786,38 @@ fn read(path: &str, t: &str) -> Result<(Config, Vec<Result<Group, Wrong>>)> {
 /// Were there any?
 /// `"60%"` in `cache.local_size` and `node.size` is a part of `memory.limit`, or of what there is. None = no such thing.
 fn parts(t: &str, whole: impl Fn() -> Option<u64>) -> Result<Option<String>> {
-    let Some(mut all) = t.contains('%').then(|| toml::from_str::<toml::Table>(t).ok()).flatten() else {
+    type At = toml::Spanned<toml::Value>;
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Sizes {
+        cache: BTreeMap<String, At>,
+        node: BTreeMap<String, At>,
+    }
+    let Some(all) = t.contains('%').then(|| toml::from_str::<toml::Table>(t).ok()).flatten() else {
         return Ok(None);
     };
+    let Ok(sizes) = toml::from_str::<Sizes>(t) else { return Ok(None) };
     let limit = all.get("memory").and_then(|m| m.get("limit")).cloned();
     let limit = match limit.and_then(|l| Limit::deserialize(l).ok()) {
         Some(Limit::Size(s)) => Some(s.0),
         _ => whole(),
     };
-    let mut any = false;
-    for (section, name) in [("cache", "local_size"), ("node", "size")] {
-        let Some(v) = all.get_mut(section).and_then(|s| s.get_mut(name)) else { continue };
-        let Some(p) = v.as_str().and_then(|v| v.strip_suffix('%')) else { continue };
+    // Only these places in the text change, so that errors have the right line.
+    let mut places = vec![];
+    for (section, of, name) in [("cache", &sizes.cache, "local_size"), ("node", &sizes.node, "size")] {
+        let Some(v) = of.get(name) else { continue };
+        let Some(p) = v.get_ref().as_str().and_then(|v| v.strip_suffix('%')) else { continue };
         let p = p.parse::<u64>().ok().filter(|p| (1..=100).contains(p));
         let p = p.with_context(|| format!("{section}.{name}: from 1% to 100%, or a size"))?;
         let limit = limit.with_context(|| format!("{section}.{name}: unknown memory; give memory.limit, or a size"))?;
-        *v = format!("{}K", (limit / 100 * p) >> 10).into();
-        any = true;
+        places.push((v.span(), format!("\"{}K\"", (limit / 100 * p) >> 10)));
     }
-    Ok(any.then(|| all.to_string()))
+    places.sort_by_key(|p| std::cmp::Reverse(p.0.start));
+    let mut text = t.to_string();
+    for (at, size) in &places {
+        text.replace_range(at.clone(), size);
+    }
+    Ok((!places.is_empty()).then_some(text))
 }
 
 fn renamed(t: &mut toml::Table) -> bool {
@@ -1318,6 +1346,14 @@ mod tests {
             assert_eq!(all(t)[0].0, "", "{t}");
         }
         assert!(all(&format!("surprise = 1\n{good}"))[0].1.contains("line 1, column 1"));
+        // With the right line, also if there are others, and sizes that are a part of the memory.
+        let sizes = "[memory]\nlimit = \"1GB\"\n# x\n\n[cache]\nlocal_size = '60%'\n[node]\nsize = \"20%\"\n";
+        let e = all(&format!("\nsurprise = 1\n{sizes}{}", group("b", 2, "colour = 1")));
+        assert_eq!(e.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["", "b"]);
+        assert!(e[0].1.contains("line 2, column 1") && e[0].1.contains("surprise"), "{e:?}");
+        assert!(e[1].1.contains("line 14, column 1") && e[1].1.contains("colour"), "{e:?}");
+        let e = all(&format!("[fdb]\nmin_ttl = \"1s\"\nsurprise = 1\n{}", group("b", 2, "colour = 1")));
+        assert!(e.len() == 2 && e[0].1.contains("surprise"), "{e:?}");
     }
 
     #[test]

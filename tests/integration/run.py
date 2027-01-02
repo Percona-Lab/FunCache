@@ -3487,11 +3487,14 @@ def one_group_with_a_mistake():
     taken.close(); until(lambda: names() == ["a", "b", "t"], "the port is free", 5); at(pt).close(); until(lambda: invalid() == [("new", "error")], "only one is left", 4)
     # The same at the start; and not without any group.
     P.p.terminate(); P.p.wait(20); os.remove(pw); taken = socket.create_server(("127.0.0.1", 0)); pt = taken.getsockname()[1]
-    def start(t):
-        open(P.conf, "w").write(t); return subprocess.Popen([BIN, "serve", "-c", P.conf], stdout=open(P.log, "a"), stderr=subprocess.STDOUT)
+    def start(t, by={}):
+        open(P.conf, "w").write(t); return subprocess.Popen([BIN, "serve", "-c", P.conf], env={**os.environ, **by}, stdout=open(P.log, "a"), stderr=subprocess.STDOUT)
     for bad in (conf(("a", pa), ("c", pc, late), skip=False), conf(("c", pc, late)), conf(("t", pt))): x = start(bad); assert x.wait(10), bad
-    P.p = start(conf(("c", pc, late), ("a", pa), ("t", pt))); until(lambda: socket.socket().connect_ex(("127.0.0.1", P.admin)) == 0, "starts", 10); until(lambda: invalid() == [("c", "error"), ("t", "error")], "problems", 4); eq(names(), ["a"]); eq(one(at(pa), "select 4"), 4); assert raises_any(lambda: at(pc))
-    open(pw, "w").write("x"); taken.close(); until(lambda: names() == ["a", "c", "t"], "all are there", 5); eq(state()["config"]["errors"], []); P.p.terminate(); P.p.wait(20)
+    V = "FUNCACHE_SKIP_INVALID_GROUPS"; x = start(conf(("a", pa), ("c", pc, late), skip=False), {V: "false"}); assert x.wait(10)
+    # The variable is enough, since versions that do not know the setting refuse the file; also for a reload.
+    P.p = start(conf(("c", pc, late), ("a", pa), ("t", pt), skip=False).replace("skip_invalid_groups = false\n", ""), {V: "true"}); until(lambda: socket.socket().connect_ex(("127.0.0.1", P.admin)) == 0, "starts", 10); until(lambda: invalid() == [("c", "error"), ("t", "error")], "problems", 4); eq(names(), ["a"]); eq(one(at(pa), "select 4"), 4); assert raises_any(lambda: at(pc))
+    open(pw, "w").write("x"); taken.close(); until(lambda: names() == ["a", "c", "t"], "all are there", 5); eq(state()["config"]["errors"], [])
+    c = use(conf(("a", pa, "colour = 1\n"), ("b", pb), skip=False)); eq((c["error"], [e["server_group"] for e in c["errors"]], names()), (None, ["a"], ["a", "b"])); P.p.terminate(); P.p.wait(20)
 
 
 @test()

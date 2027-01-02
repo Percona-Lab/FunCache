@@ -31,6 +31,8 @@ pub struct Given {
     pub name: Option<String>,
     pub node_name: Option<String>,
     pub node_address: Option<String>,
+    /// On if either says so.
+    pub skip_invalid_groups: bool,
 }
 
 /// The configuration file, as it was read.
@@ -53,6 +55,7 @@ impl File {
             c.name = g.name.or(c.name.take());
             c.node.name = g.node_name.or(c.node.name.take());
             c.node.address = g.node_address.or(c.node.address.take());
+            c.skip_invalid_groups |= g.skip_invalid_groups;
         };
         Config::parse(&self.path, &self.text, given, s)
     }
