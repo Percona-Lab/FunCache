@@ -44,7 +44,8 @@ jobs:
       - name: The last release
         if: matrix.db == 'mysql:8.4'
         run: |
-          tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          # Not the one that is being made.
+          tag=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --json tagName -q "[.[].tagName | select(. != \"$GITHUB_REF_NAME\")][0]")
           mkdir /tmp/old && gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "*-linux-x86_64-foundationdb.tar.gz" -O - | tar xz -C /tmp/old --strip-components 1
           /tmp/old/funcache --version
           echo "FUNCACHE_OLD=/tmp/old/funcache" >> "$GITHUB_ENV"

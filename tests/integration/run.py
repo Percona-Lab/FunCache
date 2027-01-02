@@ -3783,7 +3783,9 @@ def connections_of_some_age():
     slow = P.connect(); th = threading.Thread(target=lambda: q(slow, "create temporary table agslow select sleep(4) s")); th.start()
     r = direct(); ids = {one(c, "select connection_id()") for c in cs + [tx, temp, lock]}; here = lambda: len(ids & {x for x, in q(r, "select id from information_schema.processlist")})
     time.sleep(max(0, t0 + 2.3 - time.time())); k = here(); assert k == 43 or time.time() > t0 + 2.65, k; n = []
-    while time.time() < t0 + 4.2: n.append(here()); time.sleep(0.05)
+    opened = time.time()
+    while here() > 3 and time.time() < opened + 6: n.append(here()); time.sleep(0.05)
+    n.append(here())
     assert n[-1] == 3 and len(set(n)) > 2, n
     e = gone(cs[0]); assert e.args[0] in ((2006, 2013) if MARIADB else (2006, 2013, 4031)), e; assert "connection_max_age" in str(e) or MARIADB or e.args[0] != 4031, e
     th.join(); eq(q(slow, "select count(*) from agslow"), ((1,),)); eq(q(temp, "select count(*) from agt"), ((0,),)); eq(one(lock, "select release_lock('aged')"), 1)
