@@ -158,7 +158,7 @@ A process that is only a cache node has it on the port of `[health]`, if `metric
 ```json
 {
   "format": 1, "name": "shop-0", "node": "a7d2…", "role": "proxy",
-  "version": "27.1.2", "tree": "…", "wire": 1, "started": "2027-01-02T10:00:00Z",
+  "version": "27.1.3", "tree": "…", "wire": 1, "started": "2027-01-02T10:00:00Z",
   "config": { "applied": "sha256:…", "seen": "sha256:…", "error": null, "error_group": null, "errors": [],
               "restart_needed": [] },
   "draining": false,
@@ -317,7 +317,7 @@ The copy is made when there is none, and again when the given file has changed s
 Each release from 27.1.2 on has an image for x86-64 and ARM:
 
 ```sh
-docker run -p 3307:3307 -v ./funcache.toml:/etc/funcache.toml:ro ghcr.io/percona-lab/funcache:27.1.2 serve -c /etc/funcache.toml
+docker run -p 3307:3307 -v ./funcache.toml:/etc/funcache.toml:ro ghcr.io/percona-lab/funcache:27.1.3 serve -c /etc/funcache.toml
 ```
 
 To build it yourself, use the `Dockerfile` in the repository: `docker build -t funcache --build-arg TREE=$(git rev-parse 'HEAD^{tree}') .`

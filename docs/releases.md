@@ -28,11 +28,11 @@ An assistant that is connected to FunCache reads the notes up to the version of 
 
 A new version of FunCache ends the connections of the proxy that it replaces, and its local results are gone. So replace proxies one after another, at a time when the database can take the additional queries.
 
-## 27.1.3 (not released yet)
+## 27.1.3 (2027-01-02)
 
 ### Before you upgrade
 
-Nothing to do. Proxies and cache nodes of 27.1.2 and this version work together; rules and settings stay.
+Nothing to do. Proxies and cache nodes of 27.1.2 and this version work together; rules and settings stay. If you want `skip_invalid_groups`, put it into the configuration only after the last process of 27.1.2 is gone, or use the variable: see below.
 
 ### New
 
